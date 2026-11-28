@@ -29,9 +29,10 @@ struct CS01Policy: Codable, Hashable {
     var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) }
 }
 
-struct CS01Row: Decodable, Identifiable, Hashable {
+struct CS01Row: Codable, Identifiable, Hashable {
     let id: String
     let fingerprint: String
+    let providerIdentity: String?
     let name: String
     let sourceIdentifier: String
     let protocolName: String
@@ -52,10 +53,11 @@ struct CS01Row: Decodable, Identifiable, Hashable {
     let fallbackRole: String
     let sourceJSON: String
     let normalizedJSON: String
+    let effectiveJSON: String?
     enum CodingKeys: String, CodingKey {
-        case id, fingerprint, name, sourceIdentifier, protocolName = "protocol"
+        case id, fingerprint, providerIdentity, name, sourceIdentifier, protocolName = "protocol"
         case transport, security, server, port, sni, white, russia, gemini
-        case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON
+        case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON, effectiveJSON
     }
     var reasonText: String {
         switch reason {
@@ -79,6 +81,7 @@ struct CS01Record: Codable, Identifiable, Hashable {
     var logicalID = UUID()
     var sourceKey: String
     var fingerprint: String
+    var providerIdentity: String?
     var name: String
     var firstSeenAt: Date
     var lastSeenAt: Date
@@ -86,12 +89,14 @@ struct CS01Record: Codable, Identifiable, Hashable {
     var lastReappearedAt: Date?
     var missingSince: Date?
     var manual = CS01Override()
+    var lastSnapshot: CS01Row?
 }
 
 struct CS01ChangeSummary: Hashable {
     var added = 0
     var unchanged = 0
     var returned = 0
+    var changed = 0
     var missing = 0
 }
 
@@ -129,11 +134,16 @@ struct CS01Store: Codable {
         var used = Set<UUID>()
         let currentCounts = Dictionary(grouping: rows, by: \.fingerprint)
         let previousCounts = Dictionary(grouping: records, by: \.fingerprint)
+        let currentProvider = Dictionary(grouping: rows.compactMap(\.providerIdentity), by: { $0 })
+        let previousProvider = Dictionary(grouping: records.compactMap(\.providerIdentity), by: { $0 })
         for row in rows {
             var candidates = records.indices.filter { records[$0].sourceKey == row.id && !used.contains(records[$0].id) }
             if candidates.isEmpty, currentCounts[row.fingerprint]?.count == 1,
                previousCounts[row.fingerprint]?.count == 1 {
                 candidates = records.indices.filter { records[$0].fingerprint == row.fingerprint && !used.contains(records[$0].id) }
+            }
+            if candidates.isEmpty, let provider = row.providerIdentity, currentProvider[provider]?.count == 1, previousProvider[provider]?.count == 1 {
+                candidates = records.indices.filter { records[$0].providerIdentity == provider && !used.contains(records[$0].id) }
             }
             if candidates.count == 1, let i = candidates.first {
                 if records[i].missingSince != nil {
@@ -141,14 +151,16 @@ struct CS01Store: Codable {
                     records[i].missingSince = nil
                     result.returned += 1
                 } else { result.unchanged += 1 }
-                if records[i].fingerprint != row.fingerprint { records[i].lastModifiedAt = date }
+                if records[i].fingerprint != row.fingerprint { records[i].lastModifiedAt = date; result.changed += 1 }
                 records[i].fingerprint = row.fingerprint
+                records[i].providerIdentity = row.providerIdentity
+                records[i].lastSnapshot = row
                 records[i].sourceKey = row.id
                 records[i].name = row.name
                 records[i].lastSeenAt = date
                 used.insert(records[i].id)
             } else {
-                let new = CS01Record(sourceKey: row.id, fingerprint: row.fingerprint, name: row.name, firstSeenAt: date, lastSeenAt: date)
+                let new = CS01Record(sourceKey: row.id, fingerprint: row.fingerprint, providerIdentity: row.providerIdentity, name: row.name, firstSeenAt: date, lastSeenAt: date, lastSnapshot: row)
                 records.append(new)
                 used.insert(new.id)
                 result.added += 1
@@ -197,7 +209,9 @@ struct CS01Store: Codable {
             "gemini": ("GEMINI_NODES", ""), "exclude": ("EXCLUDED_NODE_NAME_PARTS", "Россия")
         ]
         guard let pair = mapping[key] else { return [] }
-        return (variables[pair.0] ?? pair.1).split(separator: "|").map { CS01Rule(value: String($0).trimmingCharacters(in: .whitespaces)) }.filter { !$0.value.isEmpty }
+        let parts = (variables[pair.0] ?? pair.1).split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let russiaParts = (variables["RUSSIA_CHAIN_NODE_NAME_PARTS"] ?? "Россия").split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
+        return parts.filter { key != "exclude" || !russiaParts.contains($0.lowercased()) }.map { CS01Rule(value: $0) }
     }
 }
 #endif
