@@ -14,15 +14,17 @@ final class CS01Session: ObservableObject {
     private let engine = LocalGeneratorEngine()
     private var raw = ""
     private var key = ""
+    private(set) var sourceID = UUID()
     private var env: [String: String] = [:]
     private var query: [String: String] = [:]
 
-    func load(url: String, pasted: String, variables: [String: String], query: [String: String], refresh: Bool) async {
+    func load(sourceID: UUID, url: String, pasted: String, variables: [String: String], query: [String: String], refresh: Bool) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
         do {
-            let sourceKey = try CS01Store.sourceKey(url: url, pasted: pasted, variables: variables)
+            let sourceKey = sourceID.uuidString
+            self.sourceID = sourceID
             if sourceKey != key {
                 rows = []; raw = ""; ready = false; changes = nil
                 store = try CS01Store.load(sourceKey)
@@ -34,10 +36,10 @@ final class CS01Session: ObservableObject {
             if !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 source = pasted
                 base = try await engine.execute(variables: variables, subscription: source, query: query, preview: true)
-                date = Date(); stale = false
+                date = refresh ? Date() : store.lastSuccessfulUpdate ?? Date(); stale = false
             } else {
                 guard !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                let loaded = try await engine.loadSource(url.trimmingCharacters(in: .whitespacesAndNewlines), variables: variables, query: query, preview: true, storedOnly: !refresh)
+                let loaded = try await engine.loadSource(url.trimmingCharacters(in: .whitespacesAndNewlines), variables: variables, query: query, preview: true, storedOnly: !refresh, sourceID: sourceID)
                 source = loaded.sourceBody; base = loaded.result; date = loaded.savedAt; stale = loaded.stale
             }
             guard !Task.isCancelled, let catalog = base.catalog else { return }
@@ -51,7 +53,7 @@ final class CS01Session: ObservableObject {
             message = stale ? "Источник недоступен. Показана последняя успешная копия." : nil
         } catch {
             guard !Task.isCancelled else { return }
-            if refresh || ready { message = error.localizedDescription }
+            message = error.localizedDescription
         }
     }
 
@@ -84,6 +86,16 @@ final class CS01Session: ObservableObject {
         return result.catalog ?? []
     }
 
+    func inspect() async {
+        guard !busy, ready else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: store.policy, inspect: true)
+            if let graph = result.catalog { rows = graph }
+            generationError = result.generationError
+        } catch { message = error.localizedDescription }
+    }
     func setName(_ name: String) {
         guard !key.isEmpty, ready, !busy else { return }
         var candidate = store
@@ -117,7 +129,7 @@ enum CS01Category: String, CaseIterable, Identifiable {
         }
     }
     func matches(_ row: CS01Row) -> Bool {
-        switch self { case .white: row.white; case .russia: row.russia; case .gemini: row.gemini; case .exclude: !row.available }
+        switch self { case .white: row.white; case .russia: row.russia; case .gemini: row.gemini; case .exclude: !row.allowed }
     }
     func automatic(_ row: CS01Row) -> Bool {
         switch self { case .white: row.autoWhite; case .russia: row.autoRussia; case .gemini: row.autoGemini; case .exclude: false }
@@ -146,111 +158,164 @@ struct CS01Badge: View {
 }
 
 @MainActor
-struct CS01SubscriptionView: View {
-    @Binding var url: String
-    @Binding var pasted: String
-    let variables: [String: String]
-    let query: [String: String]
-    let onPolicyChange: () -> Void
+struct CS01WorkspaceView: View {
+    @State private var settings: CS01Settings?
     @StateObject private var session = CS01Session()
-    @State private var draftURL = ""
-    @State private var draftPasted = ""
-    @State private var draftName = ""
-    @State private var showURL = false
+    @State private var editing = false
     @State private var confirmReset = false
-    @State private var loaded = false
-
+    @State private var error: String?
+    private var configured: Bool {
+        guard let settings else { return false }
+        return !settings.subscriptionURL.isEmpty || !(settings.pastedSubscription ?? "").isEmpty
+    }
     var body: some View {
         List {
-            Section("Источник") {
-                TextField("Название", text: $draftName)
-                    .onSubmit { session.setName(draftName) }
-                HStack {
-                    if showURL {
-                        TextField("HTTPS-ссылка", text: $draftURL)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                    } else {
-                        SecureField("HTTPS-ссылка", text: $draftURL)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    }
-                    Button { showURL.toggle() } label: { Image(systemName: showURL ? "eye.slash" : "eye") }
-                        .buttonStyle(.borderless)
-                }
-                DisclosureGroup("Вставленный список вместо URL") {
-                    TextEditor(text: $draftPasted).frame(minHeight: 65)
-                        .font(.system(.footnote, design: .monospaced))
-                }
-                Button {
-                    url = draftURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                    pasted = draftPasted
-                    Task {
-                        await session.load(url: url, pasted: pasted, variables: variables, query: query, refresh: true)
-                        session.setName(draftName)
-                        onPolicyChange()
-                    }
-                } label: {
+            if let settings {
+                Section {
                     HStack {
-                        Label("Обновить подписку", systemImage: "arrow.clockwise")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(session.store.name).font(.headline)
+                            Text("Активная подписка").font(.caption).foregroundStyle(.secondary)
+                        }
                         Spacer()
-                        if session.busy { ProgressView() }
+                        Button { Task { await reload(refresh: true) } } label: {
+                            if session.busy { ProgressView() } else { Image(systemName: "arrow.clockwise") }
+                        }.buttonStyle(.borderless).disabled(!configured || session.busy)
+                        Menu {
+                            Button("Настройки получения") { editing = true }
+                            Button("Новый источник") {
+                                var next = settings; next.newSource()
+                                save(next)
+                                Task { await reload(refresh: false); editing = true }
+                            }
+                            ForEach(settings.otherSources) { other in
+                                Button("Источник \(other.id.uuidString.prefix(8))") {
+                                    var next = settings; next.select(other); save(next)
+                                    Task { await reload(refresh: false) }
+                                }
+                            }
+                            Button("Восстановить встроенную политику", role: .destructive) { confirmReset = true }
+                        } label: { Image(systemName: "ellipsis.circle") }.disabled(session.busy)
                     }
-                }.disabled(session.busy || (draftURL.isEmpty && draftPasted.isEmpty))
-                if let date = session.store.lastSuccessfulUpdate {
-                    LabeledContentBackport("Последнее обновление", value: date.formatted(date: .abbreviated, time: .shortened))
+                    CS01Counts(rows: session.rows)
+                    if let date = session.store.lastSuccessfulUpdate {
+                        LabeledContentBackport("Обновлено", value: date.formatted(date: .abbreviated, time: .shortened))
+                    }
+                    if let message = session.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                    if let changes = session.changes {
+                        Text("Новых \(changes.added) · изменённых \(changes.changed) · вернулись \(changes.returned) · исчезли \(changes.missing)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !configured {
+                        Button("Настроить источник") { editing = true }
+                    } else if !session.ready {
+                        Button("Загрузить каталог") { Task { await reload(refresh: true) } }.disabled(session.busy)
+                    }
+                    NavigationLink {
+                        CS01CatalogView(session: session, onChange: {}, onRefresh: { await reload(refresh: true) })
+                    } label: { Label("Узлы подписки", systemImage: "list.bullet") }
+                    .disabled(!session.ready)
+                    NavigationLink {
+                        CS01ClassificationView(session: session, variables: settings.variables, onChange: {})
+                    } label: { Label("Классификация", systemImage: "tag") }.disabled(!session.ready)
+                    NavigationLink {
+                        CS01RulesView(session: session, category: nil, variables: settings.variables, onChange: {})
+                    } label: { Label("Фильтрация", systemImage: "line.3.horizontal.decrease.circle") }.disabled(!session.ready)
+                    NavigationLink {
+                        CS01ArchiveView(session: session)
+                    } label: {
+                        HStack { Label("Архив", systemImage: "archivebox"); Spacer(); Text("\(session.store.records.filter { $0.missingSince != nil }.count)").foregroundStyle(.secondary) }
+                    }
+                } header: { Text("Подписка") }
+                Section("Генератор") {
+                    NavigationLink { LocalGeneratorView(page: .settings) } label: { Label("Параметры генератора", systemImage: "slider.horizontal.3") }
+                    NavigationLink { LocalGeneratorView(page: .generation) } label: { Label("Формирование конфигурации", systemImage: "doc.badge.plus") }.disabled(!session.ready)
+                    NavigationLink { StudioTechnicalConfigView() } label: { Label("Технический просмотр JSON", systemImage: "curlybraces") }
                 }
-                if let message = session.message {
-                    Label(message, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.secondary)
-                }
-                if let changes = session.changes {
-                    Text("Новых: \(changes.added) · прежних: \(changes.unchanged) · изменились: \(changes.changed) · вернулись: \(changes.returned) · исчезли: \(changes.missing)")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            Section {
-                CS01Counts(rows: session.rows)
-                if let error = session.generationError {
-                    Text("Проверка графа: \(error). Действующая конфигурация не изменена.").font(.caption).foregroundStyle(.secondary)
-                }
-                NavigationLink {
-                    CS01CatalogView(session: session, onChange: onPolicyChange)
-                } label: { Label("Узлы подписки", systemImage: "list.bullet") }
-                NavigationLink {
-                    CS01ClassificationView(session: session, variables: variables, onChange: onPolicyChange)
-                } label: { Label("Классификация", systemImage: "tag") }
-                NavigationLink {
-                    CS01RulesView(session: session, category: nil, variables: variables, onChange: onPolicyChange)
-                } label: { Label("Фильтрация", systemImage: "line.3.horizontal.decrease.circle") }
-                NavigationLink {
-                    CS01CatalogView(session: session, initialFilter: "excluded", onChange: onPolicyChange)
-                } label: { Label("Исключённые узлы", systemImage: "minus.circle") }
-                NavigationLink {
-                    CS01ArchiveView(session: session)
-                } label: {
-                    HStack { Label("Архив", systemImage: "archivebox"); Spacer(); Text("\(session.store.records.filter { $0.missingSince != nil }.count)").foregroundStyle(.secondary) }
-                }
-            }.disabled(!session.ready || session.busy)
-            Section {
-                Button("Восстановить встроенные настройки", role: .destructive) { confirmReset = true }
-                    .disabled(!session.ready || session.busy)
-            } footer: {
-                Text("Изменения сохраняются отдельно от JSON. Действующая VPN-конфигурация не меняется до формирования и применения нового профиля.")
+            } else {
+                if let error { Text(error).foregroundStyle(.secondary) } else { ProgressView() }
             }
         }
-        .navigationTitle("Подписка")
+        .navigationTitle("Config Studio")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Сбросить фильтры, классификацию и ручные назначения?", isPresented: $confirmReset, titleVisibility: .visible) {
+        .task { await restore() }
+        .onAppear { Task { await restore() } }
+        .sheet(isPresented: $editing) {
+            if let settings {
+                NavigationView {
+                    CS01SourceEditor(settings: settings, name: session.store.name) { draft, name in
+                        save(draft)
+                        editing = false
+                        Task { await reload(refresh: true); session.setName(name) }
+                    }
+                }.navigationViewStyle(.stack)
+            }
+        }
+        .confirmationDialog("Восстановить встроенную политику?", isPresented: $confirmReset, titleVisibility: .visible) {
             Button("Восстановить", role: .destructive) {
                 var candidate = session.store; candidate.reset()
-                Task { if await session.apply(candidate) { onPolicyChange() } }
+                Task { _ = await session.apply(candidate) }
             }
         }
-        .task {
-            guard !loaded else { return }
-            loaded = true; draftURL = url; draftPasted = pasted
-            await session.load(url: url, pasted: pasted, variables: variables, query: query, refresh: false)
-            draftName = session.store.name
+    }
+    private func restore() async {
+        guard !session.busy else { return }
+        do { settings = try CS01Settings.load(); await reload(refresh: false) }
+        catch { self.error = "Не удалось прочитать сохранённые настройки." }
+    }
+    private func save(_ next: CS01Settings) {
+        do { try next.save(); settings = next }
+        catch { self.error = "Не удалось сохранить настройки источника." }
+    }
+    private func reload(refresh: Bool) async {
+        guard let settings else { return }
+        await session.load(sourceID: settings.sourceID, url: settings.subscriptionURL, pasted: settings.pastedSubscription ?? "", variables: settings.variables, query: settings.query, refresh: refresh)
+    }
+}
+
+@MainActor
+private struct CS01SourceEditor: View {
+    @State var settings: CS01Settings
+    @State var name: String
+    let onSave: (CS01Settings, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var showURL = false
+    var body: some View {
+        Form {
+            Section("Источник") {
+                TextField("Название", text: $name)
+                HStack {
+                    if showURL { TextField("HTTPS URL", text: $settings.subscriptionURL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                    else { SecureField("HTTPS URL", text: $settings.subscriptionURL).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                    Button { showURL.toggle() } label: { Image(systemName: showURL ? "eye.slash" : "eye") }.buttonStyle(.borderless)
+                }
+                DisclosureGroup("Вставленный текст вместо URL") {
+                    TextEditor(text: Binding(get: { settings.pastedSubscription ?? "" }, set: { settings.pastedSubscription = $0 })).frame(minHeight: 80)
+                        .font(.system(.footnote, design: .monospaced))
+                }
+            }
+            Section("Получение") {
+                Picker("Формат запроса", selection: field("SUBSCRIPTION_CLIENT", default: "happ")) {
+                    Text("Happ → sing-box-LX").tag("happ"); Text("sing-box-LX").tag("legacy")
+                }
+                TextField("User-Agent", text: field("SUBSCRIPTION_HAPP_USER_AGENT"))
+                TextField("Locale", text: field("SUBSCRIPTION_HAPP_LOCALE"))
+                SecureField("HWID", text: field("SUBSCRIPTION_HAPP_HWID"))
+                TextField("Версия ОС", text: field("SUBSCRIPTION_HAPP_OS_VERSION"))
+                TextField("Модель устройства", text: field("SUBSCRIPTION_HAPP_DEVICE_MODEL"))
+            }
+            Section {
+                LabeledContentBackport("Source ID", value: settings.sourceID.uuidString)
+                Text("Изменение параметров не меняет идентификатор и политику источника. Для независимого списка создайте новый источник.").font(.caption).foregroundStyle(.secondary)
+            }
         }
-        .onDisappear { if !draftName.isEmpty { session.setName(draftName) } }
+        .navigationTitle("Настройки источника")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) { Button("Обновить") { onSave(settings, name) } }
+        }
+    }
+    private func field(_ key: String, default fallback: String = "") -> Binding<String> {
+        Binding(get: { settings.variables[key] ?? fallback }, set: { settings.variables[key] = $0 })
     }
 }
 
@@ -274,9 +339,9 @@ private struct CS01Counts: View {
         HStack {
             metric("Получено", rows.count)
             Spacer()
-            metric("Доступно", rows.filter(\.available).count)
+            metric("Разрешено", rows.filter(\.allowed).count)
             Spacer()
-            metric("Исключено", rows.filter { !$0.available }.count)
+            metric("Исключено", rows.filter { !$0.allowed }.count)
         }.padding(.vertical, 5)
     }
     private func metric(_ label: String, _ value: Int) -> some View {
@@ -292,94 +357,133 @@ private struct CS01CatalogView: View {
     @ObservedObject var session: CS01Session
     var initialFilter = "all"
     let onChange: () -> Void
+    var onRefresh: (() async -> Void)? = nil
     @State private var filter = "all"
     @State private var search = ""
-    @State private var grouping = "logical"
+    @AppStorage("cs01.catalog.grouping") private var grouping = "source"
+    @AppStorage("cs01.catalog.collapsed") private var collapsed = ""
+    @AppStorage("cs01.catalog.expanded") private var expanded = ""
     @State private var sortNewest = false
 
-    private var visible: [CS01Row] {
-        let items = session.rows.filter { row in
-            (filter == "all" || (filter == "available" ? row.available : !row.available)) &&
-            (search.isEmpty || [row.name, row.server, row.sni, row.transport, row.security, row.protocolName].joined(separator: " ").localizedCaseInsensitiveContains(search))
+    private var buckets: [(key: UUID, rows: [CS01Row])] {
+        let all = logicalGroups(session.rows)
+        let matched = all.filter { bucket in
+            bucket.rows.contains { row in
+                let status = filter == "all" || (filter == "available" && row.allowed) || (filter == "excluded" && !row.allowed) || (filter == "unsupported" && !row.technicallySupported) || (filter == "unused" && row.allowed && row.technicallySupported && !row.eligible)
+                return status && (search.isEmpty || [row.name, row.server, String(row.port), row.sni, row.transport, row.security, row.protocolName, (row.features ?? []).joined(separator: " "), (row.labels ?? []).joined(separator: " ")].joined(separator: " ").localizedCaseInsensitiveContains(search))
+            }
         }
-        return sortNewest ? items.sorted {
-            (session.store.record($0)?.firstSeenAt ?? .distantPast) > (session.store.record($1)?.firstSeenAt ?? .distantPast)
-        } : items
+        return sortNewest ? matched.sorted { a,b in
+            (a.rows.compactMap { session.store.record($0)?.firstSeenAt }.max() ?? .distantPast) > (b.rows.compactMap { session.store.record($0)?.firstSeenAt }.max() ?? .distantPast)
+        } : matched
     }
-    private var groups: [(String, [CS01Row])] {
-        if grouping == "flat" { return [("Все узлы", visible)] }
-        if grouping == "logical" { return [("Логические узлы", visible)] }
+    private var groups: [(String, [(key: UUID, rows: [CS01Row])])] {
         func key(_ row: CS01Row) -> String {
             switch grouping {
             case "protocol": return row.protocolName.uppercased()
             case "transport": return row.transport.uppercased()
             case "security": return row.security.uppercased()
-            case "country":
-                if let country = row.country, !country.isEmpty { return country }
-                let flag = row.name.prefix(1)
-                return flag.unicodeScalars.allSatisfy { (0x1F1E6...0x1F1FF).contains($0.value) } && flag.unicodeScalars.count == 2 ? String(flag) : "Не определено"
+            case "country": return row.country ?? "Не определено"
             case "category":
-                let tags = CS01Category.system.filter { $0.matches(row) }.map(\.letter)
+                let tags = CS01Category.system.filter { $0.matches(row) }.map(\.letter) + (row.labels ?? [])
                 return tags.isEmpty ? "Base" : tags.joined(separator: " · ")
             default: return session.store.name
             }
         }
-        var order: [String] = [], grouped: [String: [CS01Row]] = [:]
-        for row in visible {
-            let k = key(row)
+        var order: [String] = [], grouped: [String: [(key: UUID, rows: [CS01Row])]] = [:]
+        for bucket in buckets {
+            let values = Set(bucket.rows.map(key)).sorted()
+            let k = values.joined(separator: " / ")
             if grouped[k] == nil { order.append(k) }
-            grouped[k, default: []].append(row)
+            grouped[k, default: []].append(bucket)
         }
         return order.map { ($0, grouped[$0] ?? []) }
     }
-
+    private func ids(_ storage: String) -> Set<String> { Set(storage.split(separator: "|").map(String.init)) }
+    private func sectionID(_ name: String) -> String { session.sourceID.uuidString + ":" + grouping + ":" + Data(name.utf8).base64EncodedString() }
+    private func sectionBinding(_ name: String) -> Binding<Bool> {
+        let id = sectionID(name)
+        return Binding(get: { !ids(collapsed).contains(id) }, set: { value in
+            var set = ids(collapsed); if value { set.remove(id) } else { set.insert(id) }; collapsed = set.sorted().joined(separator: "|")
+        })
+    }
+    private func nodeBinding(_ id: UUID) -> Binding<Bool> {
+        let key = id.uuidString
+        return Binding(get: { ids(expanded).contains(key) || !search.isEmpty }, set: { value in
+            var set = ids(expanded); if value { set.insert(key) } else { set.remove(key) }; expanded = set.sorted().joined(separator: "|")
+        })
+    }
     var body: some View {
         List {
             Section {
-                CS01Counts(rows: session.rows)
                 Picker("Состав", selection: $filter) {
-                    Text("Все").tag("all"); Text("Доступные").tag("available"); Text("Исключённые").tag("excluded")
-                }.pickerStyle(.segmented)
-                Picker("Группировка", selection: $grouping) {
-                    Text("Логические узлы").tag("logical"); Text("Источник").tag("source")
-                    Text("Страна").tag("country"); Text("Категории").tag("category")
-                    Text("Протокол").tag("protocol"); Text("Транспорт").tag("transport")
-                    Text("Защита").tag("security"); Text("Без группировки").tag("flat")
+                    Text("Все").tag("all"); Text("Разрешённые").tag("available"); Text("Исключённые").tag("excluded")
+                    Text("Не поддерживаются").tag("unsupported"); Text("Не используются").tag("unused")
                 }
-                Toggle("Сначала новые", isOn: $sortNewest)
+                Picker("Группировка", selection: $grouping) {
+                    Text("Источник").tag("source"); Text("Страна").tag("country"); Text("Категории").tag("category")
+                    Text("Протокол").tag("protocol"); Text("Транспорт").tag("transport"); Text("Защита").tag("security")
+                }
             }
             ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
-                Section(group.0) {
-                    if grouping == "logical" {
-                        let buckets = logicalGroups(group.1)
-                        ForEach(buckets, id: \.key) { bucket in
+                Section {
+                    if sectionBinding(group.0).wrappedValue {
+                        ForEach(group.1, id: \.key) { bucket in
                             if bucket.rows.count > 1 {
-                                DisclosureGroup {
+                                DisclosureGroup(isExpanded: nodeBinding(bucket.key)) {
                                     NavigationLink {
                                         CS01LogicalView(session: session, logicalID: bucket.key, ids: bucket.rows.map(\.id), onChange: onChange)
-                                    } label: { Label("Настройки логического узла", systemImage: "slider.horizontal.3") }
+                                    } label: { Label("Настройки логического узла", systemImage: "slider.horizontal.3").font(.caption) }
                                     ForEach(bucket.rows) { row in nodeLink(row, variant: true) }
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack {
-                                            Text(bucket.rows[0].logicalName)
+                                            Text(bucket.rows[0].logicalName).font(.subheadline.weight(.medium))
                                             Spacer()
                                             ForEach(CS01Category.system.filter { c in bucket.rows.contains { c.matches($0) } }) { c in CS01Badge(category: c) }
                                         }
-                                        Text("\(bucket.rows.count) варианта" + (bucket.rows.contains { !$0.fallbackRole.isEmpty } ? " · Provider Fallback" : " подключения")).font(.caption).foregroundStyle(.secondary)
+                                        Text("\(bucket.rows.filter(\.allowed).count)/\(bucket.rows.count) разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             } else if let row = bucket.rows.first { nodeLink(row, variant: false) }
                         }
-                    } else { ForEach(group.1) { row in nodeLink(row, variant: false) } }
+                    }
+                } header: {
+                    HStack {
+                        Button { sectionBinding(group.0).wrappedValue.toggle() } label: {
+                            HStack { Image(systemName: sectionBinding(group.0).wrappedValue ? "chevron.down" : "chevron.right"); Text(group.0); Text("\(group.1.flatMap(\.rows).filter(\.allowed).count)/\(group.1.flatMap(\.rows).count)") }
+                        }.buttonStyle(.plain)
+                        Spacer()
+                        if let onRefresh, grouping == "source" {
+                            Button { Task { await onRefresh() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).disabled(session.busy)
+                            Menu {
+                                Button("Обновить") { Task { await onRefresh() } }
+                                Button("Свернуть все") { collapseAll(true) }
+                                Button("Развернуть все") { collapseAll(false) }
+                            } label: { Image(systemName: "ellipsis.circle") }
+                        }
+                    }.textCase(nil)
                 }
             }
-            if visible.isEmpty { Text("Нет совпадений").foregroundStyle(.secondary) }
+            if buckets.isEmpty { Text("Нет совпадений").foregroundStyle(.secondary) }
         }
-        .searchable(text: $search, prompt: "Название, сервер, SNI")
+        .searchable(text: $search, prompt: "Название, сервер, порт, SNI, транспорт")
         .navigationTitle("Узлы подписки")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if filter == "all" { filter = initialFilter } }
+        .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
+            Menu {
+                Button("Свернуть все") { collapseAll(true) }
+                Button("Развернуть все") { collapseAll(false) }
+                Toggle("Сначала новые", isOn: $sortNewest)
+            } label: { Image(systemName: "ellipsis.circle") }
+        } }
+        .onAppear { if filter == "all" { filter = initialFilter }; if grouping == "logical" || grouping == "flat" { grouping = "source" } }
+    }
+    private func collapseAll(_ value: Bool) {
+        for group in groups { sectionBinding(group.0).wrappedValue = !value }
+        var set = ids(expanded)
+        for bucket in buckets { if value { set.remove(bucket.key.uuidString) } else { set.insert(bucket.key.uuidString) } }
+        expanded = set.sorted().joined(separator: "|")
     }
 
     private func logicalGroups(_ items: [CS01Row]) -> [(key: UUID, rows: [CS01Row])] {
@@ -408,14 +512,14 @@ private struct CS01CatalogView: View {
                         if !features.isEmpty { Text(features.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
                         if !row.sni.isEmpty { Text("SNI: \(row.sni)").font(.caption2).foregroundStyle(.secondary) }
                     }
-                    if !row.available { Text(row.reasonText).font(.caption2).foregroundStyle(.secondary) }
+                    if !row.allowed || !row.eligible || !row.technicallySupported { Text(row.statusText).font(.caption2).foregroundStyle(.secondary) }
                     else if let record = session.store.record(row), Date().timeIntervalSince(record.firstSeenAt) < 86400 { Text("Новый").font(.caption2).foregroundStyle(CS01Category.russia.color) }
                 }
                 Spacer(minLength: 2)
                 ForEach(CS01Category.system.filter { $0.matches(row) }) { c in
                     CS01Badge(category: c, manual: c.manual(session.store.record(row).map { session.store.effectiveManual($0) } ?? .init()) == true)
                 }
-            }.opacity(row.available ? 1 : 0.55)
+            }.opacity(row.allowed ? 1 : 0.55)
         }
     }
 }
@@ -439,14 +543,14 @@ private struct CS01ClassificationView: View {
                                 Text((session.store.criteria[c.rawValue] ?? CS01Store.defaults(c.rawValue, variables: variables)).map(\.value).joined(separator: ", ")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer()
-                            Text("\(session.rows.filter { $0.available && c.matches($0) }.count)").foregroundStyle(.secondary)
+                            Text("\(session.rows.filter { $0.allowed && c.matches($0) }.count)").foregroundStyle(.secondary)
                         }
                     }
                 }
                 HStack {
                     VStack(alignment: .leading) { Text("Base"); Text("Доступные без W и R").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
-                    Text("\(session.rows.filter { $0.available && !$0.white && !$0.russia }.count)")
+                    Text("\(session.rows.filter { $0.allowed && !$0.white && !$0.russia }.count)")
                 }
             }
             Section {
@@ -484,6 +588,8 @@ private struct CS01RulesView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if category == nil {
                             Picker("Действие", selection: $rule.action) { Text("Включить").tag("include"); Text("Исключить").tag("exclude") }
+                        }
+                        Group {
                             Picker("Параметр", selection: $rule.field) {
                                 ForEach([("name","Название"),("protocol","Протокол"),("transport","Транспорт"),("security","Защита"),("server","Сервер"),("sni","SNI"),("port","Порт")], id: \.0) { item in Text(item.1).tag(item.0) }
                             }.onChange(of: rule.field) { field in rule.match = field == "port" ? "range" : "contains" }
@@ -492,7 +598,7 @@ private struct CS01RulesView: View {
                             Text("Содержит").tag("contains"); Text("Точно").tag("exact")
                             Text("Начинается с").tag("prefix"); Text("Заканчивается на").tag("suffix")
                             Text("Регулярное выражение").tag("regex")
-                            if category == nil { Text("Диапазон портов").tag("range") }
+                            if rule.field == "port" { Text("Диапазон портов").tag("range") }
                         }
                         TextField("Значение", text: $rule.value).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }.padding(.vertical, 4)
@@ -505,10 +611,10 @@ private struct CS01RulesView: View {
                 if checking { ProgressView() }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
                 CS01Counts(rows: previewRows)
-                ForEach(previewRows.filter { row in category.map { $0.matches(row) } ?? !row.available }) { row in
+                ForEach(previewRows.filter { row in category.map { $0.matches(row) } ?? !row.allowed }) { row in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(row.name).font(.subheadline)
-                        Text(row.available ? "\(row.server):\(row.port)" : row.reasonText).font(.caption).foregroundStyle(.secondary)
+                        Text(row.allowed ? "\(row.server):\(row.port)" : row.statusText).font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -576,7 +682,11 @@ private struct CS01NodeView: View {
                     if let record = session.store.record(row) {
                         LabeledContentBackport("В подписке с", value: record.firstSeenAt.formatted(date: .abbreviated, time: .omitted))
                     }
-                    Text(row.available ? "Доступен генератору" : row.reasonText).font(.footnote).foregroundStyle(.secondary)
+                    LabeledContentBackport("В подписке", value: "Да")
+                    LabeledContentBackport("Политика", value: row.allowed ? "Разрешён" : CS01Row.describe(row.userReason ?? row.reason))
+                    LabeledContentBackport("Поддержка парсером", value: row.technicallySupported ? "Поддерживается" : "Не поддерживается")
+                    LabeledContentBackport("Текущий профиль", value: row.eligible ? "Пригоден" : CS01Row.describe(row.profileReason ?? row.reason))
+                    LabeledContentBackport("В итоговом JSON", value: row.included.map { $0 ? "Да" : "Нет" } ?? "Не рассчитано")
                 }
                 Section("Доступность") {
                     Picker("Использовать узел", selection: mode(\.enabled)) { Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no") }
@@ -610,7 +720,10 @@ private struct CS01NodeView: View {
                         LabeledContentBackport("Fallback", value: row.fallbackRole == "primary" ? "Основной" : "Резервный")
                     }
                     Picker("Представление", selection: $detailLayer) { Text("Исходные").tag("source"); Text("Норм.").tag("normalized"); Text("Итоговые").tag("effective") }.pickerStyle(.segmented)
-                    if detailLayer == "effective", row.effectiveJSON == nil { Text("Граф не удалось сформировать с текущими настройками.").font(.caption).foregroundStyle(.secondary) }
+                    if detailLayer == "effective" {
+                        Button("Рассчитать итоговый граф") { Task { await session.inspect() } }.disabled(session.busy)
+                        if let error = session.generationError { Text(error).font(.caption).foregroundStyle(.secondary) }
+                    }
                     CS01TechnicalSections(json: passport(row))
                     NavigationLink {
                         ScrollView { Text(passport(row)).font(.system(.footnote, design: .monospaced)).textSelection(.enabled).padding() }
