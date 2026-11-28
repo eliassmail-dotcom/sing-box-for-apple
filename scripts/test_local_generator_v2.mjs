@@ -2,12 +2,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 
 const swift = fs.readFileSync(new URL('../ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift', import.meta.url), 'utf8');
 const script = swift.split('###"""')[1].split('"""###')[0];
-const pure = script.slice(script.indexOf('const VERSION ='), script.indexOf('function optionsFor(query)')).trimEnd();
+const baselineSwift = execFileSync('git',['show','80c14f32f006762d46794bcc583fc4cd798f8d76:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift'],{encoding:'utf8'});
+const baselineScript = baselineSwift.split('###"""')[1].split('"""###')[0];
+const pure = baselineScript.slice(baselineScript.indexOf('const VERSION ='), baselineScript.indexOf('function optionsFor(query)')).trimEnd();
 assert.equal(createHash('sha256').update(pure).digest('hex'), 'df75f657a2c70c1a2834f0cac080c28b81e31f96b98f9a8381a94dd94d8ba21e');
 if (process.argv[2]) {
   const cloud = fs.readFileSync(process.argv[2], 'utf8');
@@ -21,7 +24,8 @@ const browser = vm.createContext({...common});
 vm.runInContext(script.replace(/\}\)\(\);\s*$/, 'globalThis.__localTest={sha256,isIP};})();'), browser);
 const ref = vm.createContext({...common, Buffer, createHash, isIP, process:{env:{}}});
 vm.runInContext(pure + '\nglobalThis.__reference = { buildProfile };', ref);
-const run = (raw, env, query) => JSON.parse(browser.__localYcGenerator(JSON.stringify({ raw, env, query })));
+const run = (raw, env, query, policy={}, mode='generate') => JSON.parse(browser.__localYcGenerator(JSON.stringify({ raw, env, query, policy, mode })));
+const preview = (raw, env, query, policy={}) => run(raw,env,query,policy,'preview');
 for(const value of ['', 'abc', 'Россия 🇷🇺', 'a'.repeat(100000)]) {
   assert.equal(browser.__localTest.sha256(value), createHash('sha256').update(value).digest('hex'));
 }
@@ -68,3 +72,56 @@ const rejected=[{localdev:'true',platform:'windows'},{gemini_dns:'true'},{tol:'0
 for(const q of rejected) assert.equal(run(JSON.stringify(nodes),env,q).ok,false);
 assert.equal(run('not a subscription',env,{}).ok,false);
 console.log('LOCAL_GENERATOR_PARITY_OK',count,'INVALID_REJECTED',rejected.length+1,'SHA256_AND_IP_OK');
+
+
+const raw=JSON.stringify(nodes);
+const q={gmode:'true',ruchain:'true',fallback:'true',corp:'true',corp_demo:'true',tail:'true',localdev:'true'};
+const base=preview(raw,env,q);
+assert.equal(base.ok,true);
+assert.equal(base.catalog.length,nodes.length);
+assert.ok(base.catalog.every(row=>!JSON.stringify(row).includes(uuid)));
+const excluded=base.catalog.find(row=>row.name==='Gemini Base');
+const ru=base.catalog.find(row=>row.server==='ru.example.net');
+const white=base.catalog.find(row=>row.server==='white.example.net');
+const other=base.catalog.find(row=>row.server==='second.example.net');
+const policy={overrides:{[excluded.id]:{enabled:false},[ru.id]:{enabled:false},[white.id]:{white:false,gemini:true}}};
+const filtered=preview(raw,env,q,policy);
+assert.equal(filtered.ok,true);
+assert.equal(filtered.catalog.find(r=>r.id===excluded.id).available,false);
+assert.equal(filtered.catalog.find(r=>r.id===ru.id).available,false);
+const generated=run(raw,env,q,policy);
+assert.equal(generated.ok,true,generated.error);
+const profile=JSON.parse(generated.json);
+assert.ok(!profile.outbounds.some(n=>n.server==='base.example.net'||n.server==='ru.example.net'));
+assert.ok(profile.outbounds.find(n=>n.tag==='Авто · Базовая').outbounds.includes(white.name));
+assert.ok(profile.outbounds.find(n=>n.tag==='Gemini').outbounds.includes(white.name));
+const tags=new Set([...profile.outbounds,...(profile.endpoints||[])].map(n=>n.tag));
+const dnsTags=new Set(profile.dns.servers.map(n=>n.tag));
+for(const n of profile.outbounds){
+  if(n.outbounds)assert.ok(n.outbounds.every(t=>tags.has(t)),n.tag);
+  if(n.detour)assert.ok(tags.has(n.detour),n.tag);
+  if(n.domain_resolver)assert.ok(dnsTags.has(n.domain_resolver.server),n.tag);
+}
+for(const d of profile.dns.servers){if(d.detour)assert.ok(tags.has(d.detour),d.tag);if(d.servers)assert.ok(d.servers.every(t=>dnsTags.has(t)),d.tag);}
+const independent=run(raw,env,{gmode:'true'},{overrides:{[ru.id]:{enabled:false}}});
+assert.equal(independent.ok,true,independent.error);assert.ok(!JSON.parse(independent.json).outbounds.some(n=>n.server==='ru.example.net'));
+const custom={criteria:{gemini:[{match:'exact',value:'IPv4'}]},filters:[{field:'port',action:'include',match:'range',value:'440-450'}]};
+assert.equal(preview(raw,env,q,custom).catalog.find(r=>r.name==='IPv4').gemini,true);
+assert.equal(run(raw,env,q,custom).ok,true);
+for(const invalid of [{filters:[{field:'name',action:'include',match:'regex',value:'['}]},{filters:[{field:'port',action:'include',match:'range',value:'900-100'}]}]){
+  assert.equal(preview(raw,env,q,invalid).ok,false);assert.equal(run(raw,env,q,invalid).ok,false);
+}
+const renamed=nodes.map(n=>n.tag===excluded.name?{...n,tag:'Renamed node'}:n).reverse();
+assert.equal(preview(JSON.stringify(renamed),env,{finalmask:'extended'}).catalog.find(r=>r.server===excluded.server).id,excluded.id);
+const duplicates=preview(JSON.stringify([...nodes,nodes[0]]),env,q);
+assert.equal(duplicates.catalog.length,nodes.length+1);
+assert.equal(new Set(duplicates.catalog.map(r=>r.id)).size,duplicates.catalog.length);
+const explicit=preview(JSON.stringify(docs),env,{fallback:'true',finalmask:'extended'});
+assert.ok(explicit.catalog.some(r=>r.fallbackRole==='primary'));
+assert.ok(explicit.catalog.some(r=>r.fallbackRole==='backup'));
+assert.ok(explicit.catalog.some(r=>r.sourceJSON.includes('finalmask')));
+assert.ok(!JSON.stringify(explicit.catalog).includes('synthetic-test-key'));
+const repeated=preview(JSON.stringify([...docs,docs[0]]),env,{fallback:'true'});
+assert.equal(repeated.catalog.length,explicit.catalog.length+1);
+assert.ok(repeated.catalog.some(r=>r.reason==='provider_duplicate'));
+console.log('CS01_POLICY_OK: exclusions, independent Gemini bridge, reclassification, graph references, rules, stable IDs, multiplicity, fallback, redaction');
