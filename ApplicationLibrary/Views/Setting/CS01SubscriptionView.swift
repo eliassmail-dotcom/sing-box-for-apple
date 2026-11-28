@@ -307,6 +307,7 @@ private struct CS01CatalogView: View {
             case "transport": row.transport.uppercased()
             case "security": row.security.uppercased()
             case "country":
+                if let country = row.country, !country.isEmpty { return country }
                 let flag = row.name.prefix(1)
                 return flag.unicodeScalars.allSatisfy { (0x1F1E6...0x1F1FF).contains($0.value) } && flag.unicodeScalars.count == 2 ? String(flag) : "Не определено"
             case "category":
@@ -347,7 +348,7 @@ private struct CS01CatalogView: View {
                             if bucket.rows.count > 1 {
                                 DisclosureGroup {
                                     NavigationLink {
-                                        CS01LogicalView(session: session, ids: bucket.rows.map(\.id), onChange: onChange)
+                                        CS01LogicalView(session: session, logicalID: bucket.key, ids: bucket.rows.map(\.id), onChange: onChange)
                                     } label: { Label("Настройки логического узла", systemImage: "slider.horizontal.3") }
                                     ForEach(bucket.rows) { row in nodeLink(row, variant: true) }
                                 } label: {
@@ -357,7 +358,7 @@ private struct CS01CatalogView: View {
                                             Spacer()
                                             ForEach(CS01Category.system.filter { c in bucket.rows.contains { c.matches($0) } }) { c in CS01Badge(category: c) }
                                         }
-                                        Text("\(bucket.rows.count) варианта · Provider Fallback").font(.caption).foregroundStyle(.secondary)
+                                        Text("\(bucket.rows.count) варианта" + (bucket.rows.contains { !$0.fallbackRole.isEmpty } ? " · Provider Fallback" : " подключения")).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             } else if let row = bucket.rows.first { nodeLink(row, variant: false) }
@@ -377,8 +378,7 @@ private struct CS01CatalogView: View {
         var order: [UUID] = [], groups: [UUID: [CS01Row]] = [:]
         for row in items {
             guard let record = session.store.record(row) else { continue }
-            let confirmedPair = !row.fallbackRole.isEmpty && session.rows.filter { !$0.fallbackRole.isEmpty && $0.logicalName == row.logicalName }.count == 2
-            let id = confirmedPair ? record.logicalID : record.id
+            let id = record.logicalID
             if groups[id] == nil { order.append(id) }
             groups[id, default: []].append(row)
         }
@@ -393,14 +393,19 @@ private struct CS01CatalogView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(variant ? "\(row.security.uppercased()) · \(row.transport.uppercased())" : row.name)
                         .font(.subheadline.weight(.medium))
-                    Text(variant ? "\(row.server):\(row.port) · \(row.fallbackRole == "primary" ? "Основной" : "Резервный")" : "\(row.protocolName.uppercased()) · \(row.security.uppercased()) · \(row.transport.uppercased())")
+                    Text(variant ? "\(row.server):\(row.port)" : "\(row.protocolName.uppercased()) · \(row.security.uppercased()) · \(row.transport.uppercased())")
                         .font(.caption).foregroundStyle(.secondary)
+                    if variant {
+                        let features = (row.fallbackRole.isEmpty ? [] : [row.fallbackRole == "primary" ? "Основной" : "Резервный"]) + (row.features ?? [])
+                        if !features.isEmpty { Text(features.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
+                        if !row.sni.isEmpty { Text("SNI: \(row.sni)").font(.caption2).foregroundStyle(.secondary) }
+                    }
                     if !row.available { Text(row.reasonText).font(.caption2).foregroundStyle(.secondary) }
                     else if let record = session.store.record(row), Date().timeIntervalSince(record.firstSeenAt) < 86400 { Text("Новый").font(.caption2).foregroundStyle(CS01Category.russia.color) }
                 }
                 Spacer(minLength: 2)
                 ForEach(CS01Category.system.filter { $0.matches(row) }) { c in
-                    CS01Badge(category: c, manual: c.manual(session.store.record(row)?.manual ?? .init()) == true)
+                    CS01Badge(category: c, manual: c.manual(session.store.record(row).map { session.store.effectiveManual($0) } ?? .init()) == true)
                 }
             }.opacity(row.available ? 1 : 0.55)
         }
@@ -568,6 +573,9 @@ private struct CS01NodeView: View {
                 Section("Доступность") {
                     Picker("Использовать узел", selection: mode(\.enabled)) { Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no") }
                         .pickerStyle(.segmented)
+                    if let record = session.store.record(row), session.store.groupManual(record.logicalID).enabled == false {
+                        Text("Логический узел отключён целиком.").font(.caption).foregroundStyle(.secondary)
+                    }
                     Text("Отключение не удаляет запись из каталога. Принудительное включение не обходит неподдерживаемый протокол или выключенный пул.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -578,6 +586,9 @@ private struct CS01NodeView: View {
                             Picker(c.title, selection: categoryMode(c)) { Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no") }
                                 .pickerStyle(.segmented)
                             Text(c.automatic(row) ? "Автоматически: да" : "Автоматически: нет").font(.caption).foregroundStyle(.secondary)
+                            if let record = session.store.record(row), let inherited = c.manual(session.store.groupManual(record.logicalID)) {
+                                Text("Логический узел: " + (inherited ? "да" : "нет")).font(.caption2).foregroundStyle(.secondary)
+                            }
                         }
                     }
                     if !row.white && !row.russia { Text("Base").font(.caption).foregroundStyle(.secondary) }
@@ -662,9 +673,11 @@ private struct CS01TechnicalSections: View {
 @MainActor
 private struct CS01LogicalView: View {
     @ObservedObject var session: CS01Session
+    let logicalID: UUID
     let ids: [String]
     let onChange: () -> Void
     @State private var manual = CS01Override()
+    @State private var loaded = false
     var body: some View {
         List {
             Section("Варианты") {
@@ -683,11 +696,12 @@ private struct CS01LogicalView: View {
                 }
                 Button("Сохранить для всех вариантов") {
                     var copy = session.store
-                    for row in session.rows where ids.contains(row.id) { copy.setManual(manual, for: row) }
+                    copy.setGroupManual(manual, for: logicalID)
                     Task { if await session.apply(copy) { onChange() } }
                 }.disabled(session.busy)
             }
         }.navigationTitle("Логический узел").navigationBarTitleDisplayMode(.inline)
+            .onAppear { if !loaded { manual = session.store.groupManual(logicalID); loaded = true } }
     }
 }
 
