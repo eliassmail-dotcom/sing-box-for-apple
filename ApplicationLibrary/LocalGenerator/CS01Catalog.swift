@@ -102,6 +102,36 @@ struct CS01Row: Codable, Identifiable, Hashable {
     }
 }
 
+// Redacted evidence from an actual completed graph, never a second compiler.
+// Its identity covers the exact accepted source body, query, env and policy.
+// No raw graph or credentials are persisted in the evidence file.
+struct CS01GraphEvidence: Codable {
+    let signature: String
+    let generatedAt: Date
+    let coreValidated: Bool?
+    let rows: [CS01Row]
+    static func signature(raw: String, env: [String:String], query: [String:String], policy: CS01Policy) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try JSONSerialization.data(withJSONObject: [
+            "source":raw, "env":env, "query":query,
+            "policy":try JSONSerialization.jsonObject(with:encoder.encode(policy))
+        ],options:[.sortedKeys])
+        return SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+    }
+    @MainActor static func load(sourceID: UUID, signature: String) -> Self? {
+        guard let file = try? LocalGeneratorEngine.privateStorageURL("graph-\(sourceID.uuidString).json"),
+              let data = try? Data(contentsOf:file),
+              let evidence = try? JSONDecoder().decode(Self.self,from:data),
+              evidence.signature == signature else { return nil }
+        return evidence
+    }
+    @MainActor func save(sourceID: UUID) throws {
+        let file = try LocalGeneratorEngine.privateStorageURL("graph-\(sourceID.uuidString).json")
+        try JSONEncoder().encode(self).write(to:file,options:[.atomic,.completeFileProtection])
+    }
+}
+
 struct CS01Record: Codable, Identifiable, Hashable {
     var id = UUID()
     var logicalID = UUID()
