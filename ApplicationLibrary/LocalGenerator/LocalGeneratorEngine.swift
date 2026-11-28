@@ -87,7 +87,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         try await execute(variables: variables, subscription: subscription, query: query)
     }
 
-    func execute(variables: [String: String], subscription: String, query: [String: String], policy: CS01Policy = .init(), preview: Bool = false) async throws -> Result {
+    func execute(variables: [String: String], subscription: String, query: [String: String], policy: CS01Policy = .init(), preview: Bool = false, inspect: Bool = false) async throws -> Result {
         let body = subscription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty && body.utf8.count <= 2 * 1024 * 1024 else {
             throw GeneratorError.invalidInput("Пустая подписка или превышен лимит 2 МБ")
@@ -124,7 +124,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         guard policyData.count <= 1_000_000 else { throw GeneratorError.invalidInput("Слишком много настроек подписки") }
         let input: [String: Any] = [
             "env": variables, "raw": subscription, "query": query,
-            "policy": try JSONSerialization.jsonObject(with: policyData), "mode": preview ? "preview" : "generate",
+            "policy": try JSONSerialization.jsonObject(with: policyData), "mode": inspect ? "inspect" : preview ? "preview" : "generate",
         ]
         let settingsData = try JSONSerialization.data(withJSONObject: ["env": variables, "query": query])
         guard settingsData.count <= 120_000 else {
@@ -144,7 +144,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             }
             try Task.checkCancellation()
             let result = try JSONDecoder().decode(Result.self, from: response)
-            guard result.ok, preview ? result.catalog != nil : !(result.json ?? "").isEmpty else {
+            guard result.ok, (preview || inspect) ? result.catalog != nil : !(result.json ?? "").isEmpty else {
                 throw GeneratorError.generation(result.error ?? "UNCLASSIFIED_FAILURE")
             }
             return result
@@ -325,7 +325,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         try await loadSource(rawURL, variables: variables, query: query, preview: false)
     }
 
-    func loadSource(_ rawURL: String, variables: [String: String], query: [String: String], preview: Bool, storedOnly: Bool = false) async throws -> GeneratedSubscription {
+    func loadSource(_ rawURL: String, variables: [String: String], query: [String: String], preview: Bool, storedOnly: Bool = false, sourceID: UUID? = nil) async throws -> GeneratedSubscription {
         guard let url = URL(string: rawURL), url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
             throw GeneratorError.invalidInput("Адрес подписки должен быть корректным HTTPS URL")
@@ -335,6 +335,23 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             throw GeneratorError.invalidInput("SUBSCRIPTION_CLIENT: happ или legacy")
         }
         let key = try Self.cacheKey(rawURL, variables: variables)
+        let snapshotURL = try sourceID.map { try Self.privateStorageURL("snapshot-\($0.uuidString).json") }
+        func readSnapshot(_ file: URL) -> CachedSubscription? {
+            guard let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 5 * 1024 * 1024,
+                  let data = try? Data(contentsOf: file),
+                  let cache = try? JSONDecoder().decode(CachedSubscription.self, from: data),
+                  Date().timeIntervalSince(cache.savedAt) >= 0 else { return nil }
+            return cache
+        }
+        func acceptSnapshot(_ cache: CachedSubscription) throws {
+            if let snapshotURL {
+                try JSONEncoder().encode(cache).write(to: snapshotURL, options: [.atomic, .completeFileProtection])
+            }
+        }
+        if storedOnly, let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
+            let generated = try await execute(variables: variables, subscription: snapshot.body, query: query, preview: preview)
+            return GeneratedSubscription(result: generated, origin: "Последняя принятая подписка", sourceBody: snapshot.body, savedAt: snapshot.savedAt, stale: snapshot.key != key)
+        }
         let modes = storedOnly ? [] : client == "legacy" ? ["legacy"] : ["happ", "legacy"]
         var sourceError: Error = GeneratorError.httpUnavailable
         for mode in modes {
@@ -345,8 +362,9 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                     from: rawURL, headers: headers
                 )
                 let generated = try await execute(variables: variables, subscription: body, query: query, preview: preview)
-                if preview, !(generated.catalog ?? []).contains(where: { $0.protocolName == "vless" && $0.reason != "unsupported_node" && $0.server != "0.0.0.0" }) { throw GeneratorError.generation("SUBSCRIPTION_NO_USABLE_NODES") }
+                if preview, !(generated.catalog ?? []).contains(where: { $0.protocolName == "vless" && $0.technicallySupported && $0.server != "0.0.0.0" }) { throw GeneratorError.generation("SUBSCRIPTION_NO_USABLE_NODES") }
                 let savedAt = Date()
+                try acceptSnapshot(CachedSubscription(key: key, savedAt: savedAt, body: body))
                 // Never replace a good source with an invalid/partial response.
                 if let cacheURL = try? Self.privateStorageURL(preview ? "source-\(key).json" : "source.json"),
                    let cache = try? JSONEncoder().encode(CachedSubscription(key: key, savedAt: savedAt, body: body)) {
@@ -362,6 +380,10 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 if error is URLError { break }
             }
         }
+        if let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
+            let generated = try await execute(variables: variables, subscription: snapshot.body, query: query, preview: preview)
+            return GeneratedSubscription(result: generated, origin: "Последняя принятая подписка", sourceBody: snapshot.body, savedAt: snapshot.savedAt, stale: true)
+        }
         if let cacheURL = try? Self.privateStorageURL(preview ? "source-\(key).json" : "source.json"),
            let size = (try? cacheURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
            size <= 5 * 1024 * 1024,
@@ -370,6 +392,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
            cache.key == key, Date().timeIntervalSince(cache.savedAt) >= 0,
            (preview || Date().timeIntervalSince(cache.savedAt) < 30 * 60) {
             let generated = try await execute(variables: variables, subscription: cache.body, query: query, preview: preview)
+            try acceptSnapshot(cache)
             return GeneratedSubscription(result: generated, origin: preview ? "Последняя успешная подписка" : "Последняя успешная подписка · кеш до 30 мин", sourceBody: cache.body, savedAt: cache.savedAt, stale: !storedOnly)
         }
         throw sourceError
