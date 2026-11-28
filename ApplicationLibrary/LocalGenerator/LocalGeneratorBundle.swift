@@ -2,8 +2,8 @@ import Foundation
 
 /// Immutable local profile compiler: yfvlconf 660b917f48d7b96cd029699e8d73a2091574a333 (alpha.61).
 /// Server authentication, network fetches and Yandex storage are excluded.
-/// The deterministic parser, DNS, groups, routing and validators are shared
-/// verbatim with the pinned cloud source.
+/// CS-01 adds a local catalog and policy boundary to the pinned compiler.
+/// DNS, routing, and existing graph construction remain derived from alpha.61.
 public enum LocalGeneratorBundle {
     public static func javascript() throws -> String { source }
     private static let source = ###"""
@@ -1074,7 +1074,7 @@ function parseSubscription(input, extended = false, dedup = false, pairRegistry 
     if (!raw.includes('vless://') && !raw.includes('\n')) {
       try {
         const decoded = Buffer.from(raw.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
-        if (decoded.includes('vless://')) raw = decoded;
+        if (decoded.includes('vless://') || (catalog && /^[a-z][a-z0-9+.-]*:\/\//i.test(decoded.trim()))) raw = decoded;
       } catch (_) { /* Keep the original payload; validation below reports the format. */ }
     }
     const links = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -1085,7 +1085,8 @@ function parseSubscription(input, extended = false, dedup = false, pairRegistry 
       if(vless){try{node=parseVlessUri(line,extended)}catch(_){} sourceNodes.push(node);}
       else if(catalog&&line.startsWith('trojan://')){try{node=parseTrojanUri(line)}catch(_){}}
       if(catalog){let display=node; if(!display){const type=line.split('://')[0];try{const u=new URL(line);display={type,tag:decodeURIComponent(u.hash.slice(1))||type,server:u.hostname,server_port:Number(u.port)||undefined}}catch(_){display={type,tag:type}}}
-      catalog.push({ordinal,node:display,sourceTag:display.tag,raw:{uri:line},legacy:vless});}
+      let source={uri:line};try{const u=new URL(line);source={uri:line,scheme:u.protocol,server:u.hostname,port:u.port,parameters:Object.fromEntries(u.searchParams)};}catch(_){}
+      catalog.push({ordinal,node:display,sourceTag:display.tag,raw:source,legacy:vless});}
     }
   }
 
@@ -1126,6 +1127,17 @@ function csRedact(value,key='') {
   if(typeof value==='string')return value.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,'•••').replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi,'$1•••@').replace(/([?&](?:token|key|auth|password|secret|id)=)[^&#\s]+/gi,'$1•••').slice(0,8192);
   return value;
 }
+function csFingerprint(record) {
+  const raw=record.raw||record.normalized||record.node||{};
+  let identity;
+  if(typeof raw.uri==='string'){
+    try{const u=new URL(raw.uri);identity={protocol:u.protocol,username:u.username,password:u.password,hostname:u.hostname,port:u.port,path:u.pathname,query:[...u.searchParams].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))}}catch(_){identity={uri:raw.uri.split('#')[0]}}
+  }else{
+    identity=structuredClone(raw);
+    for(const key of ['tag','name','remarks','displayName','display_name'])delete identity[key];
+  }
+  return sha256(JSON.stringify(canonicalize(identity)));
+}
 function csPrepare(raw,env,options,policy={}) {
   const criteria=policy.criteria||{}, overrides=policy.overrides||{}, filters=policy.filters||[];
   if(!Array.isArray(filters)||filters.length>128)throw Error('CS01_INVALID_RULE');
@@ -1141,7 +1153,7 @@ function csPrepare(raw,env,options,policy={}) {
   records.sort((a,b)=>(a.ordinal||0)-(b.ordinal||0));
   const counts=new Map(), same=new Map(), seq=new Map();
   for(const r of records){
-    const n=r.normalized||r.node||{};r.fingerprint=createArchiveFingerprint(n);
+    const n=r.normalized||r.node||{};r.fingerprint=csFingerprint(r);
     r.fullKey=r.fingerprint+':'+sha256(String(r.sourceTag||n.tag||''));
     counts.set(r.fingerprint,(counts.get(r.fingerprint)||0)+1);same.set(r.fullKey,(same.get(r.fullKey)||0)+1);
   }
@@ -1477,7 +1489,7 @@ function buildRouteConfiguration(includeCorp = false, includeDemo = false, torre
 // AFTER the base profile passes the unchanged v2.0-alpha validators.
 function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false, interrupt = false, tolerance = undefined, studio = null, geminiTags = null) {
   const keywords = parseNameParts(env.GEMINI_NODES, '');
-  if (!studio && (!keywords.length || keywords.length > 32 || String(env.GEMINI_NODES).length > 1024)) {
+  if (!studio?.active && (!keywords.length || keywords.length > 32 || String(env.GEMINI_NODES).length > 1024)) {
     throw new Error('GEMINI_NODES_NOT_CONFIGURED');
   }
   const toleranceOption = tolerance === undefined ? {} : { tolerance };
@@ -1487,7 +1499,7 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
   const strategyLeaves = strategy.outbounds
     .map((tag) => byTag.get(tag))
     .filter((item) => item?.type === 'vless' && !item.detour);
-  const exits = strategyLeaves.filter((item) => studio ? geminiTags.has(item.tag) : nameMatchesLiteral(item.tag, keywords));
+  const exits = strategyLeaves.filter((item) => studio?.active ? geminiTags.has(item.tag) : nameMatchesLiteral(item.tag, keywords));
   if (!exits.length) throw new Error('NO_GEMINI_NODES_MATCHED');
 
   const G = Object.freeze({
@@ -1877,12 +1889,12 @@ function buildProfile(subscription, env = process.env, options = {}) {
   const nodes = [];
   const russiaNodes = [];
 
-  const studio=options.studio?.active?options.studio:null;
+  const studio=options.studio||null;
   const providerPairs = studio ? studio.pairs : options.fallback === true ? [] : null;
   const acceptedSourceTags = new Map(), studioWhiteTags=new Set(), studioGeminiTags=new Set();
   const subscriptionNodes = studio ? studio.accepted : parseSubscription(subscription, options.finalMaskExtended === true, options.dedup === true, providerPairs).filter((node) =>
     !noXhttp || node.transport?.type !== 'xhttp');
-  if(studio)for(const n of studio.bridge){delete n.sourceFinalMask;delete n.sourceFinalMaskExt;}
+  if(studio)for(const n of studio.bridge){if(!studio.accepted.includes(n)){delete n.sourceFinalMask;delete n.sourceFinalMaskExt;}}
   const finalMaskByTag = new Map();
   const extendedMaskByTag = new Map();
   const seenConnections = new Set();
@@ -1919,7 +1931,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
     const tag = uniqueOutboundTag(node.tag, usedTags);
     const normalizedNode = { ...node, tag };
     if (providerPairs && (!studio||decision.legacy) && !isRussiaNode && !isWhiteNode) acceptedSourceTags.set(node.tag,tag);
-    if(studio&&isWhiteNode)studioWhiteTags.add(tag);
+    if(studio&&(studio.active?isWhiteNode:nameMatches(tag,whitelistParts)))studioWhiteTags.add(tag);
     if(studio&&decision.gemini)studioGeminiTags.add(tag);
     if (isIP(node.server) === 0) normalizedNode.domain_resolver = { server: DNS_TAGS.bootstrap.resolver };
     if (isRussiaNode) russiaNodes.push(normalizedNode);
