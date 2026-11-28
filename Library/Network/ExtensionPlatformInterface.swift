@@ -3,6 +3,9 @@ import Libbox
 import NetworkExtension
 import os
 import UserNotifications
+#if os(iOS)
+    import Darwin
+#endif
 #if os(macOS)
     import CoreWLAN
 #endif
@@ -14,6 +17,9 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
     private static let logger = Logger(category: "ExtensionPlatformInterface")
     private let tunnel: ExtensionProvider
     private var networkSettings: NEPacketTunnelNetworkSettings?
+    #if os(iOS)
+        private let tunReuse = TUNSettingsReuseState()
+    #endif
 
     init(_ tunnel: ExtensionProvider) {
         self.tunnel = tunnel
@@ -205,10 +211,30 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
             settings.proxySettings = proxySettings
         }
 
+        #if os(iOS)
+            // The provider owns the original descriptor; Libbox duplicates it
+            // for each new service. Never retain or close a Go-owned descriptor.
+            let signature = TUNNetworkSettingsKey(settings)
+            if let fd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32,
+               fd >= 0, fcntl(fd, F_GETFD) != -1,
+               tunReuse.matches(signature, fd: fd) {
+                networkSettings = settings
+                ret0_.pointee = fd
+                DiagnosticsLog.record("tunnel.tun.reuse", result: .pass)
+                return
+            }
+            let generation = tunReuse.invalidate()
+        #endif
         networkSettings = settings
         try await tunnel.setTunnelNetworkSettings(settings)
 
         if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32 {
+            #if os(iOS)
+                if tunFd >= 0, fcntl(tunFd, F_GETFD) != -1 {
+                    tunReuse.recordApplied(signature, fd: tunFd, generation: generation)
+                }
+                DiagnosticsLog.record("tunnel.tun.configure", result: .pass)
+            #endif
             ret0_.pointee = tunFd
             return
         }
@@ -415,6 +441,10 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
     }
 
     public func clearDNSCache() {
+        #if os(iOS)
+            tunReuse.invalidate()
+            defer { tunReuse.invalidate() }
+        #endif
         guard let networkSettings else {
             return
         }
@@ -530,6 +560,10 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         if proxySettings.httpEnabled == isEnabled {
             return
         }
+        #if os(iOS)
+            tunReuse.invalidate()
+            defer { tunReuse.invalidate() }
+        #endif
         proxySettings.httpEnabled = isEnabled
         proxySettings.httpsEnabled = isEnabled
         networkSettings.proxySettings = proxySettings
@@ -552,6 +586,9 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
     }
 
     func reset() {
+        #if os(iOS)
+            tunReuse.invalidate()
+        #endif
         networkSettings = nil
         nwMonitor?.cancel()
         nwMonitor = nil
