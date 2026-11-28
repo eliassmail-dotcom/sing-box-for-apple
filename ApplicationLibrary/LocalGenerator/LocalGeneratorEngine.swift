@@ -38,6 +38,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
     private var pageContinuation: CheckedContinuation<Void, Error>?
     private var pageTimeoutTask: Task<Void, Never>?
     private var generationInProgress = false
+    private var pageReady = false
 
     // Constrain the response *during* streaming, not only after URLSession
     // has already allocated the entire HTTP body.
@@ -101,12 +102,21 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             generationInProgress = false
             pageTimeoutTask?.cancel()
             pageTimeoutTask = nil
-            webView?.stopLoading()
-            webView?.navigationDelegate = nil
-            webView = nil
         }
         let script = try LocalGeneratorBundle.javascript()
-        try await preparePage()
+        try Task.checkCancellation()
+        // Reuse the same isolated page for sequential catalog previews and generation.
+        // A fresh page per keystroke creates unnecessary WebContent processes.
+        if !pageReady || webView == nil {
+            do {
+                try await preparePage()
+                pageReady = true
+            } catch {
+                discardPage()
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                throw GeneratorError.javascriptUnavailable
+            }
+        }
         guard let webView else { throw GeneratorError.javascriptUnavailable }
         // Never embed untrusted input into executable JavaScript source.
         // The payload is UTF-8 JSON, then Base64-encoded and decoded in WebKit.
@@ -123,27 +133,45 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         let inputData = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
         let encoded = inputData.base64EncodedString()
         do {
+            // The compiler IIFE is re-evaluated on each invocation; no policy
+            // or subscription is retained in its closure between calls.
+            try Task.checkCancellation()
             _ = try await webView.evaluateJavaScript(script)
             let execute = "globalThis.__localYcGenerator(new TextDecoder().decode(Uint8Array.from(atob('" + encoded + "'), c => c.charCodeAt(0))))"
             guard let rawResult = try await webView.evaluateJavaScript(execute) as? String,
                   let response = rawResult.data(using: .utf8) else {
                 throw GeneratorError.javascriptUnavailable
             }
+            try Task.checkCancellation()
             let result = try JSONDecoder().decode(Result.self, from: response)
             guard result.ok, preview ? result.catalog != nil : !(result.json ?? "").isEmpty else {
                 throw GeneratorError.generation(result.error ?? "UNCLASSIFIED_FAILURE")
             }
             return result
         } catch let error as GeneratorError {
+            if case .javascriptUnavailable = error { discardPage() }
             throw error
+        } catch is CancellationError {
+            discardPage()
+            throw CancellationError()
         } catch {
+            discardPage()
             // Raw WKJavaScriptExceptionMessage may contain parts of the script or
             // user data. Never send it to UI logs, crash reporters, or alerts.
             throw GeneratorError.javascriptUnavailable
         }
     }
 
+    private func discardPage() {
+        pageReady = false
+        finishPage(error: GeneratorError.javascriptUnavailable)
+        webView?.navigationDelegate = nil
+        webView?.stopLoading()
+        webView = nil
+    }
+
     private func preparePage() async throws {
+        discardPage()
         let settings = WKWebViewConfiguration()
         settings.websiteDataStore = .nonPersistent()
         settings.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -165,7 +193,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 pageTimeoutTask?.cancel()
                 pageTimeoutTask = Task { @MainActor [weak self] in
                     do {
-                        try await Task.sleep(nanoseconds: 10_000_000_000)
+                        try await Task.sleep(nanoseconds: 20_000_000_000)
                     } catch {
                         return
                     }
@@ -212,7 +240,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === self.webView else { return }
-        finishPage(error: GeneratorError.javascriptUnavailable)
+        discardPage()
     }
 
 
