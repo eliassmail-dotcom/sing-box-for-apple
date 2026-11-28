@@ -67,10 +67,12 @@ public struct LocalGeneratorView: View {
 
     private var sourceSection: some View {
         Section("Исходная подписка") {
-            TextField("HTTPS-ссылка провайдера", text: $subscriptionURL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
+            labeledField("HTTPS-ссылка провайдера") {
+                TextField("https://…", text: $subscriptionURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+            }
             Text("Или вставьте исходную подписку / список узлов:")
                 .font(.footnote).foregroundStyle(.secondary)
             TextEditor(text: $pastedSubscription)
@@ -105,11 +107,11 @@ public struct LocalGeneratorView: View {
                 get: { query["torrent"] == "direct" },
                 set: { query["torrent"] = $0 ? "direct" : nil }
             ))
-            variableField("GEMINI_NODES", "Gemini: фрагменты имён через |")
-            variableField("EXCLUDED_NODE_NAME_PARTS", "Исключённые узлы")
-            variableField("WHITELIST_NODE_NAME_PARTS", "Белые узлы")
-            variableField("RUSSIA_CHAIN_NODE_NAME_PARTS", "Российские мосты")
-            Text("Для gmode=true укажите GEMINI_NODES точно так же, как в Яндекс Функции.")
+            variableField("GEMINI_NODES", "Gemini: фрагменты имён", hint: "Gemini")
+            variableField("EXCLUDED_NODE_NAME_PARTS", "Исключить из всей конфигурации", hint: "Россия")
+            variableField("WHITELIST_NODE_NAME_PARTS", "Белые узлы", hint: "белый")
+            variableField("RUSSIA_CHAIN_NODE_NAME_PARTS", "Российские мосты", hint: "Россия")
+            Text("Разделяйте фрагменты имён символом |. Белые узлы автоматически отделяются от базовой группы: не добавляйте их в общие исключения. Российские мосты сохраняются при включённых цепочках. Для gmode=true укажите GEMINI_NODES как в Яндекс Функции.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
@@ -129,8 +131,10 @@ public struct LocalGeneratorView: View {
                 Text("Включён").tag("true")
                 Text("Extended").tag("extended")
             }
-            TextField("Tolerance, мс (по умолчанию ядра)", text: queryBinding("tol", fallback: ""))
-                .keyboardType(.numberPad)
+            labeledField("Tolerance, мс") {
+                TextField("По умолчанию ядра", text: queryBinding("tol", fallback: ""))
+                    .keyboardType(.numberPad)
+            }
         }
     }
 
@@ -157,12 +161,16 @@ public struct LocalGeneratorView: View {
             DisclosureGroup("Параметры Happ") {
                 variableField("SUBSCRIPTION_HAPP_USER_AGENT", "User-Agent")
                 variableField("SUBSCRIPTION_HAPP_LOCALE", "Locale")
-                SecureField("HWID (если используется)", text: environmentBinding("SUBSCRIPTION_HAPP_HWID"))
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                labeledField("HWID (если используется)") {
+                    SecureField("Не задан", text: environmentBinding("SUBSCRIPTION_HAPP_HWID"))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
                 variableField("SUBSCRIPTION_HAPP_OS_VERSION", "Версия ОС")
                 variableField("SUBSCRIPTION_HAPP_DEVICE_MODEL", "Модель устройства")
             }
-            TextField("Название локального профиля", text: $profileName)
+            labeledField("Название локального профиля") {
+                TextField("Локальный VPN", text: $profileName)
+            }
         }
     }
 
@@ -240,10 +248,23 @@ public struct LocalGeneratorView: View {
         Binding(get: { variables[key] ?? fallback }, set: { variables[key] = $0 })
     }
 
-    private func variableField(_ key: String, _ title: String) -> some View {
-        TextField(title, text: environmentBinding(key))
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
+    private func labeledField<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+            content()
+                .accessibilityLabel(Text(title))
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func variableField(_ key: String, _ title: String, hint: String = "Не задано") -> some View {
+        labeledField(title) {
+            TextField(hint, text: environmentBinding(key))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        }
     }
 
     private func flag(_ key: String, _ label: String) -> some View {
