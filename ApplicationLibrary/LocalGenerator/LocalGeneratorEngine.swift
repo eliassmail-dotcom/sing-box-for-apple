@@ -1,8 +1,9 @@
 #if os(iOS)
 import Foundation
+import CryptoKit
 import WebKit
 
-/// Executes the verified Yandex v1.4.48r5 generator in
+/// Executes the pinned alpha.61 generator in
 /// a network-disabled ephemeral WebKit context. Only native URLSession fetches
 /// the source subscription. No token, subscription or generated JSON is logged.
 @MainActor
@@ -39,7 +40,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
     // Constrain the response *during* streaming, not only after URLSession
     // has already allocated the entire HTTP body.
     static func appendLimitedSubscriptionByte(
-        _ byte: UInt8, to data: inout Data, limit: Int = 2_000_000
+        _ byte: UInt8, to data: inout Data, limit: Int = 2 * 1024 * 1024
     ) throws {
         guard data.count < limit else {
             throw GeneratorError.invalidInput("Подписка превышает лимит 2 МБ")
@@ -78,10 +79,10 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
     /// The body is already fetched by URLSession, or pasted by the user.
     public func generate(
         variables: [String: String], subscription: String,
-        variant: String, core: String, platform: String, log: String
+        query: [String: String]
     ) async throws -> Result {
         let body = subscription.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty && body.utf8.count <= 2_000_000 else {
+        guard !body.isEmpty && body.utf8.count <= 2 * 1024 * 1024 else {
             throw GeneratorError.invalidInput("Пустая подписка или превышен лимит 2 МБ")
         }
         guard !generationInProgress else {
@@ -104,8 +105,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         // Never embed untrusted input into executable JavaScript source.
         // The payload is UTF-8 JSON, then Base64-encoded and decoded in WebKit.
         let input: [String: Any] = [
-            "env": variables, "raw": subscription, "variant": variant,
-            "core": core, "platform": platform, "log": log,
+            "env": variables, "raw": subscription, "query": query,
         ]
         let inputData = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
         let encoded = inputData.base64EncodedString()
@@ -202,71 +202,140 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         finishPage(error: GeneratorError.javascriptUnavailable)
     }
 
-    public struct SubscriptionPayload {
-        public enum Origin: String { case direct, yandexProxy }
-        public let text: String
-        public let origin: Origin
+
+    public struct GeneratedSubscription {
+        public let result: Result
+        public let origin: String
     }
 
-    /// Direct first. Only connectivity failures or explicit access-blocking
-    /// HTTP statuses may trigger the optional Yandex proxy. A malformed or
-    /// unauthorized subscription must never silently become another profile.
-    public static func loadSubscription(
-        from rawURL: String, userAgent: String,
-        proxyURL: String? = nil, proxyToken: String? = nil
-    ) async throws -> SubscriptionPayload {
-        do {
-            let text = try await fetchSubscription(from: rawURL, userAgent: userAgent,
-                                                    proxyKey: nil)
-            return SubscriptionPayload(text: text, origin: .direct)
-        } catch {
-            let eligible: Bool
-            if error is URLError {
-                eligible = true
-            } else if let failure = error as? GeneratorError, case .httpUnavailable = failure {
-                eligible = true
-            } else {
-                eligible = false
-            }
-            guard eligible,
-                  let proxyURL, !proxyURL.isEmpty,
-                  let proxyToken, proxyToken.utf8.count >= 32 else { throw error }
-            // The fixed source URL is configured on the Yandex server. Never
-            // forward the original subscription URL or its query token.
-            guard var components = URLComponents(string: proxyURL),
-                  components.scheme?.lowercased() == "https",
-                  let host = components.host, !host.isEmpty,
-                  components.user == nil, components.password == nil else {
-                throw GeneratorError.invalidInput("Адрес резервной Яндекс-функции должен быть HTTPS")
-            }
-            if components.queryItems?.contains(where: { $0.name.lowercased() == "source" }) == true {
-                throw GeneratorError.invalidInput("Параметр source добавляется автоматически")
-            }
-            components.queryItems = (components.queryItems ?? []) +
-                [URLQueryItem(name: "source", value: "subscription")]
-            guard let url = components.url else {
-                throw GeneratorError.invalidInput("Некорректный адрес резервной Яндекс-функции")
-            }
-            let text = try await fetchSubscription(from: url.absoluteString,
-                                                   userAgent: userAgent, proxyKey: proxyToken)
-            return SubscriptionPayload(text: text, origin: .yandexProxy)
+    private struct CachedSubscription: Codable {
+        let key: String
+        let savedAt: Date
+        let body: String
+    }
+
+    /// Secrets and cached raw nodes remain in the app's protected local storage.
+    /// Never synchronize them to iCloud or send them to a cloud fallback.
+    public static func privateStorageURL(_ filename: String) throws -> URL {
+        var directory = try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: true
+        ).appendingPathComponent("LocalGeneratorV2", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try directory.setResourceValues(values)
+        return directory.appendingPathComponent(filename)
+    }
+
+    private static func safeHeader(_ value: String?, limit: Int = 128) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf16.count <= limit,
+              !trimmed.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return nil }
+        return trimmed
+    }
+
+    static func sourceHeaders(_ mode: String, variables: [String: String]) -> [String: String] {
+        var headers = ["User-Agent": "sing-box-LX", "Accept": "application/json,text/plain,*/*"]
+        guard mode == "happ" else { return headers }
+        headers["User-Agent"] = safeHeader(variables["SUBSCRIPTION_HAPP_USER_AGENT"]) ?? "Happ/6.4.0"
+        headers["X-Device-Os"] = "iOS"
+        headers["X-Device-Locale"] = safeHeader(variables["SUBSCRIPTION_HAPP_LOCALE"], limit: 32) ?? "ru"
+        for (name, key) in [
+            ("X-Hwid", "SUBSCRIPTION_HAPP_HWID"),
+            ("X-Ver-Os", "SUBSCRIPTION_HAPP_OS_VERSION"),
+            ("X-Device-Model", "SUBSCRIPTION_HAPP_DEVICE_MODEL"),
+        ] {
+            if let value = safeHeader(variables[key]) { headers[name] = value }
         }
+        return headers
+    }
+
+    private static func cacheKey(_ url: String, variables: [String: String]) throws -> String {
+        let payload: [String: Any] = [
+            "url": url,
+            "client": (variables["SUBSCRIPTION_CLIENT"] ?? "happ").lowercased(),
+            "happ": sourceHeaders("happ", variables: variables),
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func isSourceFailure(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        guard let failure = error as? GeneratorError else { return false }
+        switch failure {
+        case .httpUnavailable, .invalidInput: return true
+        case let .generation(code): return code == "SUBSCRIPTION_NO_USABLE_NODES"
+        case .javascriptUnavailable: return false
+        }
+    }
+
+    /// Download Happ first (as the cloud compiler does), fall back to legacy
+    /// only for an upstream response/format failure, not for invalid config.
+    /// A bounded exact-source last-known-good cache handles network failures.
+    public func generateFromURL(
+        _ rawURL: String, variables: [String: String], query: [String: String]
+    ) async throws -> GeneratedSubscription {
+        guard let url = URL(string: rawURL), url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
+            throw GeneratorError.invalidInput("Адрес подписки должен быть корректным HTTPS URL")
+        }
+        let client = (variables["SUBSCRIPTION_CLIENT"] ?? "happ").lowercased()
+        guard ["happ", "legacy"].contains(client) else {
+            throw GeneratorError.invalidInput("SUBSCRIPTION_CLIENT: happ или legacy")
+        }
+        let key = try Self.cacheKey(rawURL, variables: variables)
+        let modes = client == "legacy" ? ["legacy"] : ["happ", "legacy"]
+        var sourceError: Error = GeneratorError.httpUnavailable
+        for mode in modes {
+            try Task.checkCancellation()
+            do {
+                let headers = Self.sourceHeaders(mode, variables: variables)
+                let body = try await Self.fetchSubscription(
+                    from: rawURL, headers: headers
+                )
+                let generated = try await generate(variables: variables, subscription: body, query: query)
+                // Never replace a good source with an invalid/partial response.
+                if let cacheURL = try? Self.privateStorageURL("source.json"),
+                   let cache = try? JSONEncoder().encode(CachedSubscription(key: key, savedAt: Date(), body: body)) {
+                    try? cache.write(to: cacheURL, options: [.atomic, .completeFileProtection])
+                }
+                return GeneratedSubscription(result: generated, origin: mode == "happ" ? "Happ · напрямую" : "sing-box-LX · напрямую")
+            } catch {
+                try Task.checkCancellation()
+                if let urlError = error as? URLError, urlError.code == .cancelled { throw error }
+                guard Self.isSourceFailure(error) else { throw error }
+                sourceError = error
+                // A transport outage affects both user agents, as in alpha.61.
+                if error is URLError { break }
+            }
+        }
+        if let cacheURL = try? Self.privateStorageURL("source.json"),
+           let size = (try? cacheURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           size <= 5 * 1024 * 1024,
+           let data = try? Data(contentsOf: cacheURL),
+           let cache = try? JSONDecoder().decode(CachedSubscription.self, from: data),
+           cache.key == key, Date().timeIntervalSince(cache.savedAt) >= 0,
+           Date().timeIntervalSince(cache.savedAt) < 30 * 60 {
+            let generated = try await generate(variables: variables, subscription: cache.body, query: query)
+            return GeneratedSubscription(result: generated, origin: "Последняя успешная подписка · кеш до 30 мин")
+        }
+        throw sourceError
     }
 
     /// This intentionally does not expose the URL or any response body to
     /// analytics, crash reports, console messages, or UIAlert errors.
     private static func fetchSubscription(
-        from rawURL: String, userAgent: String, proxyKey: String?
+        from rawURL: String, headers: [String: String]
     ) async throws -> String {
         guard let url = URL(string: rawURL),
               url.scheme?.lowercased() == "https", url.host != nil,
               url.user == nil, url.password == nil else {
             throw GeneratorError.invalidInput("Адрес подписки должен быть корректным HTTPS URL")
         }
-        guard !userAgent.contains("\n") && !userAgent.contains("\r") else {
-            throw GeneratorError.invalidInput("USER_AGENT содержит недопустимые символы")
-        }
-        let redirects = HTTPSOnlyRedirectDelegate(allowRedirects: proxyKey == nil)
+        let redirects = HTTPSOnlyRedirectDelegate()
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8.5
         config.timeoutIntervalForResource = 12
@@ -277,12 +346,8 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 8.5)
-        request.setValue(userAgent.isEmpty ? "sing-box" : userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json,text/plain,*/*", forHTTPHeaderField: "Accept")
-        if let proxyKey {
-            // Custom header instead of ?key= in the URL, preventing token
-            // exposure in browser history, CDN URL logs, and referrers.
-            request.setValue(proxyKey, forHTTPHeaderField: "X-Subscription-Proxy-Key")
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
         }
         // AsyncBytes exposes the response headers before the body is collected
         // and cancels immediately once our strict limit is exceeded.
@@ -291,12 +356,9 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             throw GeneratorError.invalidInput("Источник подписки вернул некорректный ответ")
         }
         guard (200...299).contains(http.statusCode) else {
-            if proxyKey == nil && [403, 408, 429, 451, 500, 502, 503, 504].contains(http.statusCode) {
-                throw GeneratorError.httpUnavailable
-            }
-            throw GeneratorError.invalidInput("Ошибка HTTP при загрузке подписки: \(http.statusCode)")
+            throw GeneratorError.httpUnavailable
         }
-        let maxBytes = 2_000_000
+        let maxBytes = 2 * 1024 * 1024
         guard http.expectedContentLength <= Int64(maxBytes) else {
             throw GeneratorError.invalidInput("Подписка превышает лимит 2 МБ")
         }
@@ -319,9 +381,6 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
 private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
-    private let allowRedirects: Bool
-
-    init(allowRedirects: Bool) { self.allowRedirects = allowRedirects }
 
     func urlSession(
         _ session: URLSession, task: URLSessionTask,
@@ -333,12 +392,19 @@ private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate,
         count += 1
         let withinLimit = count <= 3
         lock.unlock()
-        guard allowRedirects, withinLimit, request.url?.scheme?.lowercased() == "https",
+        guard withinLimit, request.url?.scheme?.lowercased() == "https",
               request.url?.host != nil, request.url?.user == nil, request.url?.password == nil else {
             completionHandler(nil)
             return
         }
-        completionHandler(request)
+        var safeRequest = request
+        let original = task.originalRequest?.url
+        let target = request.url
+        if original?.host?.lowercased() != target?.host?.lowercased() ||
+            (original?.port ?? 443) != (target?.port ?? 443) {
+            safeRequest.setValue(nil, forHTTPHeaderField: "X-Hwid")
+        }
+        completionHandler(safeRequest)
     }
 }
 #endif
