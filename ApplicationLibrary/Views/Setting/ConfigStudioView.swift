@@ -30,6 +30,12 @@ public struct ConfigStudioView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 introduction
+                NavigationLink {
+                    LocalGeneratorView()
+                } label: {
+                    studioRow(icon: "list.bullet.rectangle", title: "Управление подпиской", subtitle: "CS-01 · каталог, классификация и фильтры", count: nil)
+                }
+                .buttonStyle(.plain)
                 if isLoading {
                     ProgressView("Читаем конфигурацию…")
                         .frame(maxWidth: .infinity)
@@ -62,7 +68,7 @@ public struct ConfigStudioView: View {
                         .foregroundStyle(.secondary)
                         .padding(24)
                 }
-                Text("Config Studio 1.0 · Только просмотр конфигурации. Изменения узлов, маршрутов, DNS и OpenConnect появятся в следующем релизе.")
+                Text("Config Studio · CS-01. Подписка управляет входными узлами генератора. DNS, стратегии, маршруты и OpenConnect пока остаются в существующей конфигурации.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.bottom, 24)
