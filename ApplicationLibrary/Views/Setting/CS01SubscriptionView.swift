@@ -303,9 +303,9 @@ private struct CS01CatalogView: View {
         if grouping == "logical" { return [("Логические узлы", visible)] }
         func key(_ row: CS01Row) -> String {
             switch grouping {
-            case "protocol": row.protocolName.uppercased()
-            case "transport": row.transport.uppercased()
-            case "security": row.security.uppercased()
+            case "protocol": return row.protocolName.uppercased()
+            case "transport": return row.transport.uppercased()
+            case "security": return row.security.uppercased()
             case "country":
                 if let country = row.country, !country.isEmpty { return country }
                 let flag = row.name.prefix(1)
@@ -313,7 +313,7 @@ private struct CS01CatalogView: View {
             case "category":
                 let tags = CS01Category.system.filter { $0.matches(row) }.map(\.letter)
                 return tags.isEmpty ? "Base" : tags.joined(separator: " · ")
-            default: session.store.name
+            default: return session.store.name
             }
         }
         var order: [String] = [], grouped: [String: [CS01Row]] = [:]
