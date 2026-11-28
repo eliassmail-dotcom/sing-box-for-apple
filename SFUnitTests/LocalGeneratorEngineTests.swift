@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import Libbox
+import Library
 import XCTest
 @testable import ApplicationLibrary
 
@@ -22,6 +23,16 @@ final class LocalGeneratorEngineTests: XCTestCase {
         "GEMINI_NODES": "Gemini",
         "CORP_DNS_DYNAMIC": "true",
     ]
+
+    func testGeneratedProfileOwnershipProtectsOtherProfiles() {
+        let path = "configs/config_local_12345678-1234-1234-1234-123456789ABC.json"
+        XCTAssertTrue(LocalGeneratorView.isGeneratorOwnedProfile(Profile(id: 42, name: "VPN", type: .local, path: path)))
+        XCTAssertFalse(LocalGeneratorView.isGeneratorOwnedProfile(Profile(id: 42, name: "VPN", type: .remote, path: path)))
+        XCTAssertFalse(LocalGeneratorView.isGeneratorOwnedProfile(Profile(id: 42, name: "VPN", type: .icloud, path: path)))
+        XCTAssertFalse(LocalGeneratorView.isGeneratorOwnedProfile(Profile(id: 42, name: "VPN", type: .local, path: "configs/import.json")))
+        XCTAssertFalse(LocalGeneratorView.isGeneratorOwnedProfile(Profile(id: 42, name: "VPN", type: .local, path: "configs/config_local_../unsafe.json")))
+        XCTAssertFalse(LocalGeneratorView.isGeneratorOwnedProfile(Profile(name: "VPN", type: .local, path: path)))
+    }
 
     func testEnvironmentParserStillAcceptsEqualsInTokens() throws {
         let values = try LocalGeneratorEngine.parseVariables(
