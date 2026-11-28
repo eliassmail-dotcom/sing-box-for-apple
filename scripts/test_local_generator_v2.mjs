@@ -125,3 +125,49 @@ const repeated=preview(JSON.stringify([...docs,docs[0]]),env,{fallback:'true'});
 assert.equal(repeated.catalog.length,explicit.catalog.length+1);
 assert.ok(repeated.catalog.some(r=>r.reason==='provider_duplicate'));
 console.log('CS01_POLICY_OK: exclusions, independent Gemini bridge, reclassification, graph references, rules, stable IDs, multiplicity, fallback, redaction');
+
+
+// CS-01.1: stable graph output for inert policy and separated states.
+let equivalences=0;
+const noop={filters:[{field:'port',action:'include',match:'range',value:'1-65535'},{field:'name',action:'exclude',match:'exact',value:'does not exist'}],criteria:{'label:CI':[{field:'protocol',match:'exact',value:'vless'}]}};
+for(const source of [raw,JSON.stringify(docs)]){
+  for(let bits=0;bits<64;bits++){
+    const combination=Object.fromEntries(['white','ruchain','gmode','fallback','dedup','no_xhttp'].map((flag,i)=>[flag,String(Boolean(bits&(1<<i)))]));
+    const original=run(source,env,combination);
+    const inert=run(source,env,combination,noop);
+    assert.equal(inert.ok,original.ok,JSON.stringify(combination));
+    assert.equal(inert.error,original.error,JSON.stringify(combination));
+    assert.equal(inert.json,original.json,JSON.stringify(combination));
+    const reset=run(source,env,combination,{});
+    assert.equal(reset.json,original.json);
+    equivalences++;
+  }
+}
+const separated=preview(raw,env,{white:'false',no_xhttp:'true'});
+assert.equal(separated.catalog.find(r=>r.server==='white.example.net').userAllowed,true);
+assert.equal(separated.catalog.find(r=>r.server==='white.example.net').profileReason,'white_disabled');
+assert.equal(separated.catalog.find(r=>r.server==='ru.example.net').userAllowed,true);
+assert.equal(separated.catalog.find(r=>r.server==='ru.example.net').profileEligible,false);
+assert.equal(separated.catalog.find(r=>r.server==='xhttp.example.net').userAllowed,true);
+assert.equal(separated.catalog.find(r=>r.server==='xhttp.example.net').profileReason,'no_xhttp');
+assert.ok(separated.catalog.every(r=>r.included===null&&r.effectiveJSON===undefined));
+const manualOff=preview(raw,env,{white:'false'},{overrides:{[white.id]:{enabled:false}}});
+assert.equal(manualOff.catalog.find(r=>r.id===white.id).userReason,'manual_exclusion');
+assert.equal(manualOff.catalog.find(r=>r.id===white.id).profileReason,'white_disabled');
+const labeled=preview(raw,env,q,{criteria:{'label:TLS':[{field:'security',match:'exact',value:'tls'}]},overrides:{[white.id]:{excludedLabels:['TLS']}}});
+assert.ok(labeled.catalog.find(r=>r.id===excluded.id).labels.includes('TLS'));
+assert.ok(!labeled.catalog.find(r=>r.id===white.id).labels.includes('TLS'));
+const onlyLabel=run(raw,env,q,{criteria:{'label:CI':[]},overrides:{[white.id]:{labels:['CI']}}});
+assert.equal(onlyLabel.json,run(raw,env,q).json);
+const actual=run(raw,env,q,policy,'inspect');
+assert.equal(actual.ok,true);
+assert.equal(actual.catalog.find(r=>r.id===excluded.id).included,false);
+assert.equal(actual.catalog.find(r=>r.id===white.id).included,true);
+assert.ok(actual.catalog.find(r=>r.id===white.id).effectiveJSON.includes('white.example.net'));
+const noRussian=JSON.stringify(nodes.filter(n=>!n.tag.includes('Россия')));
+assert.equal(preview(noRussian,env,q).ok,true);
+assert.equal(run(noRussian,env,q).ok,false);
+assert.ok(run(noRussian,env,q,{},'inspect').generationError);
+const systemRule={criteria:{gemini:[{field:'server',match:'exact',value:'white.example.net'}]}};
+assert.equal(preview(raw,env,q,systemRule).catalog.find(r=>r.id===white.id).gemini,true);
+console.log('CS011_EQUIVALENCE_OK',equivalences,'STATE_SEPARATION_OK LABELS_OK EXPLICIT_INSPECT_OK MISSING_TRANSPORT_OK');
