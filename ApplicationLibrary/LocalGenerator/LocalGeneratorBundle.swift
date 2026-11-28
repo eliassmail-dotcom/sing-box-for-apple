@@ -996,7 +996,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
         ' · ' + normalized.server;
     }
     nodes.push(normalized); record.legacy=true;
-    if(pair) {record.logicalName=pair.title;record.fallbackRole=pairRole;}
+    if(pair) {record.logicalName=pair.title;record.fallbackRole=pairRole;record.pairRef=pair;}
     if (pair && normalized.type === 'vless') pair[pairRole] = normalized;
   }
 
@@ -1120,7 +1120,7 @@ function csRule(rule, alias=false) {
   return s=>{const a=String(s||'').toLocaleLowerCase('ru-RU');switch(kind){case'exact':return a===v;case'prefix':return a.startsWith(v);case'suffix':return a.endsWith(v);default:return alias?nameMatches(a,[v]):a.includes(v);}};
 }
 function csRedact(value,key='') {
-  if(/^(id|key|user|username|uri|sid|auth|authstr)$/i.test(key)||/uuid|password|passwd|token|secret|credential|authorization|cookie|private.?key|short.?id|psk|encryption|session.?key|uplink.?data.?key|padding.?key|access.?key/i.test(key))return '•••';
+  if(/^(id|key|user|username|uri|sid|auth|authstr)$/i.test(key)||/uuid|password|passwd|token|secret|credential|authorization|cookie|private.?key|short.?id|psk|encryption|session.?key|uplink.?data.?key|padding.?key|access.?key|api.?key|auth.?key|client.?secret|pre.?shared.?key/i.test(key))return '•••';
   if(key.toLowerCase()==='headers'&&value&&typeof value==='object')return Object.fromEntries(Object.keys(value).map(k=>[k,k.toLowerCase()==='host'?String(value[k]).slice(0,253):'•••']));
   if(Array.isArray(value))return value.map(x=>csRedact(x,key));
   if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,csRedact(v,k)]));
@@ -1144,6 +1144,30 @@ function csFingerprint(record) {
   }
   return sha256(JSON.stringify(canonicalize(identity)));
 }
+function csLogicalFamily(r){
+  const n=r.normalized||r.node;
+  if(!n||!n.server||!(n.uuid||n.password))return null;
+  return sha256(JSON.stringify(['family',n.type,n.server,n.uuid||n.password,String(n.tag||r.sourceTag||'').replace(/ #\d+$/,'').toLocaleLowerCase('ru-RU')]));
+}
+function csCountry(r) {
+  for(const source of [r.raw,r.profileMeta])if(source&&typeof source==='object'){
+    const c=source.country||source.country_code||source.countryCode||source.location?.country;
+    if(typeof c==='string'&&c.trim()&&c.length<=64)return csRedact(c.trim());
+  }
+  const flag=String(r.normalized?.tag||r.node?.tag||'').match(/^[\u{1F1E6}-\u{1F1FF}]{2}/u);
+  return flag?.[0]||null;
+}
+function csFeatures(r,n) {
+  const raw=r.raw||{}, stream=raw.streamSettings||{}, p=raw.parameters||{};
+  const values=[];
+  if(n.flow||p.flow)values.push('Vision');
+  if(n.sourceFinalMask||n.sourceFinalMaskExt||stream.finalmask||raw.sourceFinalMask||raw.sourceFinalMaskExt||p.finalmask)values.push('FinalMask');
+  if(n.transport?.xmux||stream.xhttpSettings?.extra?.xmux||stream.splithttpSettings?.extra?.xmux||p.xmux)values.push('XMUX');
+  if(n.transport?.mode)values.push(n.transport.mode);
+  if(n.tls?.reality?.key_share)values.push(n.tls.reality.key_share);
+  if(n.tls?.record_fragment)values.push('Record fragment');
+  return values.map(v=>csRedact(String(v)));
+}
 function csPrepare(raw,env,options,policy={}) {
   const criteria=policy.criteria||{}, overrides=policy.overrides||{}, filters=policy.filters||[];
   if(!Array.isArray(filters)||filters.length>128)throw Error('CS01_INVALID_RULE');
@@ -1162,6 +1186,13 @@ function csPrepare(raw,env,options,policy={}) {
     const n=r.normalized||r.node||{};r.fingerprint=csFingerprint(r);
     r.fullKey=r.fingerprint+':'+sha256(JSON.stringify([r.sourceTag||n.tag||'',r.profileTitle||'']));
     counts.set(r.fingerprint,(counts.get(r.fingerprint)||0)+1);same.set(r.fullKey,(same.get(r.fullKey)||0)+1);
+  }
+  const explicitGroups=new Map();
+  for(const r of records)if(r.pairRef){if(!explicitGroups.has(r.pairRef))explicitGroups.set(r.pairRef,[]);explicitGroups.get(r.pairRef).push(r);}
+  for(const [pair,members] of explicitGroups)if(members.length===2){
+    const profileID=csProviderID(members[0].profileMeta);
+    const key=sha256(JSON.stringify(['fallback',profileID||pair.title,profileID?[]:members.map(r=>csLogicalFamily(r)||r.fingerprint).sort()]));
+    for(const r of members)r.logicalIdentity=key;
   }
   let rawHash;
   const byNode=new Map(), decisions=new Map(), accepted=[], bridge=[], seen=new Set(), rows=[], outboundIDs=new Map();
@@ -1209,7 +1240,7 @@ function csPrepare(raw,env,options,policy={}) {
     if(main)accepted.push(n);
     if(useBridge)bridge.push(n);
     decisions.set(n,{id:r.id,white:w,russia:actualRussia,gemini:g,legacy:r.legacy});
-    r.row={id:r.id,fingerprint:r.fingerprint,providerIdentity:r.providerID||csProviderID(r.raw),name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,available:main||useBridge,reason:reason||(!useBridge?mainReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)};
+    r.row={id:r.id,fingerprint:r.fingerprint,providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,available:main||useBridge,reason:reason||(!useBridge?mainReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)};
   }
   for(const r of records)rows.push(r.row);
   return {active,rows,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
