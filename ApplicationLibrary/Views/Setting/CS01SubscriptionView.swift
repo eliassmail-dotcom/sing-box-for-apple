@@ -167,7 +167,7 @@ enum CS01Category: String, CaseIterable, Identifiable {
         case .white: "Белые списки"
         case .russia: "Российский транспорт"
         case .gemini: "Gemini"
-        case .exclude: "Исключения по названию"
+        case .exclude: "Встроенные исключения"
         }
     }
     var letter: String {
@@ -657,7 +657,7 @@ struct CS01ClassificationView: View {
                                 Text((session.store.criteria[c.rawValue] ?? CS01Store.defaults(c.rawValue, variables: variables)).map(\.value).joined(separator: ", ")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer()
-                            Text("\(session.uniqueCount(where: { $0.allowed && c.matches($0) }))").foregroundStyle(.secondary)
+                            Text("\(session.uniqueCount(where: { $0.allowed && $0.profileTechnical != true && c.matches($0) }))").foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -686,7 +686,7 @@ struct CS01ClassificationView: View {
             Section {
                 NavigationLink {
                     CS01RulesView(session: session, category: .exclude, variables: variables, onChange: onChange)
-                } label: { Label("Исключения по названию", systemImage: "minus.circle") }
+                } label: { Label("Встроенные исключения", systemImage: "minus.circle") }
             } footer: { Text("Base — разрешённые подключения без W, R и T. G не исключает из Base. T — признак профиля, не правило генерации.") }
         }.navigationTitle("Классификация").navigationBarTitleDisplayMode(.inline)
     }
@@ -706,6 +706,53 @@ struct CS01RulesView: View {
     @State private var checking = false
     @State private var saving = false
 
+    private var selectedRows: [CS01Row] {
+        let matching = previewRows.filter { row in
+            if let labelName { return (row.labels ?? []).contains(labelName) }
+            if category == .exclude { return row.exclusionMatched ?? ["built_in_name","service_marker","exclude_filter"].contains(row.userReason ?? row.reason) }
+            if let category { return category.matches(row) && row.profileTechnical != true }
+            return !row.allowed
+        }
+        var seen = Set<String>()
+        return (matching.filter { $0.allowed } + matching.filter { !$0.allowed }).filter { seen.insert($0.fingerprint).inserted }
+    }
+    private var previewCounts: some View {
+        let allCount = Set(previewRows.map(\.fingerprint)).count
+        let allowedCount = Set(previewRows.filter(\.allowed).map(\.fingerprint)).count
+        return Group {
+            if category != nil && category != .exclude || labelName != nil {
+                HStack {
+                    metric("Назначено", selectedRows.count)
+                    Spacer()
+                    metric("Разрешено", selectedRows.filter(\.allowed).count)
+                    Spacer()
+                    metric("Исключено", selectedRows.filter { !$0.allowed }.count)
+                }
+            } else if category == .exclude {
+                HStack {
+                    metric("Совпало", selectedRows.count)
+                    Spacer()
+                    metric("Исключено", selectedRows.filter { !$0.allowed }.count)
+                    Spacer()
+                    metric("Разрешено", selectedRows.filter(\.allowed).count)
+                }
+            } else {
+                HStack {
+                    metric("Получено", allCount)
+                    Spacer()
+                    metric("Разрешено", allowedCount)
+                    Spacer()
+                    metric("Исключено", allCount - allowedCount)
+                }
+            }
+        }.padding(.vertical, 5)
+    }
+    private func metric(_ label: String, _ value: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(value)").font(.title2.weight(.semibold)).monospacedDigit()
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+    }
     private var candidate: CS01Store {
         var copy = session.store
         if let labelName { copy.criteria["label:" + labelName] = draft }
@@ -733,17 +780,25 @@ struct CS01RulesView: View {
                             if rule.field == "port" { Text("Диапазон портов").tag("range") }
                         }
                         TextField("Значение", text: $rule.value).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        if category == .exclude {
+                            Picker("Применять", selection: Binding(get: { rule.exclusionScope ?? "all" }, set: { rule.exclusionScope = $0 })) {
+                                Text("Ко всем").tag("all")
+                                Text("Кроме White").tag("nonWhite")
+                                Text("Кроме R").tag("nonRussia")
+                            }
+                        }
                     }.padding(.vertical, 4)
                 }.onDelete { draft.remove(atOffsets: $0) }
                 Button { draft.append(CS01Rule()) } label: { Label("Добавить условие", systemImage: "plus.circle") }
+                if !draft.isEmpty { Button("Удалить все условия", role: .destructive) { draft.removeAll() } }
             } footer: {
-                Text(category == nil && labelName == nil ? "Включающие условия одного поля объединяются через ИЛИ, разные поля — через И. Исключение по любому условию убирает узел." : "Достаточно совпадения с одним критерием. Ручное назначение имеет приоритет.")
+                Text(category == .exclude ? "Все встроенные исключения можно изменить или удалить. Пустой список отключает эти правила. Ручные назначения и технические ограничения остаются в силе." : category == nil && labelName == nil ? "Включающие условия одного поля объединяются через ИЛИ, разные поля — через И. Исключение по любому условию убирает узел." : "Достаточно совпадения с одним критерием. Ручное назначение имеет приоритет.")
             }
             Section("Предпросмотр") {
                 if checking { ProgressView() }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
-                CS01Counts(rows: previewRows)
-                ForEach(previewRows.filter { row in labelName.map { (row.labels ?? []).contains($0) } ?? (category.map { $0.matches(row) } ?? !row.allowed) }) { row in
+                previewCounts
+                ForEach(selectedRows) { row in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(row.userFacingName).font(.subheadline)
                         Text(row.allowed ? "\(row.server):\(row.port)" : row.statusText).font(.caption).foregroundStyle(.secondary)
