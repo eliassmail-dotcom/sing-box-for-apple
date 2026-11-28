@@ -33,6 +33,9 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let id: String
     let fingerprint: String
     let providerIdentity: String?
+    let logicalIdentity: String?
+    let country: String?
+    let features: [String]?
     let name: String
     let sourceIdentifier: String
     let protocolName: String
@@ -55,7 +58,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let normalizedJSON: String
     let effectiveJSON: String?
     enum CodingKeys: String, CodingKey {
-        case id, fingerprint, providerIdentity, name, sourceIdentifier, protocolName = "protocol"
+        case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, sourceIdentifier, protocolName = "protocol"
         case transport, security, server, port, sni, white, russia, gemini
         case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON, effectiveJSON
     }
@@ -105,6 +108,8 @@ struct CS01Store: Codable {
     var criteria: [String: [CS01Rule]] = [:]
     var filters: [CS01Rule] = []
     var categoryPriority: [String: Int] = [:]
+    var logicalPolicies: [String: CS01Override]? = [:]
+    var logicalIndex: [String: UUID]? = [:]
     var records: [CS01Record] = []
     var lastSuccessfulUpdate: Date?
 
@@ -132,6 +137,7 @@ struct CS01Store: Codable {
     mutating func reconcile(_ rows: [CS01Row], at date: Date) -> CS01ChangeSummary {
         var result = CS01ChangeSummary()
         var used = Set<UUID>()
+        let oldRecords = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
         let currentCounts = Dictionary(grouping: rows, by: \.fingerprint)
         let previousCounts = Dictionary(grouping: records, by: \.fingerprint)
         let currentProvider = Dictionary(grouping: rows.compactMap(\.providerIdentity), by: { $0 })
@@ -170,14 +176,30 @@ struct CS01Store: Codable {
             records[i].missingSince = date
             result.missing += 1
         }
-        // Explicit provider fallback relationships only; never infer by country/name.
-        for group in Dictionary(grouping: rows.filter { !$0.fallbackRole.isEmpty }, by: \.logicalName).values where group.count == 2 {
+        // Group only explicit provider fallback pairs or confirmed technical
+        // families (authenticated endpoint + provider name). Never merge records.
+        let grouped = Dictionary(grouping: rows.filter { $0.logicalIdentity != nil }, by: { $0.logicalIdentity! })
+        var index = logicalIndex ?? [:]
+        var usedGroups = Set<UUID>()
+        let currentKeys = Set(grouped.keys)
+        let currentByOldGroup = Dictionary(grouping: records.filter { used.contains($0.id) && oldRecords[$0.id] != nil }, by: { oldRecords[$0.id]!.logicalID })
+        for (key, group) in grouped.sorted(by: { $0.key < $1.key }) {
             let keys = Set(group.map(\.id))
-            let indices = records.indices.filter { keys.contains(records[$0].sourceKey) && records[$0].missingSince == nil }
-            guard indices.count == 2 else { continue }
-            let logical = records[indices[0]].logicalID
+            let indices = records.indices.filter { keys.contains(records[$0].sourceKey) && used.contains(records[$0].id) }
+            let priorIDs = Set(indices.compactMap { oldRecords[records[$0].id]?.logicalID })
+            var chosen = index[key]
+            if chosen == nil, priorIDs.count == 1, let prior = priorIDs.first,
+               !usedGroups.contains(prior),
+               currentByOldGroup[prior]?.allSatisfy({ keys.contains($0.sourceKey) }) == true,
+               !index.contains(where: { $0.value == prior && currentKeys.contains($0.key) && $0.key != key }) {
+                chosen = prior
+            }
+            let logical = chosen.flatMap { usedGroups.contains($0) ? nil : $0 } ?? UUID()
+            index[key] = logical
+            usedGroups.insert(logical)
             for i in indices { records[i].logicalID = logical }
         }
+        logicalIndex = index
         lastSuccessfulUpdate = date
         return result
     }
@@ -188,19 +210,33 @@ struct CS01Store: Codable {
     mutating func setManual(_ value: CS01Override, for row: CS01Row) {
         if let i = records.firstIndex(where: { $0.sourceKey == row.id && $0.missingSince == nil }) { records[i].manual = value }
     }
+    func groupManual(_ id: UUID) -> CS01Override { logicalPolicies?[id.uuidString] ?? .init() }
+    mutating func setGroupManual(_ value: CS01Override, for id: UUID) {
+        var policies = logicalPolicies ?? [:]
+        policies[id.uuidString] = value.isEmpty ? nil : value
+        logicalPolicies = policies
+    }
+    func effectiveManual(_ record: CS01Record) -> CS01Override {
+        let group = groupManual(record.logicalID), own = record.manual
+        return CS01Override(enabled: group.enabled == false ? false : own.enabled ?? group.enabled, white: own.white ?? group.white, russia: own.russia ?? group.russia, gemini: own.gemini ?? group.gemini, labels: own.labels.isEmpty ? group.labels : own.labels, priority: own.priority ?? group.priority)
+    }
     var policy: CS01Policy {
         var mapped: [String: CS01Override] = [:]
-        for record in records where record.missingSince == nil && !record.manual.isEmpty { mapped[record.sourceKey] = record.manual }
+        for record in records where record.missingSince == nil {
+            let manual = effectiveManual(record)
+            if !manual.isEmpty { mapped[record.sourceKey] = manual }
+        }
         return CS01Policy(criteria: criteria, filters: filters, overrides: mapped)
     }
     var policySignature: String {
-        let manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
+        var manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
+        for (key, value) in logicalPolicies ?? [:] where !value.isEmpty { manual["logical:" + key] = value }
         let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(p).base64EncodedString()) ?? ""
     }
     mutating func reset() {
-        criteria = [:]; filters = []; categoryPriority = [:]
+        criteria = [:]; filters = []; categoryPriority = [:]; logicalPolicies = [:]
         for i in records.indices { records[i].manual = CS01Override() }
     }
     static func defaults(_ key: String, variables: [String: String]) -> [CS01Rule] {
