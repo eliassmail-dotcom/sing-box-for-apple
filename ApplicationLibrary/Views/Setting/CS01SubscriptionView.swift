@@ -120,7 +120,7 @@ final class CS01Session: ObservableObject {
         rows = processed; coreValidated = nil; graphDate = nil
         if let signature = try? CS01GraphEvidence.signature(raw:raw,env:env,query:query,policy:store.policy),
            let evidence = CS01GraphEvidence.load(sourceID:sourceID,signature:signature) {
-            if evidence.rows.allSatisfy({ $0.profileTechnical != nil }) || profiles.isEmpty {
+            if evidence.rows.allSatisfy({ $0.profileTechnical != nil && $0.displayName != nil }) {
                 rows = evidence.rows; coreValidated = evidence.coreValidated; graphDate = evidence.generatedAt
             }
         }
@@ -455,7 +455,7 @@ struct CS01CatalogView: View {
         let matched = all.filter { bucket in
             bucket.rows.contains { row in
                 let status = filter == "all" || (filter == "available" && session.connectionAllowed(row)) || (filter == "excluded" && !session.connectionAllowed(row)) || (filter == "unsupported" && !session.connectionSupported(row)) || (filter == "unused" && session.connectionAllowed(row) && session.connectionSupported(row) && !session.connectionEligible(row))
-                return status && (search.isEmpty || [row.name, row.server, String(row.port), row.sni, row.transport, row.security, row.protocolName, (row.features ?? []).joined(separator: " "), (row.labels ?? []).joined(separator: " ")].joined(separator: " ").localizedCaseInsensitiveContains(search))
+                return status && (search.isEmpty || [row.userFacingName, row.server, String(row.port), row.sni, row.transport, row.security, row.protocolName, (row.features ?? []).joined(separator: " "), (row.labels ?? []).joined(separator: " ")].joined(separator: " ").localizedCaseInsensitiveContains(search))
             }
         }
         return sortNewest ? matched.sorted { a,b in
@@ -611,7 +611,7 @@ struct CS01CatalogView: View {
         } label: {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(variant ? "\(row.security.uppercased()) · \(row.transport.uppercased())" : (!occurrence && row.profileTechnical == true ? "\(row.protocolName.uppercased()) · \(row.server)" : row.name))
+                    Text(variant ? "\(row.security.uppercased()) · \(row.transport.uppercased())" : (!occurrence && row.profileTechnical == true ? "\(row.protocolName.uppercased()) · \(row.server)" : row.userFacingName))
                         .font(.subheadline.weight(.medium))
                     Text(variant ? "\(row.server):\(row.port)" : "\(row.protocolName.uppercased()) · \(row.security.uppercased()) · \(row.transport.uppercased())")
                         .font(.caption).foregroundStyle(.secondary)
@@ -742,7 +742,7 @@ struct CS01RulesView: View {
                 CS01Counts(rows: previewRows)
                 ForEach(previewRows.filter { row in labelName.map { (row.labels ?? []).contains($0) } ?? (category.map { $0.matches(row) } ?? !row.allowed) }) { row in
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(row.name).font(.subheadline)
+                        Text(row.userFacingName).font(.subheadline)
                         Text(row.allowed ? "\(row.server):\(row.port)" : row.statusText).font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -806,7 +806,7 @@ struct CS01NodeView: View {
         List {
             if let row {
                 Section {
-                    Text(row.name).font(.headline)
+                    Text(row.userFacingName).font(.headline)
                     LabeledContentBackport("Подключение", value: "\(row.security.uppercased()) · \(row.transport.uppercased())")
                     LabeledContentBackport("Сервер", value: "\(row.server):\(row.port)")
                     if let record = session.store.record(row) {
@@ -856,7 +856,7 @@ struct CS01NodeView: View {
                         let profile = session.profiles.first { $0.id == occurrence.profileID }
                         HStack {
                             VStack(alignment: .leading) {
-                                Text(profile?.title ?? occurrence.name)
+                                Text(profile?.title ?? occurrence.userFacingName)
                                 Text("\(occurrence.sourceIdentifier) · \(occurrence.statusText)").font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -1014,7 +1014,7 @@ private struct CS01ArchiveView: View {
                 }.navigationTitle(record.name)
             } label: {
             VStack(alignment: .leading, spacing: 4) {
-                Text(record.name)
+                Text(record.lastSnapshot?.userFacingName ?? record.name)
                 Text("Первое обнаружение: \(record.firstSeenAt.formatted(date: .abbreviated, time: .omitted))").font(.caption)
                 if let date = record.missingSince { Text("Исчез: \(date.formatted(date: .abbreviated, time: .shortened))").font(.caption) }
                 if !record.manual.isEmpty { Text("Ручные настройки сохранены").font(.caption) }
