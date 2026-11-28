@@ -1168,17 +1168,8 @@ function csFeatures(r,n) {
   if(n.tls?.record_fragment)values.push('Record fragment');
   return values.map(v=>csRedact(String(v)));
 }
-function csPrepare(raw,env,options,policy={}) {
-  const criteria=policy.criteria||{}, overrides=policy.overrides||{}, filters=policy.filters||[];
-  if(!Array.isArray(filters)||filters.length>128)throw Error('CS01_INVALID_RULE');
-  const active=filters.length>0||Object.keys(criteria).length>0||Object.values(overrides).some(o=>o&&['enabled','white','russia','gemini'].some(k=>typeof o[k]==='boolean'));
-  const autoW=parseNameParts(env.WHITELIST_NODE_NAME_PARTS,DEFAULT_WHITELIST_NODE_NAME_PARTS);
-  const autoR=parseNameParts(env.RUSSIA_CHAIN_NODE_NAME_PARTS,DEFAULT_RUSSIA_CHAIN_NODE_NAME_PARTS);
-  const autoG=parseNameParts(env.GEMINI_NODES,'');
-  const autoE=parseNameParts(env.EXCLUDED_NODE_NAME_PARTS,DEFAULT_EXCLUDED_NODE_NAME_PARTS);
-  const category=(k,parts,alias)=>{if(!Object.hasOwn(criteria,k))return s=>alias?nameMatches(s,parts):nameMatchesLiteral(s,parts);const rules=criteria[k];if(!Array.isArray(rules)||rules.length>128)throw Error('CS01_INVALID_RULE');const tests=rules.map(r=>csRule(r,alias));return s=>tests.some(t=>t(s));};
-  const W=category('white',autoW,true), R=category('russia',autoR,false), G=category('gemini',autoG,false), E=category('exclude',autoE,true);
-  const tests=filters.map(r=>{if(!['name','protocol','transport','security','server','sni','port'].includes(r.field)||!['include','exclude'].includes(r.action))throw Error('CS01_INVALID_RULE');return {...r,test:csRule(r)};});
+// SourceSnapshot -> ProcessedCatalog/GeneratorInput. No graph construction here.
+function csSourceSnapshot(raw,options){
   const records=[], pairs=[];const legacy=parseSubscription(raw,options.finalMaskExtended===true,options.dedup===true,pairs,records);
   records.sort((a,b)=>(a.ordinal||0)-(b.ordinal||0));
   const counts=new Map(), same=new Map(), seq=new Map();
@@ -1195,55 +1186,98 @@ function csPrepare(raw,env,options,policy={}) {
     for(const r of members)r.logicalIdentity=key;
   }
   let rawHash;
-  const byNode=new Map(), decisions=new Map(), accepted=[], bridge=[], seen=new Set(), rows=[], outboundIDs=new Map();
+  const byNode=new Map();
   for(const r of records){
     const n=r.normalized||r.node||{}, occurrence=(seq.get(r.fullKey)||0)+1;seq.set(r.fullKey,occurrence);
     r.id=counts.get(r.fingerprint)===1?r.fingerprint:r.fullKey;
     if(same.get(r.fullKey)>1){rawHash??=sha256(raw);r.id+=':'+occurrence+':'+rawHash;}
     if(r.normalized)byNode.set(r.normalized,r);
   }
-  const order=active?records:legacy.map(n=>byNode.get(n)).filter(Boolean);
+  return {records,pairs,legacy,byNode};
+}
+function csProcess(snapshot,env,options,policy={}) {
+  const {records,pairs,legacy,byNode}=snapshot;
+  const criteria=policy.criteria||{}, overrides=policy.overrides||{}, filters=policy.filters||[];
+  if(!Array.isArray(filters)||filters.length>128)throw Error('CS01_INVALID_RULE');
+  const active=filters.length>0||Object.keys(criteria).some(k=>!k.startsWith('label:'))||Object.values(overrides).some(o=>o&&['enabled','white','russia','gemini'].some(k=>typeof o[k]==='boolean'));
+  const autoW=parseNameParts(env.WHITELIST_NODE_NAME_PARTS,DEFAULT_WHITELIST_NODE_NAME_PARTS);
+  const autoR=parseNameParts(env.RUSSIA_CHAIN_NODE_NAME_PARTS,DEFAULT_RUSSIA_CHAIN_NODE_NAME_PARTS);
+  const autoG=parseNameParts(env.GEMINI_NODES,'');
+  const autoE=parseNameParts(env.EXCLUDED_NODE_NAME_PARTS,DEFAULT_EXCLUDED_NODE_NAME_PARTS);
+  const fieldsAllowed=['name','protocol','transport','security','server','sni','port'];
+  const compile=(r,alias=false)=>{const field=r.field||'name';if(!fieldsAllowed.includes(field)||r.match==='range'&&field!=='port')throw Error('CS01_INVALID_RULE');return {field,test:csRule(r,alias&&field==='name')};};
+  const category=(k,parts,alias)=>{if(!Object.hasOwn(criteria,k))return fields=>alias?nameMatches(fields.name,parts):nameMatchesLiteral(fields.name,parts);const rules=criteria[k];if(!Array.isArray(rules)||rules.length>128)throw Error('CS01_INVALID_RULE');const tests=rules.map(r=>compile(r,alias));return fields=>tests.some(t=>t.test(fields[t.field]));};
+  const W=category('white',autoW,true), R=category('russia',autoR,false), G=category('gemini',autoG,false), E=category('exclude',autoE,true);
+  const labels=Object.keys(criteria).filter(k=>k.startsWith('label:')).map(k=>({name:k.slice(6),test:category(k,[],false)}));
+  if(labels.length>64||labels.some(l=>!l.name.trim()||l.name.length>64))throw Error('CS01_INVALID_RULE');
+  const tests=filters.map(r=>{if(!['include','exclude'].includes(r.action))throw Error('CS01_INVALID_RULE');return {...r,...compile(r)};});
+  const decisions=new Map(),accepted=[],bridge=[],seen=new Set(),rows=[],outboundIDs=new Map(),rowMap=new Map();
+  // The generator's historic parser order is not the raw display order.
+  // Keep it even when a no-op rule is saved; only explicitly enabled extra
+  // variants may be appended, never silently reorder existing leaves.
+  const order=legacy.map(n=>byNode.get(n)).filter(Boolean);
   const orderedSet=new Set(order);
   for(const r of [...order,...records.filter(r=>!orderedSet.has(r))]){
     const n=r.normalized||r.node||{}, o=Object.hasOwn(overrides,r.id)?overrides[r.id]:{};
     const name=String(n.tag||r.sourceTag||'Unknown'), protocol=String(n.type||'unknown'), transport=n.transport?.type||'tcp', security=n.tls?.reality?.enabled?'reality':n.tls?.enabled?'tls':'none';
-    const auto={white:W(name),russia:R(name),gemini:G(name)};
+    const fields={name,protocol,transport,security,server:n.server,sni:n.tls?.server_name,port:n.server_port};
+    const auto={white:W(fields),russia:R(fields),gemini:G(fields)};
     const w=o.white??auto.white, ru=o.russia??auto.russia, g=o.gemini??auto.gemini;
     const actualRussia=options.ruchain===true&&ru;
-    const fields={name,protocol,transport,security,server:n.server,sni:n.tls?.server_name,port:n.server_port};
-    let reason='', mainReason='';
-    if(!r.normalized)reason='unsupported_node';
-    else if(!r.legacy&&o.enabled!==true)reason=r.reason||'unsupported_node';
-    else if(options.noXhttp&&transport==='xhttp')reason='no_xhttp';
-    else if(o.enabled===false)reason='manual_exclusion';
-    else if(o.enabled!==true&&Object.hasOwn(criteria,'exclude')&&E(name))reason='exclude_filter';
+    const defaultRussia=nameMatchesLiteral(name,autoR), defaultWhite=nameMatches(name,autoW);
+    const explicitRussia=ru!==defaultRussia, explicitWhite=w!==defaultWhite;
+    let userReason='', supportReason='', profileReason='', bridgeReason='';
+    if(!r.normalized)supportReason='unsupported_node';
+    if(o.enabled===false)userReason='manual_exclusion';
     else if(o.enabled!==true){
-      const include=tests.filter(t=>t.action==='include'), exclude=tests.filter(t=>t.action==='exclude');
-      // OR within each field, AND across different fields.
-      if([...new Set(include.map(t=>t.field))].some(k=>!include.some(t=>t.field===k&&t.test(fields[k]))))reason='include_filter';
-      else if(exclude.some(t=>t.test(fields[t.field])))reason='exclude_filter';
+      const include=tests.filter(t=>t.action==='include'),exclude=tests.filter(t=>t.action==='exclude');
+      if(Object.hasOwn(criteria,'exclude')&&E(fields))userReason='exclude_filter';
+      else if([...new Set(include.map(t=>t.field))].some(k=>!include.some(t=>t.field===k&&t.test(fields[k]))))userReason='include_filter';
+      else if(exclude.some(t=>t.test(fields[t.field])))userReason='exclude_filter';
+      else if(!Object.hasOwn(criteria,'exclude')&&E(fields)&&!ru&&!(explicitRussia&&defaultRussia&&!nameMatches(name,autoE.filter(p=>!autoR.includes(p)))))userReason='built_in_name';
+      else if(nameMatches(name,HARD_SERVICE_MARKERS.filter(p=>!['список','списки'].includes(p))))userReason='service_marker';
+      else if(!w&&!(explicitWhite&&defaultWhite)&&nameMatches(name,['список','списки']))userReason='service_marker';
     }
-    if(!reason){
-      if(w&&options.white===false)mainReason='white_disabled';
-      else if(active&&ru&&!actualRussia)mainReason='russia_transport_only';
-      else if(o.enabled!==true&&!actualRussia&&!Object.hasOwn(criteria,'exclude')&&E(name)&&!(active&&o.russia===false&&auto.russia&&!nameMatches(name,autoE.filter(p=>!autoR.includes(p)))))mainReason='built_in_name';
-      else if(o.enabled!==true&&nameMatches(name,HARD_SERVICE_MARKERS.filter(p=>!['список','списки'].includes(p))))mainReason='service_marker';
-      else if(o.enabled!==true&&!w&&!(active&&o.white===false&&auto.white)&&nameMatches(name,['список','списки']))mainReason='service_marker';
-      if(!mainReason&&options.dedup===true&&o.enabled!==true){
-        const family=name.replace(/ #\d+$/,'').toLocaleLowerCase('ru-RU');
-        const key=JSON.stringify([family,actualRussia,w,options.gmode===true&&(active?g:nameMatches(name,autoG)),createArchiveFingerprint({...n,sourceFinalMask:n.sourceFinalMask,sourceFinalMaskExt:n.sourceFinalMaskExt})]);
-        if(seen.has(key))mainReason='dedup';else seen.add(key);
-      }
+    if(!r.legacy&&o.enabled!==true)profileReason=r.reason||'unsupported_node';
+    else if(options.noXhttp&&transport==='xhttp')profileReason='no_xhttp';
+    else if(w&&options.white===false)profileReason='white_disabled';
+    else if(ru&&!actualRussia&&(explicitRussia||nameMatches(name,autoE)))profileReason='russia_transport_only';
+    // The historic independent Gemini bridge ignored the legacy main-pool
+    // name exclusion for Russia. An explicit user exclusion always wins.
+    const bridgeCandidate=options.gmode===true&&!options.ruchain&&ru&&!w&&(o.russia===true||!nameMatches(name,['выбор','осталось','список','списки']));
+    if(supportReason||userReason)bridgeReason=supportReason||userReason;
+    else if(!r.legacy&&o.enabled!==true)bridgeReason=profileReason;
+    else if(options.noXhttp&&transport==='xhttp')bridgeReason='no_xhttp';
+    const useBridge=bridgeCandidate&&!bridgeReason;
+    let main=!supportReason&&!userReason&&!profileReason;
+    if(main&&options.dedup===true&&o.enabled!==true){
+      const family=name.replace(/ #\d+$/,'').toLocaleLowerCase('ru-RU');
+      const key=JSON.stringify([family,actualRussia,w,options.gmode===true&&(g!==nameMatchesLiteral(name,autoG)?g:nameMatches(name,autoG)),createArchiveFingerprint({...n,sourceFinalMask:n.sourceFinalMask,sourceFinalMaskExt:n.sourceFinalMaskExt})]);
+      if(seen.has(key)){profileReason='dedup';main=false;}else seen.add(key);
     }
-    const useBridge=!reason&&options.gmode===true&&!options.ruchain&&ru&&!w&&(o.russia===true||!nameMatches(name,['выбор','осталось','список','списки']));
-    const main=!reason&&!mainReason;
     if(main)accepted.push(n);
     if(useBridge)bridge.push(n);
     decisions.set(n,{id:r.id,white:w,russia:actualRussia,gemini:g,legacy:r.legacy});
-    r.row={id:r.id,fingerprint:r.fingerprint,providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,available:main||useBridge,reason:reason||(!useBridge?mainReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)};
+    const manualLabels=Array.isArray(o.labels)?o.labels.filter(x=>typeof x==='string'&&x.trim()&&x.length<=64):[];
+    const excludedLabels=Array.isArray(o.excludedLabels)?o.excludedLabels:[];
+    const assignedLabels=[...new Set([...labels.filter(l=>l.test(fields)&&!excludedLabels.includes(l.name)).map(l=>l.name),...manualLabels])];
+    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':csLogicalFamily(r)?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
   }
-  for(const r of records)rows.push(r.row);
+  for(const r of records)rows.push(rowMap.get(r));
   return {active,rows,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
+}
+function csRedactLabel(s){return csRedact(s)}
+function csPrepare(raw,env,options,policy={}) {
+  const snapshot=csSourceSnapshot(raw,options);
+  const processed=csProcess(snapshot,env,options,policy);
+  // Preserve the legacy tag-based edge cases when no effective system assignment
+  // changes. Labels and no-op filters must not flip the generator mode.
+  if(processed.active){
+    const baseline=csProcess(snapshot,env,options,{});
+    const equal=(a,b)=>a.length===b.length&&a.every((n,i)=>n===b[i]);
+    if(equal(processed.accepted,baseline.accepted)&&equal(processed.bridge,baseline.bridge)&&processed.accepted.every(n=>{const a=processed.decisions.get(n),b=baseline.decisions.get(n);return a.white===b.white&&a.russia===b.russia&&a.gemini===b.gemini;}))processed.active=false;
+  }
+  return processed;
 }
 
 function dnsUdp(tag, server, detour) {
@@ -3087,17 +3121,17 @@ globalThis.__localYcGenerator=function(payload){
   const input=JSON.parse(payload), env=input.env||{}, query=input.query||{};
   const parsed=optionsFor(query);
   if(parsed.status!==200)return JSON.stringify({ok:false,error:parsed.value.error});
-  let nodes;
-  try {nodes=parseSubscription(input.raw);if(!nodes.some(n=>n.server!=='0.0.0.0'))throw new Error('NO_USABLE_VLESS_NODES')}
-  catch(_){if(input.mode!=='preview')return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'})}
   const studio=csPrepare(input.raw,env,parsed.value,input.policy||{});
-  if(input.mode==='preview'){
+  let nodes=studio.legacy;
+  if(input.mode!=='preview'&&input.mode!=='inspect'&&!nodes.some(n=>n.server!=='0.0.0.0'))return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'});
+  if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length});
+  if(input.mode==='inspect'){
     let generationError=null;
     try{
       const profile=buildProfile(input.raw,env,{...parsed.value,studio});
       const byID=new Map();
       for(const node of profile.outbounds){const id=studio.outboundIDs.get(node.tag);if(id){if(!byID.has(id))byID.set(id,[]);byID.get(id).push(csRedact(node));}}
-      for(const row of studio.rows)row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);
+      for(const row of studio.rows){row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);row.included=byID.has(row.id);}
     }catch(e){generationError=/^[A-Z0-9_]{1,100}$/.test(String(e?.message||''))?e.message:'GENERATION_FAILED';}
     return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length,generationError});
   }
