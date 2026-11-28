@@ -771,12 +771,15 @@ function explicitProviderPair(doc) {
   return { title, primaryIndex: primary, backupIndex: backup };
 }
 
-function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegistry = null) {
+function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegistry = null, catalog = null) {
   const nodes = [];
+  const metadata = new Map();
+  let ordinal = 0;
+  const append = (target,node,raw) => { target.push(node); if(catalog) metadata.set(node,{ordinal:ordinal++,raw,sourceTag:raw.tag||node.tag}); };
   const visit = (entry, profileLabel = '', target = nodes) => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
     if (entry.type === 'vless' || entry.type === 'trojan') {
-      target.push(entry);
+      append(target,entry,entry);
       return;
     }
     const stream = entry.streamSettings || {};
@@ -840,7 +843,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
             const mask = normalizeSourceFinalMask(masks[0].settings);
             if (mask) node.sourceFinalMask = mask;
           }
-          target.push(node);
+          append(target,node,{...entry,settings:{...entry.settings,vnext:[{...endpoint,users:[user]}]}});
         }
       }
       return;
@@ -853,9 +856,13 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
         };
         addTls(node);
         addTransport(node);
-        target.push(node);
+        append(target,node,{...entry,settings:{...entry.settings,servers:[endpoint]}});
       }
       return;
+    }
+    if(catalog && ['shadowsocks','ss','vmess','hysteria','hysteria2','tuic','socks','socks5','http','wireguard','ssh','anytls','naive','juicity'].includes(entry.type||entry.protocol)) {
+      const ep=entry.settings?.vnext?.[0]||entry.settings?.servers?.[0]||{};
+      catalog.push({ordinal:ordinal++,raw:entry,sourceTag:entry.tag||profileLabel,node:{type:entry.type||entry.protocol,tag:entry.tag||profileLabel,server:entry.server||ep.address,server_port:entry.server_port||ep.port},legacy:false}); return;
     }
     if (Array.isArray(entry.outbounds)) {
       for (const outbound of entry.outbounds) visit(outbound, entry.remarks || entry.tag || profileLabel, target);
@@ -873,6 +880,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
   ));
   if (!xray) {
     for (const doc of docs) visit(doc);
+    if(catalog) for(const node of nodes) catalog.push({...metadata.get(node),node,legacy:true});
     return nodes;
   }
 
@@ -894,7 +902,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
       if (standalone && typeof doc?.remarks === 'string' && doc.remarks.trim()) {
         source.tag = doc.remarks.trim();
       }
-      candidates.push({ source, standalone, profileTitle: String(doc?.remarks || '').trim(),
+      candidates.push({ source, meta:metadata.get(item), standalone, profileTitle: String(doc?.remarks || '').trim(),
         pair, pairRole: pair ? (itemIndex === pair.primaryIndex ? 'primary' : 'backup') : null });
     }
   }
@@ -917,10 +925,12 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
   const knownFingerprintNames = new Map();
   const seenStandalone = new Set();
   for (let index = 0; index < candidates.length; index += 1) {
-    const { source, standalone, profileTitle, pair, pairRole } = candidates[index];
+    const { source, meta, standalone, profileTitle, pair, pairRole } = candidates[index];
     const normalized = source.type === 'vless'
       ? cleanVlessNode(source, index + 1, extended)
       : cleanArchiveTrojanNode(source, index + 1);
+    const record={...meta,node:normalized||source,legacy:false};
+    if(catalog) catalog.push(record);
     if (!normalized) continue;
     // Fingerprint includes normalized transport, TLS/REALITY, SNI,
     // encryption and credentials, but excludes display tag and timeout.
@@ -935,7 +945,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
     const standaloneKey = dedup
       ? JSON.stringify([normalized.tag.toLocaleLowerCase('ru-RU'), createArchiveFingerprint(normalized)])
       : fingerprint;
-    if (standalone && seenStandalone.has(standaloneKey) && !isFallback) continue;
+    if (standalone && seenStandalone.has(standaloneKey) && !isFallback) {record.reason='provider_duplicate';continue;}
 
     const family = identity(normalized);
     if (isFallback) {
@@ -985,7 +995,8 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
       else normalized.tag = (normalized.type === 'trojan' ? 'Trojan' : 'VLESS') +
         ' · ' + normalized.server;
     }
-    nodes.push(normalized);
+    nodes.push(normalized); record.legacy=true;
+    if(pair) {record.logicalName=pair.title;record.fallbackRole=pairRole;}
     if (pair && normalized.type === 'vless') pair[pairRole] = normalized;
   }
 
@@ -1049,7 +1060,7 @@ function parseArchiveSubscription(input) {
   return nodes;
 }
 
-function parseSubscription(input, extended = false, dedup = false, pairRegistry = null) {
+function parseSubscription(input, extended = false, dedup = false, pairRegistry = null, catalog = null) {
   let raw = String(input || '').trim();
   if (!raw) throw new Error('EMPTY_SUBSCRIPTION');
 
@@ -1057,7 +1068,7 @@ function parseSubscription(input, extended = false, dedup = false, pairRegistry 
   try { parsed = JSON.parse(raw); } catch (_) { parsed = undefined; }
   let sourceNodes;
   if (parsed !== undefined) {
-    sourceNodes = sourceNodesFromJson(parsed, extended, dedup, pairRegistry);
+    sourceNodes = sourceNodesFromJson(parsed, extended, dedup, pairRegistry, catalog);
     if (!Array.isArray(sourceNodes)) throw new Error('UNSUPPORTED_SUBSCRIPTION');
   } else {
     if (!raw.includes('vless://') && !raw.includes('\n')) {
@@ -1068,18 +1079,120 @@ function parseSubscription(input, extended = false, dedup = false, pairRegistry 
     }
     const links = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     if (!links.length || links.some((line) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(line))) throw new Error('UNSUPPORTED_SUBSCRIPTION');
-    sourceNodes = links.filter((line) => line.startsWith('vless://')).map((line) => {
-      try { return parseVlessUri(line, extended); } catch (_) { return null; }
-    });
+    sourceNodes=[];
+    for(const [ordinal,line] of links.entries()) {
+      let node=null; const vless=line.startsWith('vless://');
+      if(vless){try{node=parseVlessUri(line,extended)}catch(_){} sourceNodes.push(node);}
+      else if(catalog&&line.startsWith('trojan://')){try{node=parseTrojanUri(line)}catch(_){}}
+      if(catalog){let display=node; if(!display){const type=line.split('://')[0];try{const u=new URL(line);display={type,tag:decodeURIComponent(u.hash.slice(1))||type,server:u.hostname,server_port:Number(u.port)||undefined}}catch(_){display={type,tag:type}}}
+      catalog.push({ordinal,node:display,sourceTag:display.tag,raw:{uri:line},legacy:vless});}
+    }
   }
 
   const nodes = [];
+  const records=catalog?new Map(catalog.filter(r=>r.node).map(r=>[r.node,r])):null;
   for (let index = 0; index < sourceNodes.length; index += 1) {
     const node = cleanVlessNode(sourceNodes[index], index + 1, extended);
-    if (node) nodes.push(node);
+    if (node) {nodes.push(node);if(records?.has(sourceNodes[index]))records.get(sourceNodes[index]).normalized=node;}
   }
-  if (!nodes.length) throw new Error('NO_COMPATIBLE_VLESS_NODES');
+  if(catalog)for(const r of catalog)if(!r.normalized)r.normalized=cleanVlessNode(r.node,(r.ordinal||0)+1,extended);
+  if (!nodes.length && !catalog) throw new Error('NO_COMPATIBLE_VLESS_NODES');
   return nodes;
+}
+
+
+// CS-01: catalog, persisted policy and graph-input decisions are separate.
+// The legacy parser output order and eligibility remain the defaults.
+function csRegex(value) {
+  if(value.length>128 || /\\[1-9]|\(\?|\)[*+?{]/.test(value) ||
+     (value.match(/[*+]/g)||[]).length>2 || (value.match(/\{/g)||[]).length>3 ||
+     [...value.matchAll(/\{(\d+)(?:,(\d*))?\}/g)].some(m=>+m[1]>64||(m[2]!==undefined&&(!m[2]||+m[2]>64)))) throw Error('CS01_INVALID_REGEX');
+  try{return new RegExp(value,'iu')}catch(_){throw Error('CS01_INVALID_REGEX')}
+}
+function csRule(rule, alias=false) {
+  const val=String(rule.value||'').trim(), kind=rule.match||'contains';
+  if(!val||val.length>512)throw Error('CS01_INVALID_RULE');
+  if(kind==='regex'){const re=csRegex(val);return s=>re.test(String(s||'').slice(0,512));}
+  if(kind==='range'){const m=val.match(/^(\d{1,5})(?:\s*[-–]\s*(\d{1,5}))?$/);if(!m||+m[1]<1||+(m[2]||m[1])>65535||+m[1]>+(m[2]||m[1]))throw Error('CS01_INVALID_PORT_RANGE');return s=>+s>=+m[1]&&+s<=+(m[2]||m[1]);}
+  const v=val.toLocaleLowerCase('ru-RU');
+  if(!['contains','exact','prefix','suffix'].includes(kind))throw Error('CS01_INVALID_RULE');
+  return s=>{const a=String(s||'').toLocaleLowerCase('ru-RU');switch(kind){case'exact':return a===v;case'prefix':return a.startsWith(v);case'suffix':return a.endsWith(v);default:return alias?nameMatches(a,[v]):a.includes(v);}};
+}
+function csRedact(value,key='') {
+  if(/^(id|key|user|username|uri)$/i.test(key)||/uuid|password|passwd|token|secret|credential|authorization|cookie|private.?key|short.?id|psk|encryption|session.?key|uplink.?data.?key|padding.?key|access.?key/i.test(key))return '•••';
+  if(key.toLowerCase()==='headers'&&value&&typeof value==='object')return Object.fromEntries(Object.keys(value).map(k=>[k,k.toLowerCase()==='host'?String(value[k]).slice(0,253):'•••']));
+  if(Array.isArray(value))return value.map(x=>csRedact(x,key));
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,csRedact(v,k)]));
+  if(typeof value==='string')return value.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,'•••').replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi,'$1•••@').replace(/([?&](?:token|key|auth|password|secret|id)=)[^&#\s]+/gi,'$1•••').slice(0,8192);
+  return value;
+}
+function csPrepare(raw,env,options,policy={}) {
+  const criteria=policy.criteria||{}, overrides=policy.overrides||{}, filters=policy.filters||[];
+  if(!Array.isArray(filters)||filters.length>128)throw Error('CS01_INVALID_RULE');
+  const active=filters.length>0||Object.keys(criteria).length>0||Object.values(overrides).some(o=>o&&['enabled','white','russia','gemini'].some(k=>typeof o[k]==='boolean'));
+  const autoW=parseNameParts(env.WHITELIST_NODE_NAME_PARTS,DEFAULT_WHITELIST_NODE_NAME_PARTS);
+  const autoR=parseNameParts(env.RUSSIA_CHAIN_NODE_NAME_PARTS,DEFAULT_RUSSIA_CHAIN_NODE_NAME_PARTS);
+  const autoG=parseNameParts(env.GEMINI_NODES,'');
+  const autoE=parseNameParts(env.EXCLUDED_NODE_NAME_PARTS,DEFAULT_EXCLUDED_NODE_NAME_PARTS);
+  const category=(k,parts,alias)=>{if(!Object.hasOwn(criteria,k))return s=>alias?nameMatches(s,parts):nameMatchesLiteral(s,parts);const rules=criteria[k];if(!Array.isArray(rules)||rules.length>128)throw Error('CS01_INVALID_RULE');const tests=rules.map(r=>csRule(r,alias));return s=>tests.some(t=>t(s));};
+  const W=category('white',autoW,true), R=category('russia',autoR,false), G=category('gemini',autoG,false), E=category('exclude',autoE,true);
+  const tests=filters.map(r=>{if(!['name','protocol','transport','security','server','sni','port'].includes(r.field)||!['include','exclude'].includes(r.action))throw Error('CS01_INVALID_RULE');return {...r,test:csRule(r)};});
+  const records=[], pairs=[];const legacy=parseSubscription(raw,options.finalMaskExtended===true,options.dedup===true,pairs,records);
+  records.sort((a,b)=>(a.ordinal||0)-(b.ordinal||0));
+  const counts=new Map(), same=new Map(), seq=new Map();
+  for(const r of records){
+    const n=r.normalized||r.node||{};r.fingerprint=createArchiveFingerprint(n);
+    r.fullKey=r.fingerprint+':'+sha256(String(r.sourceTag||n.tag||''));
+    counts.set(r.fingerprint,(counts.get(r.fingerprint)||0)+1);same.set(r.fullKey,(same.get(r.fullKey)||0)+1);
+  }
+  let rawHash;
+  const byNode=new Map(), decisions=new Map(), accepted=[], bridge=[], seen=new Set(), rows=[];
+  for(const r of records){
+    const n=r.normalized||r.node||{}, occurrence=(seq.get(r.fullKey)||0)+1;seq.set(r.fullKey,occurrence);
+    r.id=counts.get(r.fingerprint)===1?r.fingerprint:r.fullKey;
+    if(same.get(r.fullKey)>1){rawHash??=sha256(raw);r.id+=':'+occurrence+':'+rawHash;}
+    if(r.normalized)byNode.set(r.normalized,r);
+  }
+  const order=active?records:legacy.map(n=>byNode.get(n)).filter(Boolean);
+  for(const r of [...order,...records.filter(r=>!order.includes(r))]){
+    const n=r.normalized||r.node||{}, o=Object.hasOwn(overrides,r.id)?overrides[r.id]:{};
+    const name=String(n.tag||r.sourceTag||'Unknown'), protocol=String(n.type||'unknown'), transport=n.transport?.type||'tcp', security=n.tls?.reality?.enabled?'reality':n.tls?.enabled?'tls':'none';
+    const auto={white:W(name),russia:R(name),gemini:G(name)};
+    const w=o.white??auto.white, ru=o.russia??auto.russia, g=o.gemini??auto.gemini;
+    const actualRussia=options.ruchain===true&&ru;
+    const fields={name,protocol,transport,security,server:n.server,sni:n.tls?.server_name,port:n.server_port};
+    let reason='', mainReason='';
+    if(!r.normalized)reason='unsupported_node';
+    else if(!r.legacy&&o.enabled!==true)reason=r.reason||'unsupported_node';
+    else if(options.noXhttp&&transport==='xhttp')reason='no_xhttp';
+    else if(o.enabled===false)reason='manual_exclusion';
+    else if(o.enabled!==true){
+      const include=tests.filter(t=>t.action==='include'), exclude=tests.filter(t=>t.action==='exclude');
+      // OR within each field, AND across different fields.
+      if([...new Set(include.map(t=>t.field))].some(k=>!include.some(t=>t.field===k&&t.test(fields[k]))))reason='include_filter';
+      else if(exclude.some(t=>t.test(fields[t.field])))reason='exclude_filter';
+    }
+    if(!reason){
+      if(w&&options.white===false)mainReason='white_disabled';
+      else if(active&&ru&&!actualRussia)mainReason='russia_transport_only';
+      else if(o.enabled!==true&&!actualRussia&&E(name)&&!(active&&o.russia===false))mainReason='built_in_name';
+      else if(o.enabled!==true&&nameMatches(name,HARD_SERVICE_MARKERS.filter(p=>!['список','списки'].includes(p))))mainReason='service_marker';
+      else if(o.enabled!==true&&!w&&nameMatches(name,['список','списки']))mainReason='service_marker';
+      if(!mainReason&&options.dedup===true&&o.enabled!==true){
+        const family=name.replace(/ #\d+$/,'').toLocaleLowerCase('ru-RU');
+        const key=JSON.stringify([family,actualRussia,w,options.gmode===true&&(active?g:nameMatches(name,autoG)),createArchiveFingerprint({...n,sourceFinalMask:n.sourceFinalMask,sourceFinalMaskExt:n.sourceFinalMaskExt})]);
+        if(seen.has(key))mainReason='dedup';else seen.add(key);
+      }
+    }
+    const useBridge=!reason&&options.gmode===true&&!options.ruchain&&ru&&!w&&(o.russia===true||!nameMatches(name,['выбор','осталось','список','списки']));
+    const main=!reason&&!mainReason;
+    if(main)accepted.push(n);
+    if(useBridge)bridge.push(n);
+    decisions.set(n,{white:w,russia:actualRussia,gemini:g,legacy:r.legacy});
+    r.row={id:r.id,fingerprint:r.fingerprint,name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,available:main||useBridge,reason:reason||(!useBridge?mainReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)};
+  }
+  for(const r of records)rows.push(r.row);
+  return {active,rows,accepted,bridge,decisions,pairs:options.fallback===true?pairs:null,legacy};
 }
 
 function dnsUdp(tag, server, detour) {
@@ -1362,9 +1475,9 @@ function buildRouteConfiguration(includeCorp = false, includeDemo = false, torre
 
 // Opt-in R10 Google policy. This function is called only when gmode=true,
 // AFTER the base profile passes the unchanged v2.0-alpha validators.
-function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false, interrupt = false, tolerance = undefined) {
+function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false, interrupt = false, tolerance = undefined, studio = null, geminiTags = null) {
   const keywords = parseNameParts(env.GEMINI_NODES, '');
-  if (!keywords.length || keywords.length > 32 || String(env.GEMINI_NODES).length > 1024) {
+  if (!studio && (!keywords.length || keywords.length > 32 || String(env.GEMINI_NODES).length > 1024)) {
     throw new Error('GEMINI_NODES_NOT_CONFIGURED');
   }
   const toleranceOption = tolerance === undefined ? {} : { tolerance };
@@ -1374,7 +1487,7 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
   const strategyLeaves = strategy.outbounds
     .map((tag) => byTag.get(tag))
     .filter((item) => item?.type === 'vless' && !item.detour);
-  const exits = strategyLeaves.filter((item) => nameMatchesLiteral(item.tag, keywords));
+  const exits = strategyLeaves.filter((item) => studio ? geminiTags.has(item.tag) : nameMatchesLiteral(item.tag, keywords));
   if (!exits.length) throw new Error('NO_GEMINI_NODES_MATCHED');
 
   const G = Object.freeze({
@@ -1421,7 +1534,7 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
     russiaResolver = 'gemini-russia-resolver';
     const russiaParts = parseNameParts(env.RUSSIA_CHAIN_NODE_NAME_PARTS, DEFAULT_RUSSIA_CHAIN_NODE_NAME_PARTS);
     const whitelistParts = parseNameParts(env.WHITELIST_NODE_NAME_PARTS, DEFAULT_WHITELIST_NODE_NAME_PARTS);
-    const sourceRussia = subscriptionNodes.filter((node) =>
+    const sourceRussia = studio ? studio.bridge : subscriptionNodes.filter((node) =>
       nameMatchesLiteral(node.tag, russiaParts) &&
       !nameMatches(node.tag, whitelistParts) &&
       !nameMatches(node.tag, ['выбор', 'осталось', 'список', 'списки']));
@@ -1764,10 +1877,12 @@ function buildProfile(subscription, env = process.env, options = {}) {
   const nodes = [];
   const russiaNodes = [];
 
-  const providerPairs = options.fallback === true ? [] : null;
-  const acceptedSourceTags = new Map();
-  const subscriptionNodes = parseSubscription(subscription, options.finalMaskExtended === true, options.dedup === true, providerPairs).filter((node) =>
+  const studio=options.studio?.active?options.studio:null;
+  const providerPairs = studio ? studio.pairs : options.fallback === true ? [] : null;
+  const acceptedSourceTags = new Map(), studioWhiteTags=new Set(), studioGeminiTags=new Set();
+  const subscriptionNodes = studio ? studio.accepted : parseSubscription(subscription, options.finalMaskExtended === true, options.dedup === true, providerPairs).filter((node) =>
     !noXhttp || node.transport?.type !== 'xhttp');
+  if(studio)for(const n of studio.bridge){delete n.sourceFinalMask;delete n.sourceFinalMaskExt;}
   const finalMaskByTag = new Map();
   const extendedMaskByTag = new Map();
   const seenConnections = new Set();
@@ -1779,19 +1894,21 @@ function buildProfile(subscription, env = process.env, options = {}) {
     delete node.sourceFinalMaskExt;
     // Russia extraction is opt-in and uses literal node-name text, not a flag.
     // A White node may carry a Russian flag without being a Russia transport.
-    const isRussiaNode = ruchainEnabled && nameMatchesLiteral(node.tag, russiaParts);
-    const isWhiteNode = nameMatches(node.tag, whitelistParts);
+    const decision=studio?.decisions.get(node);
+    const isRussiaNode = decision ? decision.russia : ruchainEnabled && nameMatchesLiteral(node.tag, russiaParts);
+    const isWhiteNode = decision ? decision.white : nameMatches(node.tag, whitelistParts);
+    if(!studio){
     if (isWhiteNode && !whiteEnabled) continue;
-    // Russia nodes are reserved as first hops only when ruchain=true.
     if (!isRussiaNode && nameMatches(node.tag, excludedParts)) continue;
     if (nameMatches(node.tag, strictServiceMarkers)) continue;
     if (!isWhiteNode && nameMatches(node.tag, listServiceMarkers)) continue;
+    }
 
     // Deduplicate only identical, same-name-family eligible source nodes.
     // Keep the first original tag (including #1), distinct aliases/pools,
     // SNI, transports, credentials and source mask differences. Run before
     // chain/diagnostic cloning and never deduplicate generated detours.
-    if (options.dedup === true) {
+    if (!studio && options.dedup === true) {
       const family = node.tag.replace(/ #\d+$/, '').toLocaleLowerCase('ru-RU');
       const gemini = options.gmode === true && nameMatches(node.tag, geminiKeywords);
       const key = JSON.stringify([family, isRussiaNode, isWhiteNode, gemini,
@@ -1801,7 +1918,9 @@ function buildProfile(subscription, env = process.env, options = {}) {
     }
     const tag = uniqueOutboundTag(node.tag, usedTags);
     const normalizedNode = { ...node, tag };
-    if (providerPairs && !isRussiaNode && !isWhiteNode) acceptedSourceTags.set(node.tag,tag);
+    if (providerPairs && (!studio||decision.legacy) && !isRussiaNode && !isWhiteNode) acceptedSourceTags.set(node.tag,tag);
+    if(studio&&isWhiteNode)studioWhiteTags.add(tag);
+    if(studio&&decision.gemini)studioGeminiTags.add(tag);
     if (isIP(node.server) === 0) normalizedNode.domain_resolver = { server: DNS_TAGS.bootstrap.resolver };
     if (isRussiaNode) russiaNodes.push(normalizedNode);
     else {
@@ -1817,8 +1936,8 @@ function buildProfile(subscription, env = process.env, options = {}) {
 
   // Keep the established Base/White source pools. White defaults to enabled
   // for backward compatibility and can be explicitly disabled with white=false.
-  const baseNodes = nodes.filter((node) => !nameMatches(node.tag, whitelistParts));
-  const whiteNodes = nodes.filter((node) => nameMatches(node.tag, whitelistParts));
+  const baseNodes = nodes.filter((node) => studio ? !studioWhiteTags.has(node.tag) : !nameMatches(node.tag, whitelistParts));
+  const whiteNodes = nodes.filter((node) => studio ? studioWhiteTags.has(node.tag) : nameMatches(node.tag, whitelistParts));
 
   // Compare nine fixed IPs of the SAME UK server, never changing the VLESS
   // credentials, TLS/REALITY decoy, transport or flow. Bypass DNS for this
@@ -2067,7 +2186,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
   if (options.gmode === true) {
     // Stage 1 remains the original base-profile validator. Stage 2 validates
     // the complete Gemini graph before the independent direct FinalMask A/B.
-    const geminiContext = enableGeminiProfile(profile, subscriptionNodes, env, options.geminiDns === true, interrupt, tolerance);
+    const geminiContext = enableGeminiProfile(profile, subscriptionNodes, env, options.geminiDns === true, interrupt, tolerance, studio, studioGeminiTags);
     validateGeminiExtension(profile, geminiContext, { diagTimeout, ipRace, directFrag, hybridCheck, interrupt, tolerance });
   }
   if (options.finalMaskExtended === true) {
@@ -2913,8 +3032,10 @@ globalThis.__localYcGenerator=function(payload){
   if(parsed.status!==200)return JSON.stringify({ok:false,error:parsed.value.error});
   let nodes;
   try {nodes=parseSubscription(input.raw);if(!nodes.some(n=>n.server!=='0.0.0.0'))throw new Error('NO_USABLE_VLESS_NODES')}
-  catch(_){return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'})}
-  const profile=buildProfile(input.raw,env,parsed.value);
+  catch(_){if(input.mode!=='preview')return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'})}
+  const studio=csPrepare(input.raw,env,parsed.value,input.policy||{});
+  if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length});
+  const profile=buildProfile(input.raw,env,{...parsed.value,studio});
   return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length});
  } catch(error) {
   const code=String(error?.message||'GENERATION_FAILED');
