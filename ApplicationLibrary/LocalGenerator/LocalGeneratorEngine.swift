@@ -17,6 +17,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         public let sourceNodeCount: Int?
         public let error: String?
         let catalog: [CS01Row]?
+        let profiles: [CS01ProviderProfile]?
         let generationError: String?
     }
 
