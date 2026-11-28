@@ -345,14 +345,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
     }
 
     func loadSource(_ rawURL: String, variables: [String: String], query: [String: String], preview: Bool, storedOnly: Bool = false, sourceID: UUID? = nil) async throws -> GeneratedSubscription {
-        guard let url = URL(string: rawURL), url.scheme?.lowercased() == "https",
-              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
-            throw GeneratorError.invalidInput("Адрес подписки должен быть корректным HTTPS URL")
-        }
         let client = (variables["SUBSCRIPTION_CLIENT"] ?? "happ").lowercased()
-        guard ["happ", "legacy"].contains(client) else {
-            throw GeneratorError.invalidInput("SUBSCRIPTION_CLIENT: happ или legacy")
-        }
         let key = try Self.cacheKey(rawURL, variables: variables)
         let snapshotURL = try sourceID.map { try Self.privateStorageURL("snapshot-\($0.uuidString).json") }
         func readSnapshot(_ file: URL) -> CachedSubscription? {
@@ -370,6 +363,15 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         if storedOnly, let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
             let generated = try await execute(variables: variables, subscription: snapshot.body, query: query, preview: preview)
             return GeneratedSubscription(result: generated, origin: "Последняя принятая подписка", sourceBody: snapshot.body, savedAt: snapshot.savedAt, stale: snapshot.key != key)
+        }
+        let validURL = URL(string: rawURL).map { $0.scheme?.lowercased() == "https" && !($0.host ?? "").isEmpty && $0.user == nil && $0.password == nil } ?? false
+        let validClient = ["happ", "legacy"].contains(client)
+        if !validURL || !validClient {
+            if let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
+                let generated = try await execute(variables: variables, subscription: snapshot.body, query: query, preview: preview)
+                return GeneratedSubscription(result: generated, origin: "Последняя принятая подписка", sourceBody: snapshot.body, savedAt: snapshot.savedAt, stale: true)
+            }
+            throw GeneratorError.invalidInput("Проверьте HTTPS URL и формат запроса подписки")
         }
         let modes = storedOnly ? [] : client == "legacy" ? ["legacy"] : ["happ", "legacy"]
         var sourceError: Error = GeneratorError.httpUnavailable
@@ -415,6 +417,21 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             return GeneratedSubscription(result: generated, origin: preview ? "Последняя успешная подписка" : "Последняя успешная подписка · кеш до 30 мин", sourceBody: cache.body, savedAt: cache.savedAt, stale: !storedOnly)
         }
         throw sourceError
+    }
+
+    // Copy a B59 network snapshot without attempting to recover its URL or
+    // credentials from the hash. An orphan remains an independent source.
+    static func migrateLegacySnapshot(_ key: String, sourceID: UUID) throws -> String? {
+        let old = try privateStorageURL("source-\(key).json")
+        let target = try privateStorageURL("snapshot-\(sourceID.uuidString).json")
+        guard FileManager.default.fileExists(atPath: old.path) else { return nil }
+        let bytes = try Data(contentsOf: old)
+        let snapshot = try JSONDecoder().decode(CachedSubscription.self, from: bytes)
+        guard snapshot.key == key else { throw GeneratorError.generation("LEGACY_CACHE_KEY_MISMATCH") }
+        if !FileManager.default.fileExists(atPath: target.path) {
+            try bytes.write(to:target,options:[.atomic,.completeFileProtection])
+        }
+        return snapshot.body
     }
 
     // A pasted source has a UUID like a network source; edits are new
