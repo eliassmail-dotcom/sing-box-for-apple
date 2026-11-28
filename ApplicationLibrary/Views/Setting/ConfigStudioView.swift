@@ -7,6 +7,12 @@ import SwiftUI
 /// Never writes to ProfileManager, subscription storage or NetworkExtension.
 @MainActor
 public struct ConfigStudioView: View {
+    public init() {}
+    public var body: some View { CS01WorkspaceView() }
+}
+
+@MainActor
+struct StudioTechnicalConfigView: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
     @State private var profileName = ""
     @State private var source: StudioDocument?
@@ -30,12 +36,6 @@ public struct ConfigStudioView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 introduction
-                NavigationLink {
-                    LocalGeneratorView()
-                } label: {
-                    studioRow(icon: "list.bullet.rectangle", title: "Управление подпиской", subtitle: "CS-01 · каталог, классификация и фильтры", count: nil)
-                }
-                .buttonStyle(.plain)
                 if isLoading {
                     ProgressView("Читаем конфигурацию…")
                         .frame(maxWidth: .infinity)
@@ -51,12 +51,6 @@ public struct ConfigStudioView: View {
                         hint("Получен из ядра запущенного туннеля через GetRunningConfig. Это не реконструкция по подписке.")
                     }
                     StudioSemanticHomeView(document: document)
-                    NavigationLink {
-                        StudioLocalVariablesView()
-                    } label: {
-                        studioRow(icon: "slider.horizontal.3", title: "Параметры генератора", subtitle: "Локальные переменные для новых профилей", count: nil)
-                    }
-                    .buttonStyle(.plain)
                 } else if let errorMessage {
                     Label(errorMessage, systemImage: "exclamationmark.triangle")
                         .font(.subheadline)
@@ -68,7 +62,7 @@ public struct ConfigStudioView: View {
                         .foregroundStyle(.secondary)
                         .padding(24)
                 }
-                Text("Config Studio · CS-01. Подписка управляет входными узлами генератора. DNS, стратегии, маршруты и OpenConnect пока остаются в существующей конфигурации.")
+                Text("Технический просмотр исполняемой конфигурации. Изменения входных ресурсов выполняются в Config Studio.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.bottom, 24)
@@ -77,7 +71,7 @@ public struct ConfigStudioView: View {
             .padding(.top, 12)
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("Config Studio")
+        .navigationTitle("Технический просмотр")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
