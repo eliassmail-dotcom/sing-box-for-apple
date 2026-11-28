@@ -116,6 +116,32 @@ final class CS011ArchitectureTests: XCTestCase {
         XCTAssertFalse(try String(contentsOf:LocalGeneratorEngine.privateStorageURL("graph-\(id.uuidString).json"),encoding:.utf8).contains("11111111-1111-4111-8111-111111111111"))
     }
 
+    func testTechnicalProfileProjection() async throws {
+        let leaf: [String: Any] = ["tag":"proxy","protocol":"vless","settings":["vnext":[["address":"one.example.net","port":443,"users":[["id":"11111111-1111-4111-8111-111111111111","encryption":"none"]]]]],"streamSettings":["network":"tcp","security":"tls","tlsSettings":["serverName":"one.example.net"]]]
+        var copy = leaf; copy["tag"] = "free"
+        let technical: [String: Any] = ["remarks":"Белые списки ниже","outbounds":[copy],"routing":["balancers":[["tag":"pool","selector":["free"],"strategy":["type":"roundRobin"]]]]]
+        let ordinary: [String: Any] = ["remarks":"Обычный узел","outbounds":[leaf]]
+        let payload = String(decoding:try JSONSerialization.data(withJSONObject:[ordinary,technical]),as:UTF8.self)
+        let sourceID = UUID()
+        defer {
+            for prefix in ["cs01-","snapshot-","graph-"] {
+                if let url = try? LocalGeneratorEngine.privateStorageURL(prefix + sourceID.uuidString + ".json") { try? FileManager.default.removeItem(at:url) }
+            }
+        }
+        let session = CS01Session()
+        await session.load(sourceID:sourceID,url:"",pasted:payload,variables:env,query:["white":"true"],refresh:true)
+        XCTAssertTrue(session.ready)
+        XCTAssertEqual(session.rows.count,2)
+        XCTAssertEqual(session.uniqueRows.count,1)
+        XCTAssertEqual(session.technicalProfiles.count,1)
+        XCTAssertEqual(session.technicalProfiles.first?.kind,"separator")
+        XCTAssertEqual(session.technicalProfiles.first?.memberIDs.count,1)
+        XCTAssertEqual(session.uniqueRows.first?.profileTechnical,false)
+        #if DEBUG
+        try await capture("CS011-06-technical", CS01CatalogView(session:session,initialFilter:"technical",onChange:{}))
+        #endif
+    }
+
     #if DEBUG
     func testCaptureNativeStudioScreens() async throws {
         var settings = CS01Settings()
