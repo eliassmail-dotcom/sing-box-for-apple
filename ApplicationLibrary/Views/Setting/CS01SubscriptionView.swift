@@ -24,6 +24,13 @@ final class CS01Session: ObservableObject {
                 ?? group.first { $0.available } ?? group.first { $0.allowed } ?? row
         }
     }
+    func occurrences(_ row: CS01Row) -> [CS01Row] { rows.filter { $0.fingerprint == row.fingerprint } }
+    func connectionAllowed(_ row: CS01Row) -> Bool { occurrences(row).contains(where: \.allowed) }
+    func connectionEligible(_ row: CS01Row) -> Bool { occurrences(row).contains { $0.allowed && $0.eligible } }
+    func connectionSupported(_ row: CS01Row) -> Bool { occurrences(row).contains(where: \.technicallySupported) }
+    func uniqueCount(where matches: (CS01Row) -> Bool) -> Int {
+        Set(rows.filter(matches).map(\.fingerprint)).count
+    }
     @Published private(set) var busy = false
     @Published var message: String?
     @Published private(set) var changes: CS01ChangeSummary?
@@ -252,7 +259,8 @@ struct CS01WorkspaceView: View {
                             Button("Восстановить встроенную политику", role: .destructive) { confirmReset = true }
                         } label: { Image(systemName: "ellipsis.circle") }.disabled(session.busy)
                     }
-                    CS01Counts(rows: session.uniqueRows)
+                    CS01Counts(rows: session.uniqueRows, allowedCount: session.uniqueCount(where: { $0.allowed }))
+                    Text("\(session.rows.count) вхождений · \(session.technicalProfiles.count) технических профилей").font(.caption).foregroundStyle(.secondary)
                     if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
                     if let date = session.store.lastSuccessfulUpdate {
                         LabeledContentBackport("Обновлено", value: date.formatted(date: .abbreviated, time: .shortened))
@@ -410,13 +418,14 @@ private struct LabeledContentBackport: View {
 
 private struct CS01Counts: View {
     let rows: [CS01Row]
+    var allowedCount: Int? = nil
     var body: some View {
         HStack {
             metric("Получено", rows.count)
             Spacer()
-            metric("Разрешено", rows.filter(\.allowed).count)
+            metric("Разрешено", allowedCount ?? rows.filter(\.allowed).count)
             Spacer()
-            metric("Исключено", rows.filter { !$0.allowed }.count)
+            metric("Исключено", rows.count - (allowedCount ?? rows.filter(\.allowed).count))
         }.padding(.vertical, 5)
     }
     private func metric(_ label: String, _ value: Int) -> some View {
@@ -445,7 +454,7 @@ struct CS01CatalogView: View {
         let all = logicalGroups(session.uniqueRows)
         let matched = all.filter { bucket in
             bucket.rows.contains { row in
-                let status = filter == "all" || (filter == "available" && row.allowed) || (filter == "excluded" && !row.allowed) || (filter == "unsupported" && !row.technicallySupported) || (filter == "unused" && row.allowed && row.technicallySupported && !row.eligible)
+                let status = filter == "all" || (filter == "available" && session.connectionAllowed(row)) || (filter == "excluded" && !session.connectionAllowed(row)) || (filter == "unsupported" && !session.connectionSupported(row)) || (filter == "unused" && session.connectionAllowed(row) && session.connectionSupported(row) && !session.connectionEligible(row))
                 return status && (search.isEmpty || [row.name, row.server, String(row.port), row.sni, row.transport, row.security, row.protocolName, (row.features ?? []).joined(separator: " "), (row.labels ?? []).joined(separator: " ")].joined(separator: " ").localizedCaseInsensitiveContains(search))
             }
         }
@@ -508,7 +517,7 @@ struct CS01CatalogView: View {
                         DisclosureGroup {
                             Text(profile.purpose).font(.caption).foregroundStyle(.secondary)
                             ForEach(profile.memberIDs, id: \.self) { id in
-                                if let row = session.rows.first(where: { $0.id == id }) { nodeLink(row, variant: false) }
+                                if let row = session.rows.first(where: { $0.id == id }) { nodeLink(row, variant: false, occurrence: true) }
                             }
                         } label: {
                             HStack {
@@ -539,7 +548,7 @@ struct CS01CatalogView: View {
                                             Spacer()
                                             ForEach(CS01Category.system.filter { c in bucket.rows.contains { c.matches($0) } }) { c in CS01Badge(category: c) }
                                         }
-                                        Text("\(bucket.rows.filter(\.allowed).count)/\(bucket.rows.count) разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
+                                        Text("\(bucket.rows.filter { session.connectionAllowed($0) }.count)/\(bucket.rows.count) разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             } else if let row = bucket.rows.first { nodeLink(row, variant: false) }
@@ -548,7 +557,7 @@ struct CS01CatalogView: View {
                 } header: {
                     HStack {
                         Button { sectionBinding(group.0).wrappedValue.toggle() } label: {
-                            HStack { Image(systemName: sectionBinding(group.0).wrappedValue ? "chevron.down" : "chevron.right"); Text(group.0); Text("\(group.1.flatMap(\.rows).filter(\.allowed).count)/\(group.1.flatMap(\.rows).count)") }
+                            HStack { Image(systemName: sectionBinding(group.0).wrappedValue ? "chevron.down" : "chevron.right"); Text(group.0); Text("\(group.1.flatMap(\.rows).filter { session.connectionAllowed($0) }.count)/\(group.1.flatMap(\.rows).count)") }
                         }.buttonStyle(.plain)
                         Spacer()
                         if let onRefresh, grouping == "source" {
@@ -596,13 +605,13 @@ struct CS01CatalogView: View {
         return order.map { ($0, groups[$0] ?? []) }
     }
 
-    private func nodeLink(_ row: CS01Row, variant: Bool) -> some View {
+    private func nodeLink(_ row: CS01Row, variant: Bool, occurrence: Bool = false) -> some View {
         NavigationLink {
             CS01NodeView(session: session, rowID: row.id, onChange: onChange)
         } label: {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(variant ? "\(row.security.uppercased()) · \(row.transport.uppercased())" : row.name)
+                    Text(variant ? "\(row.security.uppercased()) · \(row.transport.uppercased())" : (!occurrence && row.profileTechnical == true ? "\(row.protocolName.uppercased()) · \(row.server)" : row.name))
                         .font(.subheadline.weight(.medium))
                     Text(variant ? "\(row.server):\(row.port)" : "\(row.protocolName.uppercased()) · \(row.security.uppercased()) · \(row.transport.uppercased())")
                         .font(.caption).foregroundStyle(.secondary)
@@ -612,14 +621,15 @@ struct CS01CatalogView: View {
                         if !row.sni.isEmpty { Text("SNI: \(row.sni)").font(.caption2).foregroundStyle(.secondary) }
                     }
                     if let labels = row.labels, !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
-                    if !row.allowed || !row.eligible || !row.technicallySupported { Text(row.statusText).font(.caption2).foregroundStyle(.secondary) }
+                    if !occurrence && Set(session.occurrences(row).map(\.allowed)).count > 1 { Text("Разные разрешения в профилях").font(.caption2).foregroundStyle(.secondary) }
+                    else if !row.allowed || !row.eligible || !row.technicallySupported { Text(row.statusText).font(.caption2).foregroundStyle(.secondary) }
                     else if let record = session.store.record(row), Date().timeIntervalSince(record.firstSeenAt) < 86400 { Text("Новый").font(.caption2).foregroundStyle(CS01Category.russia.color) }
                 }
                 Spacer(minLength: 2)
                 ForEach(CS01Category.system.filter { $0.matches(row) }) { c in
                     CS01Badge(category: c, manual: c.manual(session.store.record(row).map { session.store.effectiveManual($0) } ?? .init()) == true)
                 }
-            }.opacity(row.allowed ? 1 : 0.55)
+            }.opacity((occurrence ? row.allowed : session.connectionAllowed(row)) ? 1 : 0.55)
         }
     }
 }
@@ -644,14 +654,14 @@ struct CS01ClassificationView: View {
                                 Text((session.store.criteria[c.rawValue] ?? CS01Store.defaults(c.rawValue, variables: variables)).map(\.value).joined(separator: ", ")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer()
-                            Text("\(session.rows.filter { $0.allowed && c.matches($0) }.count)").foregroundStyle(.secondary)
+                            Text("\(session.uniqueCount(where: { $0.allowed && c.matches($0) }))").foregroundStyle(.secondary)
                         }
                     }
                 }
                 HStack {
                     VStack(alignment: .leading) { Text("Base"); Text("Доступные без W и R").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
-                    Text("\(session.rows.filter { $0.allowed && !$0.white && !$0.russia }.count)")
+                    Text("\(session.uniqueCount(where: { $0.allowed && !$0.white && !$0.russia }))")
                 }
             }
             Section("Пользовательские метки") {
@@ -660,7 +670,7 @@ struct CS01ClassificationView: View {
                     NavigationLink {
                         CS01RulesView(session: session, category: nil, variables: variables, onChange: onChange, labelName: label)
                     } label: {
-                        HStack { Label(label, systemImage: "tag"); Spacer(); Text("\(session.rows.filter { ($0.labels ?? []).contains(label) }.count)").foregroundStyle(.secondary) }
+                        HStack { Label(label, systemImage: "tag"); Spacer(); Text("\(session.uniqueCount(where: { ($0.labels ?? []).contains(label) }))").foregroundStyle(.secondary) }
                     }
                 }
                 HStack {
