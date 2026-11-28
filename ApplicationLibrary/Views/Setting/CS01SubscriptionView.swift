@@ -11,6 +11,7 @@ final class CS01Session: ObservableObject {
     @Published private(set) var changes: CS01ChangeSummary?
     @Published private(set) var ready = false
     @Published private(set) var generationError: String?
+    private let engine = LocalGeneratorEngine()
     private var raw = ""
     private var key = ""
     private var env: [String: String] = [:]
@@ -29,7 +30,6 @@ final class CS01Session: ObservableObject {
             }
             self.env = variables
             self.query = query
-            let engine = LocalGeneratorEngine()
             let source: String, base: LocalGeneratorEngine.Result, date: Date, stale: Bool
             if !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 source = pasted
@@ -60,7 +60,7 @@ final class CS01Session: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            let result = try await LocalGeneratorEngine().execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: true)
+            let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return false }
             try candidate.save(key)
             store = candidate; rows = processed; message = nil; generationError = result.generationError
@@ -72,7 +72,15 @@ final class CS01Session: ObservableObject {
     }
 
     func preview(_ candidate: CS01Store) async throws -> [CS01Row] {
-        let result = try await LocalGeneratorEngine().execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: true)
+        // A cancelled SwiftUI task may still be unwinding its WebKit call.
+        // Wait cooperatively for it rather than start a competing evaluation.
+        while busy {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try Task.checkCancellation()
+        busy = true
+        defer { busy = false }
+        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: true)
         return result.catalog ?? []
     }
 
