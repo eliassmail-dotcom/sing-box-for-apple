@@ -14,6 +14,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         public let nodeCount: Int?
         public let sourceNodeCount: Int?
         public let error: String?
+        let catalog: [CS01Row]?
     }
 
     public enum GeneratorError: LocalizedError {
@@ -81,6 +82,10 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         variables: [String: String], subscription: String,
         query: [String: String]
     ) async throws -> Result {
+        try await execute(variables: variables, subscription: subscription, query: query)
+    }
+
+    func execute(variables: [String: String], subscription: String, query: [String: String], policy: CS01Policy = .init(), preview: Bool = false) async throws -> Result {
         let body = subscription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty && body.utf8.count <= 2 * 1024 * 1024 else {
             throw GeneratorError.invalidInput("Пустая подписка или превышен лимит 2 МБ")
@@ -104,8 +109,11 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         guard let webView else { throw GeneratorError.javascriptUnavailable }
         // Never embed untrusted input into executable JavaScript source.
         // The payload is UTF-8 JSON, then Base64-encoded and decoded in WebKit.
+        let policyData = try JSONEncoder().encode(policy)
+        guard policyData.count <= 1_000_000 else { throw GeneratorError.invalidInput("Слишком много настроек подписки") }
         let input: [String: Any] = [
             "env": variables, "raw": subscription, "query": query,
+            "policy": try JSONSerialization.jsonObject(with: policyData), "mode": preview ? "preview" : "generate",
         ]
         let settingsData = try JSONSerialization.data(withJSONObject: ["env": variables, "query": query])
         guard settingsData.count <= 120_000 else {
@@ -121,7 +129,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 throw GeneratorError.javascriptUnavailable
             }
             let result = try JSONDecoder().decode(Result.self, from: response)
-            guard result.ok, let json = result.json, !json.isEmpty else {
+            guard result.ok, preview ? result.catalog != nil : !(result.json ?? "").isEmpty else {
                 throw GeneratorError.generation(result.error ?? "UNCLASSIFIED_FAILURE")
             }
             return result
@@ -210,6 +218,9 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
     public struct GeneratedSubscription {
         public let result: Result
         public let origin: String
+        let sourceBody: String
+        let savedAt: Date
+        let stale: Bool
     }
 
     private struct CachedSubscription: Codable {
@@ -256,7 +267,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         return headers
     }
 
-    private static func cacheKey(_ url: String, variables: [String: String]) throws -> String {
+    static func cacheKey(_ url: String, variables: [String: String]) throws -> String {
         let payload: [String: Any] = [
             "url": url,
             "client": (variables["SUBSCRIPTION_CLIENT"] ?? "happ").lowercased(),
@@ -282,6 +293,10 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
     public func generateFromURL(
         _ rawURL: String, variables: [String: String], query: [String: String]
     ) async throws -> GeneratedSubscription {
+        try await loadSource(rawURL, variables: variables, query: query, preview: false)
+    }
+
+    func loadSource(_ rawURL: String, variables: [String: String], query: [String: String], preview: Bool, storedOnly: Bool = false) async throws -> GeneratedSubscription {
         guard let url = URL(string: rawURL), url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else {
             throw GeneratorError.invalidInput("Адрес подписки должен быть корректным HTTPS URL")
@@ -291,7 +306,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             throw GeneratorError.invalidInput("SUBSCRIPTION_CLIENT: happ или legacy")
         }
         let key = try Self.cacheKey(rawURL, variables: variables)
-        let modes = client == "legacy" ? ["legacy"] : ["happ", "legacy"]
+        let modes = storedOnly ? [] : client == "legacy" ? ["legacy"] : ["happ", "legacy"]
         var sourceError: Error = GeneratorError.httpUnavailable
         for mode in modes {
             try Task.checkCancellation()
@@ -300,13 +315,15 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 let body = try await Self.fetchSubscription(
                     from: rawURL, headers: headers
                 )
-                let generated = try await generate(variables: variables, subscription: body, query: query)
+                let generated = try await execute(variables: variables, subscription: body, query: query, preview: preview)
+                if preview, !(generated.catalog ?? []).contains(where: { $0.protocolName == "vless" && $0.reason != "unsupported_node" && $0.server != "0.0.0.0" }) { throw GeneratorError.generation("SUBSCRIPTION_NO_USABLE_NODES") }
+                let savedAt = Date()
                 // Never replace a good source with an invalid/partial response.
                 if let cacheURL = try? Self.privateStorageURL("source.json"),
-                   let cache = try? JSONEncoder().encode(CachedSubscription(key: key, savedAt: Date(), body: body)) {
+                   let cache = try? JSONEncoder().encode(CachedSubscription(key: key, savedAt: savedAt, body: body)) {
                     try? cache.write(to: cacheURL, options: [.atomic, .completeFileProtection])
                 }
-                return GeneratedSubscription(result: generated, origin: mode == "happ" ? "Happ · напрямую" : "sing-box-LX · напрямую")
+                return GeneratedSubscription(result: generated, origin: mode == "happ" ? "Happ · напрямую" : "sing-box-LX · напрямую", sourceBody: body, savedAt: savedAt, stale: false)
             } catch {
                 try Task.checkCancellation()
                 if let urlError = error as? URLError, urlError.code == .cancelled { throw error }
@@ -322,9 +339,9 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
            let data = try? Data(contentsOf: cacheURL),
            let cache = try? JSONDecoder().decode(CachedSubscription.self, from: data),
            cache.key == key, Date().timeIntervalSince(cache.savedAt) >= 0,
-           Date().timeIntervalSince(cache.savedAt) < 30 * 60 {
-            let generated = try await generate(variables: variables, subscription: cache.body, query: query)
-            return GeneratedSubscription(result: generated, origin: "Последняя успешная подписка · кеш до 30 мин")
+           (preview || Date().timeIntervalSince(cache.savedAt) < 30 * 60) {
+            let generated = try await execute(variables: variables, subscription: cache.body, query: query, preview: preview)
+            return GeneratedSubscription(result: generated, origin: preview ? "Последняя успешная подписка" : "Последняя успешная подписка · кеш до 30 мин", sourceBody: cache.body, savedAt: cache.savedAt, stale: !storedOnly)
         }
         throw sourceError
     }
