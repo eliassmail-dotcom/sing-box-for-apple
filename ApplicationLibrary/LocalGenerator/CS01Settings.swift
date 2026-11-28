@@ -13,7 +13,7 @@ struct CS01Settings: Codable {
     var subscriptionURL = ""
     var pastedSubscription: String? = nil
     var query: [String: String] = ["white":"true"]
-    var variables: [String: String] = ["EXCLUDED_NODE_NAME_PARTS":"Россия","WHITELIST_NODE_NAME_PARTS":"белый","RUSSIA_CHAIN_NODE_NAME_PARTS":"Россия"]
+    var variables: [String: String] = ["EXCLUDED_NODE_NAME_PARTS":"Россия","WHITELIST_NODE_NAME_PARTS":"белый","RUSSIA_CHAIN_NODE_NAME_PARTS":"Россия","GEMINI_NODES":"Gemini"]
     var profileName = "Локальный VPN"
     var otherSources: [CS01SourceDescriptor] = []
     enum CodingKeys: String, CodingKey { case sourceID, subscriptionURL, pastedSubscription, query, variables, profileName, otherSources }
@@ -27,6 +27,14 @@ struct CS01Settings: Codable {
         variables = try c.decode([String:String].self, forKey: .variables)
         profileName = try c.decode(String.self, forKey: .profileName)
         otherSources = try c.decodeIfPresent([CS01SourceDescriptor].self, forKey: .otherSources) ?? []
+    }
+    // The inherited name-part list must not turn arbitrary node numbers into
+    // Gemini assignments. Explicit per-source policy rules remain untouched.
+    static func geminiNameParts(_ raw: String?) -> String {
+        let parts = (raw ?? "").split(separator: "|").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+            !$0.isEmpty && $0.range(of: #"^#?\s*[0-9]+[a-zA-Z]?$"#, options: .regularExpression) == nil
+        }
+        return parts.isEmpty ? "Gemini" : parts.joined(separator: "|")
     }
     var active: CS01SourceDescriptor {
         CS01SourceDescriptor(id: sourceID, url: subscriptionURL, pasted: pastedSubscription ?? "", fetch: variables.filter { $0.key.hasPrefix("SUBSCRIPTION_") })
@@ -74,6 +82,7 @@ struct CS01Settings: Codable {
             }
             try settings.save()
         }
+        settings.variables["GEMINI_NODES"] = geminiNameParts(settings.variables["GEMINI_NODES"])
         return settings
     }
     @MainActor func save() throws {
