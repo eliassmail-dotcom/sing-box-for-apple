@@ -11,6 +11,8 @@ final class CS01Session: ObservableObject {
     @Published private(set) var changes: CS01ChangeSummary?
     @Published private(set) var ready = false
     @Published private(set) var generationError: String?
+    @Published private(set) var coreValidated: Bool?
+    @Published private(set) var graphDate: Date?
     private let engine = LocalGeneratorEngine()
     private var raw = ""
     private var key = ""
@@ -26,7 +28,7 @@ final class CS01Session: ObservableObject {
             let sourceKey = sourceID.uuidString
             self.sourceID = sourceID
             if sourceKey != key {
-                rows = []; raw = ""; ready = false; changes = nil
+                rows = []; raw = ""; ready = false; changes = nil; coreValidated = nil; graphDate = nil; generationError = nil
                 store = try CS01Store.load(sourceKey)
                 key = sourceKey
             }
@@ -47,7 +49,8 @@ final class CS01Session: ObservableObject {
             let result = candidate.policy.isEmpty ? base : try await engine.execute(variables: variables, subscription: source, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return }
             try candidate.save(key)
-            store = candidate; rows = processed; raw = source; ready = true; generationError = result.generationError
+            store = candidate; raw = source; ready = true; generationError = nil
+            restoreGraph(processed)
             if refresh { changes = diff }
             message = stale ? "Показана последняя принятая копия. Новые настройки ещё не подтверждены успешным обновлением." : nil
         } catch {
@@ -64,7 +67,8 @@ final class CS01Session: ObservableObject {
             let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return false }
             try candidate.save(key)
-            store = candidate; rows = processed; message = nil; generationError = result.generationError
+            store = candidate; message = nil; generationError = nil
+            restoreGraph(processed)
             return true
         } catch {
             message = error.localizedDescription
@@ -85,15 +89,32 @@ final class CS01Session: ObservableObject {
         return result.catalog ?? []
     }
 
+    private func restoreGraph(_ processed: [CS01Row]) {
+        rows = processed; coreValidated = nil; graphDate = nil
+        if let signature = try? CS01GraphEvidence.signature(raw:raw,env:env,query:query,policy:store.policy),
+           let evidence = CS01GraphEvidence.load(sourceID:sourceID,signature:signature) {
+            rows = evidence.rows; coreValidated = evidence.coreValidated; graphDate = evidence.generatedAt
+        }
+    }
     func inspect() async {
         guard !busy, ready else { return }
         busy = true
         defer { busy = false }
         do {
             let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: store.policy, inspect: true)
-            if let graph = result.catalog { rows = graph }
             generationError = result.generationError
-        } catch { message = error.localizedDescription }
+            if let graph = result.catalog { rows = graph }
+            coreValidated = nil; graphDate = nil
+            guard let graph = result.catalog, let json = result.json, generationError == nil else { return }
+            let validated = try await LocalGeneratorEngine.validateGraph(json,query:query)
+            let signature = try CS01GraphEvidence.signature(raw:raw,env:env,query:query,policy:store.policy)
+            let evidence = CS01GraphEvidence(signature:signature,generatedAt:Date(),coreValidated:validated,rows:graph)
+            try evidence.save(sourceID:sourceID)
+            coreValidated = validated; graphDate = evidence.generatedAt
+        } catch {
+            generationError = "CORE_OR_GRAPH_VALIDATION_FAILED"
+            message = error.localizedDescription
+        }
     }
     func setName(_ name: String) {
         guard !key.isEmpty, ready, !busy else { return }
@@ -220,7 +241,7 @@ struct CS01WorkspaceView: View {
                         Button("Загрузить каталог") { Task { await reload(refresh: true) } }.disabled(session.busy)
                     }
                     NavigationLink {
-                        CS01CatalogView(session: session, onChange: {}, onRefresh: { await reload(refresh: true) })
+                        CS01CatalogView(session: session, onChange: {}, onRefresh: { await reload(refresh: true) }, onEdit: { editing = true })
                     } label: { Label("Узлы подписки", systemImage: "list.bullet") }
                     .disabled(!session.ready)
                     NavigationLink {
@@ -235,6 +256,25 @@ struct CS01WorkspaceView: View {
                         HStack { Label("Архив", systemImage: "archivebox"); Spacer(); Text("\(session.store.records.filter { $0.missingSince != nil }.count)").foregroundStyle(.secondary) }
                     }
                 } header: { Text("Подписка") }
+                if !settings.otherSources.isEmpty {
+                    Section("Другие источники") {
+                        ForEach(settings.otherSources) { other in
+                            Button {
+                                var next = settings; next.select(other); save(next)
+                                Task { await reload(refresh: false) }
+                            } label: {
+                                let saved = try? CS01Store.load(other.id.uuidString)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(saved?.name ?? "Подписка")
+                                    if let saved {
+                                        let current = saved.records.filter { $0.missingSince == nil }
+                                        Text("\(current.count) получено · \(saved.lastSuccessfulUpdate?.formatted(date: .abbreviated, time: .shortened) ?? "Не обновлялась")").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }.disabled(session.busy)
+                        }
+                    }
+                }
                 Section("Генератор") {
                     NavigationLink { LocalGeneratorView(page: .settings) } label: { Label("Параметры генератора", systemImage: "slider.horizontal.3") }
                     NavigationLink { LocalGeneratorView(page: .generation) } label: { Label("Формирование конфигурации", systemImage: "doc.badge.plus") }.disabled(!session.ready)
@@ -367,6 +407,7 @@ struct CS01CatalogView: View {
     var initialFilter = "all"
     let onChange: () -> Void
     var onRefresh: (() async -> Void)? = nil
+    var onEdit: (() -> Void)? = nil
     @State private var filter = "all"
     @State private var search = ""
     @AppStorage("cs01.catalog.grouping") private var grouping = "source"
@@ -467,6 +508,7 @@ struct CS01CatalogView: View {
                             Button { Task { await onRefresh() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).disabled(session.busy)
                             Menu {
                                 Button("Обновить") { Task { await onRefresh() } }
+                                if let onEdit { Button("Настройки источника") { onEdit() } }
                                 Button("Свернуть все") { collapseAll(true) }
                                 Button("Развернуть все") { collapseAll(false) }
                             } label: { Image(systemName: "ellipsis.circle") }
@@ -717,6 +759,8 @@ struct CS01NodeView: View {
                     LabeledContentBackport("Поддержка парсером", value: row.technicallySupported ? "Поддерживается" : "Не поддерживается")
                     LabeledContentBackport("Текущий профиль", value: row.eligible ? "Пригоден" : CS01Row.describe(row.profileReason ?? row.reason))
                     LabeledContentBackport("В итоговом JSON", value: row.included.map { $0 ? "Да" : "Нет" } ?? "Не рассчитано")
+                    LabeledContentBackport("Проверка ядром", value: row.included == true && session.coreValidated == true ? "Граф принят Libbox" : "Не подтверждена")
+                    if let date = session.graphDate { LabeledContentBackport("JSON сформирован", value: date.formatted()) }
                 }
                 Section("Доступность") {
                     Picker("Использовать узел", selection: mode(\.enabled)) { Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no") }
