@@ -2,6 +2,8 @@
 import Foundation
 import CryptoKit
 import WebKit
+import Libbox
+import Library
 
 /// Executes the pinned alpha.61 generator in
 /// a network-disabled ephemeral WebKit context. Only native URLSession fetches
@@ -77,6 +79,23 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             result[key] = value
         }
         return result
+    }
+
+    // Validate the real graph separately from catalog processing. The iOS
+    // Libbox cannot attest Windows-only profile options; leave that state unknown.
+    static func validateGraph(_ json: String, query: [String:String]) async throws -> Bool? {
+        guard query["platform"] != "windows" else { return nil }
+        do {
+            try await BlockingIO.run {
+                var error: NSError?
+                LibboxCheckConfig(try LXProfileOverrides.normalizeWireGuardIdleForLX36(json), &error)
+                if let error { throw error }
+            }
+            return true
+        } catch {
+            // Core errors can contain private endpoints or credentials.
+            throw GeneratorError.generation("CORE_CONFIG_VALIDATION_FAILED")
+        }
     }
 
     /// The body is already fetched by URLSession, or pasted by the user.
