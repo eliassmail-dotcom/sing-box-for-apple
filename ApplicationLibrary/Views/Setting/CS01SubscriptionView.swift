@@ -8,17 +8,21 @@ final class CS01Session: ObservableObject {
     @Published private(set) var rows: [CS01Row] = []
     @Published private(set) var profiles: [CS01ProviderProfile] = []
     var technicalProfiles: [CS01ProviderProfile] { profiles.filter(\.technical) }
-    // A complete raw fingerprint identifies a connection, not an occurrence.
-    // Prefer ordinary named records, but never hide distinct policy states.
+    // The archive and policy still use occurrence IDs. The catalog projects
+    // them to unique connections without changing any generator input.
     var uniqueRows: [CS01Row] {
-        var selected: [CS01Row] = []
-        var seen: Set<String> = []
-        let ordered = rows.filter { $0.profileTechnical != true } + rows.filter { $0.profileTechnical == true }
-        for row in ordered {
-            let key = [row.fingerprint, String(row.allowed), String(row.white), String(row.russia), String(row.gemini), (row.labels ?? []).sorted().joined(separator: ",")].joined(separator: "|")
-            if seen.insert(key).inserted { selected.append(row) }
+        var seen = Set<String>()
+        let ordinary = rows.filter { $0.profileTechnical != true }
+        let technical = rows.filter { $0.profileTechnical == true }
+        return (ordinary + technical).compactMap { row in
+            guard seen.insert(row.fingerprint).inserted else { return nil }
+            let group = rows.filter { $0.fingerprint == row.fingerprint }
+            // Keep an ordinary provider name if available.
+            return group.first { $0.profileTechnical != true && $0.available }
+                ?? group.first { $0.profileTechnical != true && $0.allowed }
+                ?? group.first { $0.profileTechnical != true }
+                ?? group.first { $0.available } ?? group.first { $0.allowed } ?? row
         }
-        return selected
     }
     @Published private(set) var busy = false
     @Published var message: String?
@@ -836,6 +840,29 @@ struct CS01NodeView: View {
                         Picker(label, selection: labelMode(label)) { Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no") }.pickerStyle(.segmented)
                     }
                     if let labels = row.labels, !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
+                }
+                Section("Вхождения в профили") {
+                    ForEach(session.rows.filter { $0.fingerprint == row.fingerprint }) { occurrence in
+                        let profile = session.profiles.first { $0.id == occurrence.profileID }
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(profile?.title ?? occurrence.name)
+                                Text("\(occurrence.sourceIdentifier) · \(occurrence.statusText)").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if profile?.technical == true { Text("T").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
+                        }
+                    }
+                    Text("Политика этой карточки относится к выбранному вхождению. Остальные вхождения сохранены.").font(.caption).foregroundStyle(.secondary)
+                    if session.rows.filter({ $0.fingerprint == row.fingerprint }).count > 1 {
+                        Button("Применить ручные назначения ко всем вхождениям") {
+                            var copy = session.store
+                            for occurrence in session.rows where occurrence.fingerprint == row.fingerprint {
+                                copy.setManual(manual, for: occurrence)
+                            }
+                            Task { if await session.apply(copy) { onChange() } }
+                        }.disabled(session.busy)
+                    }
                 }
                 Section("Технический паспорт") {
                     LabeledContentBackport("Протокол", value: row.protocolName.uppercased())
