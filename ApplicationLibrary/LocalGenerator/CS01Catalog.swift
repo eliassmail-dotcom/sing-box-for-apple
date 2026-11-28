@@ -103,21 +103,21 @@ struct CS01Store: Codable {
     var records: [CS01Record] = []
     var lastSuccessfulUpdate: Date?
 
-    static func sourceKey(url: String, pasted: String, variables: [String: String]) throws -> String {
+    @MainActor static func sourceKey(url: String, pasted: String, variables: [String: String]) throws -> String {
         if !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pasted" }
         return try LocalGeneratorEngine.cacheKey(url.trimmingCharacters(in: .whitespacesAndNewlines), variables: variables)
     }
 
-    static func load(_ key: String) throws -> Self {
+    @MainActor static func load(_ key: String) throws -> Self {
         let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
         guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
         return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
     }
-    static func exists(_ key: String) -> Bool {
+    @MainActor static func exists(_ key: String) -> Bool {
         guard let url = try? LocalGeneratorEngine.privateStorageURL("cs01-\(key).json") else { return false }
         return FileManager.default.fileExists(atPath: url.path)
     }
-    func save(_ key: String) throws {
+    @MainActor func save(_ key: String) throws {
         let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
         try JSONEncoder().encode(self).write(to: url, options: [.atomic, .completeFileProtection])
     }
@@ -180,6 +180,12 @@ struct CS01Store: Codable {
         var mapped: [String: CS01Override] = [:]
         for record in records where record.missingSince == nil && !record.manual.isEmpty { mapped[record.sourceKey] = record.manual }
         return CS01Policy(criteria: criteria, filters: filters, overrides: mapped)
+    }
+    var policySignature: String {
+        let manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
+        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual)
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(p).base64EncodedString()) ?? ""
     }
     mutating func reset() {
         criteria = [:]; filters = []; categoryPriority = [:]
