@@ -134,6 +134,11 @@ for(const source of [raw,JSON.stringify(docs)]){
   for(let bits=0;bits<64;bits++){
     const combination=Object.fromEntries(['white','ruchain','gmode','fallback','dedup','no_xhttp'].map((flag,i)=>[flag,String(Boolean(bits&(1<<i)))]));
     const original=run(source,env,combination);
+    let legacyJSON,legacyError;
+    try { legacyJSON=JSON.stringify(ref.__reference.buildProfile(source,env,options(combination)),null,2)+'\n'; }
+    catch(e){legacyError=String(e.message);}
+    if(legacyJSON!==undefined)assert.equal(original.json,legacyJSON,JSON.stringify(combination));
+    else assert.equal(original.error,legacyError,JSON.stringify(combination));
     const inert=run(source,env,combination,noop);
     assert.equal(inert.ok,original.ok,JSON.stringify(combination));
     assert.equal(inert.error,original.error,JSON.stringify(combination));
