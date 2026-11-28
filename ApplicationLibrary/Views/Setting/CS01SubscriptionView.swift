@@ -160,6 +160,15 @@ struct CS01Badge: View {
 struct CS01WorkspaceView: View {
     @State private var settings: CS01Settings?
     @StateObject private var session = CS01Session()
+    private var isFixture = false
+    init() {}
+    #if DEBUG
+    init(fixtureSettings: CS01Settings, fixtureSession: CS01Session) {
+        _settings = State(initialValue: fixtureSettings)
+        _session = StateObject(wrappedValue: fixtureSession)
+        isFixture = true
+    }
+    #endif
     @State private var editing = false
     @State private var confirmReset = false
     @State private var error: String?
@@ -258,7 +267,7 @@ struct CS01WorkspaceView: View {
         }
     }
     private func restore() async {
-        guard !session.busy else { return }
+        guard !isFixture, !session.busy else { return }
         do { settings = try CS01Settings.load(); await reload(refresh: false) }
         catch { self.error = "Не удалось прочитать сохранённые настройки." }
     }
@@ -353,7 +362,7 @@ private struct CS01Counts: View {
 }
 
 @MainActor
-private struct CS01CatalogView: View {
+struct CS01CatalogView: View {
     @ObservedObject var session: CS01Session
     var initialFilter = "all"
     let onChange: () -> Void
@@ -581,7 +590,7 @@ struct CS01ClassificationView: View {
 }
 
 @MainActor
-private struct CS01RulesView: View {
+struct CS01RulesView: View {
     @ObservedObject var session: CS01Session
     let category: CS01Category?
     let variables: [String: String]
@@ -681,7 +690,7 @@ private struct CS01RulesView: View {
 }
 
 @MainActor
-private struct CS01NodeView: View {
+struct CS01NodeView: View {
     @ObservedObject var session: CS01Session
     let rowID: String
     let onChange: () -> Void
