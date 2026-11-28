@@ -232,12 +232,18 @@ console.log('CS011_T_REAL_HAPP_OK 61_PROFILES 4_TECHNICAL 8_FALLBACK 102_OCCURRE
 
 
 // Synthetic generator tags must not leak into provider-facing display names.
-const named=happPreview.catalog.filter(r=>!r.profileTechnical&&/Белый список 3[012][ab] #\d+$/.test(r.name));
-assert.ok(named.length>0);
-for(const row of named) {
-  assert.equal(row.displayName,row.name.replace(/ #\d+$/,''));
-  assert.match(row.displayName,/Белый список 3[012][ab]$/);
+const named=happPreview.profiles.filter(p=>!p.technical&&/Белый список 3[012][ab]$/.test(p.title));
+assert.equal(named.length,6);
+for(const p of named){
+  assert.equal(p.memberIDs.length,1);
+  assert.equal(happPreview.catalog.find(r=>r.id===p.memberIDs[0]).displayName,p.title);
 }
+const numberedDoc=structuredClone(happDocs.find(d=>/Белый список 30a$/.test(d.remarks)));
+const numberedDoc2=structuredClone(numberedDoc);
+numberedDoc2.outbounds.find(o=>o.protocol==='vless').settings.vnext[0].port=12345;
+const numbered=preview(JSON.stringify([numberedDoc,numberedDoc2]),env,{});
+assert.equal(numbered.catalog.length,2);
+assert.ok(numbered.catalog.every(r=>/ #\d+$/.test(r.name)&&r.displayName===numberedDoc.remarks));
 const literal=preview(JSON.stringify([{...nodes[0],tag:'Provider original #1'}]),env,{});
 assert.equal(literal.catalog[0].displayName,'Provider original #1');
 const b62Swift=execFileSync('git',['show','62b1f8f3e4e3adee069850011a8faf7c827376ae:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift'],{encoding:'utf8'});
