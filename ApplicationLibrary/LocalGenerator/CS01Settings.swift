@@ -31,27 +31,47 @@ struct CS01Settings: Codable {
     var active: CS01SourceDescriptor {
         CS01SourceDescriptor(id: sourceID, url: subscriptionURL, pasted: pastedSubscription ?? "", fetch: variables.filter { $0.key.hasPrefix("SUBSCRIPTION_") })
     }
-    mutating func select(_ source: CS01SourceDescriptor) {
+    @MainActor mutating func select(_ source: CS01SourceDescriptor) {
+        guard source.id != sourceID else { return }
         let old = active
         otherSources.removeAll { $0.id == source.id || $0.id == old.id }
-        if !old.url.isEmpty || !old.pasted.isEmpty { otherSources.append(old) }
+        if !old.url.isEmpty || !old.pasted.isEmpty || CS01Store.exists(old.id.uuidString) { otherSources.append(old) }
         sourceID = source.id
         subscriptionURL = source.url
         pastedSubscription = source.pasted
         variables = variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }
         variables.merge(source.fetch) { _, new in new }
     }
-    mutating func newSource() { select(CS01SourceDescriptor(id: UUID(), url: "", pasted: "", fetch: [:])) }
+    @MainActor mutating func newSource() { select(CS01SourceDescriptor(id: UUID(), url: "", pasted: "", fetch: [:])) }
     @MainActor static func load() throws -> Self {
         let file = try LocalGeneratorEngine.privateStorageURL("settings.json")
         guard FileManager.default.fileExists(atPath: file.path) else {
             let new = Self(); try new.save(); return new
         }
         let data = try Data(contentsOf: file)
-        let settings = try JSONDecoder().decode(Self.self, from: data)
+        var settings = try JSONDecoder().decode(Self.self, from: data)
         let old = try JSONSerialization.jsonObject(with: data) as? [String:Any]
         if old?["sourceID"] == nil {
+            let activeLegacy = try CS01Store.legacySourceKey(url:settings.subscriptionURL,pasted:settings.pastedSubscription ?? "",variables:settings.variables)
             try CS01Store.migrate(sourceID: settings.sourceID, url: settings.subscriptionURL, pasted: settings.pastedSubscription ?? "", variables: settings.variables)
+            _ = try LocalGeneratorEngine.migrateLegacySnapshot(activeLegacy,sourceID:settings.sourceID)
+            // The previous release could create orphan policies when request
+            // headers changed. Preserve each separately; hashes cannot prove
+            // that two sources share an identity.
+            let directory = file.deletingLastPathComponent()
+            for entry in try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil) {
+                let filename = entry.lastPathComponent
+                guard filename.hasPrefix("cs01-"),filename.hasSuffix(".json") else { continue }
+                let key = String(filename.dropFirst(5).dropLast(5))
+                let legacy = key == "pasted" || (key.count == 64 && key.allSatisfy { $0.isHexDigit })
+                guard legacy,key != activeLegacy else { continue }
+                let id = UUID()
+                var store = try CS01Store.load(key)
+                store.name += " · восстановлен"
+                try store.save(id.uuidString)
+                let body = try LocalGeneratorEngine.migrateLegacySnapshot(key,sourceID:id) ?? ""
+                settings.otherSources.append(CS01SourceDescriptor(id:id,url:"",pasted:body,fetch:[:]))
+            }
             try settings.save()
         }
         return settings
