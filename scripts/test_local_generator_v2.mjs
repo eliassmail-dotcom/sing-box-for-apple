@@ -229,3 +229,25 @@ nonTechnical.routing.balancers[0].strategy.type='roundRobin';
 const ordinaryMulti=preview(JSON.stringify([nonTechnical]),env,{});
 assert.equal(ordinaryMulti.profiles[0].technical,false);
 console.log('CS011_T_REAL_HAPP_OK 61_PROFILES 4_TECHNICAL 8_FALLBACK 102_OCCURRENCES 66_UNIQUE 1_TECHNICAL_ONLY JSON_EQUIVALENCE',actualComparisons);
+
+
+// Synthetic generator tags must not leak into provider-facing display names.
+const named=happPreview.catalog.filter(r=>!r.profileTechnical&&/Белый список 3[012][ab] #\d+$/.test(r.name));
+assert.ok(named.length>0);
+for(const row of named) {
+  assert.equal(row.displayName,row.name.replace(/ #\d+$/,''));
+  assert.match(row.displayName,/Белый список 3[012][ab]$/);
+}
+const literal=preview(JSON.stringify([{...nodes[0],tag:'Provider original #1'}]),env,{});
+assert.equal(literal.catalog[0].displayName,'Provider original #1');
+const b62Swift=execFileSync('git',['show','62b1f8f3e4e3adee069850011a8faf7c827376ae:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift'],{encoding:'utf8'});
+const b62Browser=vm.createContext({...common});
+vm.runInContext(b62Swift.split('###"""')[1].split('"""###')[0],b62Browser);
+for(const query of [{white:'true'},{white:'true',dedup:'true',fallback:'true'},{white:'true',gmode:'true',ruchain:'true',finalmask:'extended'}]){
+  const before=JSON.parse(b62Browser.__localYcGenerator(JSON.stringify({raw:happRaw,env,query,policy:{},mode:'generate'})));
+  const after=run(happRaw,env,query);
+  assert.equal(after.json,before.json);
+  assert.equal(after.error,before.error);
+  assert.deepEqual(after.catalog?.map(r=>[r.id,r.name,r.fingerprint]),before.catalog?.map(r=>[r.id,r.name,r.fingerprint]));
+}
+console.log('CS011_DISPLAY_NAMES_OK B62_JSON_AND_IDS_UNCHANGED');
