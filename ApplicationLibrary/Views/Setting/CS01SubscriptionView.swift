@@ -470,8 +470,11 @@ struct CS01CatalogView: View {
             case "security": return row.security.uppercased()
             case "country": return row.country ?? "Не определено"
             case "category":
-                let tags = CS01Category.system.filter { $0.matches(row) }.map(\.letter) + (row.labels ?? [])
-                return tags.isEmpty ? "Base" : tags.joined(separator: " · ")
+                let peers = session.occurrences(row)
+                var tags = CS01Category.system.filter { category in peers.contains { $0.allowed && category.matches($0) && $0.profileTechnical != true } }.map(\.letter)
+                if peers.contains(where: \.isBase) { tags.insert("Base", at: 0) }
+                tags += Array(Set(peers.flatMap { $0.labels ?? [] })).sorted()
+                return tags.isEmpty ? "Без категории" : tags.joined(separator: " · ")
             default: return session.store.name
             }
         }
@@ -659,9 +662,9 @@ struct CS01ClassificationView: View {
                     }
                 }
                 HStack {
-                    VStack(alignment: .leading) { Text("Base"); Text("Доступные без W и R").font(.caption).foregroundStyle(.secondary) }
+                    VStack(alignment: .leading) { Text("Base"); Text("Разрешённые без W, R и T").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
-                    Text("\(session.uniqueCount(where: { $0.allowed && !$0.white && !$0.russia }))")
+                    Text("\(session.uniqueCount(where: { $0.isBase }))")
                 }
             }
             Section("Пользовательские метки") {
@@ -684,7 +687,7 @@ struct CS01ClassificationView: View {
                 NavigationLink {
                     CS01RulesView(session: session, category: .exclude, variables: variables, onChange: onChange)
                 } label: { Label("Исключения по названию", systemImage: "minus.circle") }
-            } footer: { Text("W, R и G независимы. Base определяется автоматически; назначение G не исключает из Base.") }
+            } footer: { Text("Base — разрешённые подключения без W, R и T. G не исключает из Base. T — признак профиля, не правило генерации.") }
         }.navigationTitle("Классификация").navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -841,7 +844,7 @@ struct CS01NodeView: View {
                             }
                         }
                     }
-                    if !row.white && !row.russia { Text("Base").font(.caption).foregroundStyle(.secondary) }
+                    if row.isBase { Text("Base").font(.caption).foregroundStyle(.secondary) }
                     Button("Сбросить ручные назначения") { manual = CS01Override() }
                 }
                 Section("Пользовательские метки") {
