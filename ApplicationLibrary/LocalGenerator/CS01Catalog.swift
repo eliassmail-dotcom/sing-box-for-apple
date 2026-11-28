@@ -92,6 +92,8 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let logicalRelation: String?
     let labels: [String]?
     var allowed: Bool { userAllowed ?? !["manual_exclusion","include_filter","exclude_filter","built_in_name","service_marker"].contains(reason) }
+    // Base is a catalog assignment, independent of G and current profile eligibility.
+    var isBase: Bool { allowed && !white && !russia && profileTechnical != true }
     var technicallySupported: Bool { supported ?? (reason != "unsupported_node") }
     var eligible: Bool { profileEligible ?? (technicallySupported && !["white_disabled","russia_transport_only","no_xhttp","dedup","provider_duplicate"].contains(reason)) }
     var statusText: String {
