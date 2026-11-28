@@ -28,6 +28,7 @@ public struct LocalGeneratorView: View {
     @State private var exportURL: URL?
     @State private var resultOrigin = ""
     @State private var resultNodes = 0
+    @State private var policyRevision = 0
     @State private var alert: AlertState?
 
     private let engine = LocalGeneratorEngine()
@@ -67,22 +68,23 @@ public struct LocalGeneratorView: View {
 
     private var sourceSection: some View {
         Section("Исходная подписка") {
-            labeledField("HTTPS-ссылка провайдера") {
-                TextField("https://…", text: $subscriptionURL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-            }
-            Text("Или вставьте исходную подписку / список узлов:")
-                .font(.footnote).foregroundStyle(.secondary)
-            TextEditor(text: $pastedSubscription)
-                .font(.system(.footnote, design: .monospaced))
-                .frame(minHeight: 70, maxHeight: 130)
+            NavigationLink {
+                CS01SubscriptionView(url: $subscriptionURL, pasted: $pastedSubscription, variables: variables, query: query) {
+                    policyRevision += 1
+                    try? saveSettings()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Управление подпиской", systemImage: "list.bullet.rectangle")
+                    Text(subscriptionURL.isEmpty && pastedSubscription.isEmpty ? "URL, каталог, фильтры и классификация" : "CS-01 · каталог и пользовательская политика")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.disabled(busy)
             Picker("Формат запроса", selection: environmentBinding("SUBSCRIPTION_CLIENT", fallback: "happ")) {
                 Text("Happ → sing-box-LX").tag("happ")
                 Text("sing-box-LX").tag("legacy")
             }
-            Text("При недоступности провайдера используется последняя успешная подписка того же источника, не старше 30 минут. Яндекс не используется.")
+            Text("При ошибке обновления последний успешный каталог сохраняется локально. Яндекс не используется.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
@@ -107,11 +109,7 @@ public struct LocalGeneratorView: View {
                 get: { query["torrent"] == "direct" },
                 set: { query["torrent"] = $0 ? "direct" : nil }
             ))
-            variableField("GEMINI_NODES", "Gemini: фрагменты имён", hint: "Gemini")
-            variableField("EXCLUDED_NODE_NAME_PARTS", "Исключить из всей конфигурации", hint: "Россия")
-            variableField("WHITELIST_NODE_NAME_PARTS", "Белые узлы", hint: "белый")
-            variableField("RUSSIA_CHAIN_NODE_NAME_PARTS", "Российские мосты", hint: "Россия")
-            Text("Разделяйте фрагменты имён символом |. Белые узлы автоматически отделяются от базовой группы: не добавляйте их в общие исключения. Российские мосты сохраняются при включённых цепочках. Для gmode=true укажите GEMINI_NODES как в Яндекс Функции.")
+            Text("Критерии W, R и G, исключения и ручные назначения находятся в настройках подписки. Переключатели выше определяют использование соответствующих пулов.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
@@ -297,9 +295,11 @@ public struct LocalGeneratorView: View {
     }
 
     private var signature: Data {
-        (try? JSONSerialization.data(withJSONObject: [
+        let key = try? CS01Store.sourceKey(url: subscriptionURL, pasted: pastedSubscription, variables: variables)
+        let policy = key.flatMap { try? CS01Store.load($0).policySignature } ?? ""
+        return (try? JSONSerialization.data(withJSONObject: [
             "url": subscriptionURL, "pasted": pastedSubscription,
-            "query": query, "variables": variables,
+            "query": query, "variables": variables, "policy": policy, "revision": policyRevision,
         ], options: [.sortedKeys])) ?? Data()
     }
 
@@ -322,7 +322,27 @@ public struct LocalGeneratorView: View {
             let source = pastedSubscription.trimmingCharacters(in: .whitespacesAndNewlines)
             let generated: LocalGeneratorEngine.Result
             let origin: String
-            if !source.isEmpty {
+            let sourceKey = try CS01Store.sourceKey(url: subscriptionURL, pasted: source, variables: env)
+            if CS01Store.exists(sourceKey) {
+                var store = try CS01Store.load(sourceKey)
+                let raw: String, baseline: LocalGeneratorEngine.Result, date: Date
+                if !source.isEmpty {
+                    raw = source
+                    baseline = try await engine.execute(variables: env, subscription: raw, query: options, preview: true)
+                    date = Date()
+                    origin = "Вставленный текст"
+                } else {
+                    // Reuse the catalog the user reviewed. Explicit refresh is
+                    // performed in the subscription editor, not during generation.
+                    let loaded = try await engine.loadSource(subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines), variables: env, query: options, preview: true, storedOnly: true)
+                    raw = loaded.sourceBody; baseline = loaded.result; date = loaded.savedAt
+                    origin = "\(loaded.origin) · \(date.formatted(date: .abbreviated, time: .shortened))"
+                }
+                guard let rows = baseline.catalog else { throw LocalGeneratorEngine.GeneratorError.generation("CS01_CATALOG_MISSING") }
+                _ = store.reconcile(rows, at: date)
+                try store.save(sourceKey)
+                generated = try await engine.execute(variables: env, subscription: raw, query: options, policy: store.policy)
+            } else if !source.isEmpty {
                 generated = try await engine.generate(variables: env, subscription: source, query: options)
                 origin = "Вставленный текст"
             } else {
