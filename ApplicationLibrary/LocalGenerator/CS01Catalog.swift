@@ -336,7 +336,8 @@ struct CS01Store: Codable {
             "gemini": ("GEMINI_NODES", ""), "exclude": ("EXCLUDED_NODE_NAME_PARTS", "Россия")
         ]
         guard let pair = mapping[key] else { return [] }
-        let parts = (variables[pair.0] ?? pair.1).split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let value = key == "gemini" ? CS01Settings.geminiNameParts(variables[pair.0]) : (variables[pair.0] ?? pair.1)
+        let parts = value.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let russiaParts = (variables["RUSSIA_CHAIN_NODE_NAME_PARTS"] ?? "Россия").split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
         return parts.filter { key != "exclude" || !russiaParts.contains($0.lowercased()) }.map { CS01Rule(value: $0) }
     }
