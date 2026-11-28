@@ -187,7 +187,7 @@ public final class IOSOTAUpdateManager: ObservableObject {
     private func refresh(generation: Int) async throws -> IOSOTAFeed? {
         guard let c = credentials else { return nil }
         var request = URLRequest(url: c.endpoint)
-        request.setValue("Bearer " + c.token, forHTTPHeaderField: "Authorization")
+        request.setValue(c.token, forHTTPHeaderField: "X-YC-OTA-Token")
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 15
         let config = URLSessionConfiguration.ephemeral
@@ -225,9 +225,13 @@ public struct IOSOTAUpdateView: View {
     public var body: some View {
         Form {
             Section("Обновление приложения") {
-                LabeledContent("Установлена", value: "b\(updates.currentBuild)")
+                HStack {
+                    Text("Установлена"); Spacer(); Text("b\(updates.currentBuild)").foregroundStyle(.secondary)
+                }
                 if let build = updates.availableBuild {
-                    LabeledContent("Доступна", value: "\(updates.availableVersion) · b\(build)")
+                    HStack {
+                        Text("Доступна"); Spacer(); Text("\(updates.availableVersion) · b\(build)").foregroundStyle(.secondary)
+                    }
                     Button {
                         Task { await updates.install() }
                     } label: {
