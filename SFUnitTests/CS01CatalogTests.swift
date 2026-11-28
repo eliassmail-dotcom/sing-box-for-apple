@@ -82,7 +82,8 @@ final class CS01CatalogTests: XCTestCase {
             if case .generation(let code) = failure { XCTAssertEqual(code, "CS01_INVALID_REGEX") }
             else { XCTFail("Unexpected error") }
         }
-        XCTAssertTrue((try await engine.execute(variables: env, subscription: source, query: query)).ok)
+        let baseline = try await engine.execute(variables: env, subscription: source, query: query)
+        XCTAssertTrue(baseline.ok)
     }
 }
 #endif
