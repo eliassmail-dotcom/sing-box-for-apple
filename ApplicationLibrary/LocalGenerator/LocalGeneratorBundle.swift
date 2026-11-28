@@ -1235,6 +1235,12 @@ function csProcess(snapshot,env,options,policy={}) {
   const compile=(r,alias=false)=>{const field=r.field||'name';if(!fieldsAllowed.includes(field)||r.match==='range'&&field!=='port')throw Error('CS01_INVALID_RULE');return {field,test:csRule(r,alias&&field==='name')};};
   const category=(k,parts,alias)=>{if(!Object.hasOwn(criteria,k))return fields=>alias?nameMatches(fields.name,parts):nameMatchesLiteral(fields.name,parts);const rules=criteria[k];if(!Array.isArray(rules)||rules.length>128)throw Error('CS01_INVALID_RULE');const tests=rules.map(r=>compile(r,alias));return fields=>tests.some(t=>t.test(fields[t.field]));};
   const W=category('white',autoW,true), R=category('russia',autoR,false), G=category('gemini',autoG,false), E=category('exclude',autoE,true);
+  const explicitExclusions=Object.hasOwn(criteria,'exclude');
+  const exclusionRules=explicitExclusions?criteria.exclude.map(r=>{
+    const scope=r.exclusionScope||'all';
+    if(!['all','nonWhite','nonRussia'].includes(scope))throw Error('CS01_INVALID_RULE');
+    return {...r,...compile(r,true),scope};
+  }):[];
   const labels=Object.keys(criteria).filter(k=>k.startsWith('label:')).map(k=>({name:k.slice(6),test:category(k,[],false)}));
   if(labels.length>64||labels.some(l=>!l.name.trim()||l.name.length>64))throw Error('CS01_INVALID_RULE');
   const tests=filters.map(r=>{if(!['include','exclude'].includes(r.action))throw Error('CS01_INVALID_RULE');return {...r,...compile(r)};});
@@ -1253,17 +1259,23 @@ function csProcess(snapshot,env,options,policy={}) {
     const actualRussia=options.ruchain===true&&ru;
     const defaultRussia=nameMatchesLiteral(name,autoR), defaultWhite=nameMatches(name,autoW);
     const explicitRussia=ru!==defaultRussia, explicitWhite=w!==defaultWhite;
+    const defaultNameExclusion=!ru&&E(fields)&&!(explicitRussia&&defaultRussia&&!nameMatches(name,autoE.filter(p=>!autoR.includes(p))));
+    const defaultServiceExclusion=nameMatches(name,HARD_SERVICE_MARKERS.filter(p=>!['список','списки'].includes(p)))||(!w&&!(explicitWhite&&defaultWhite)&&nameMatches(name,['список','списки']));
+    const exclusionMatched=explicitExclusions?exclusionRules.some(r=>{
+      if(r.scope==='nonWhite'&&(w||(explicitWhite&&defaultWhite)))return false;
+      if(r.scope==='nonRussia'&&(ru||(explicitRussia&&defaultRussia&&r.field==='name'&&r.match==='contains'&&autoR.includes(String(r.value).trim().toLocaleLowerCase('ru-RU')))))return false;
+      return r.test(fields[r.field]);
+    }):defaultNameExclusion||defaultServiceExclusion;
     let userReason='', supportReason='', profileReason='', bridgeReason='';
     if(!r.normalized)supportReason='unsupported_node';
     if(o.enabled===false)userReason='manual_exclusion';
     else if(o.enabled!==true){
       const include=tests.filter(t=>t.action==='include'),exclude=tests.filter(t=>t.action==='exclude');
-      if(Object.hasOwn(criteria,'exclude')&&E(fields))userReason='exclude_filter';
+      if(explicitExclusions&&exclusionMatched)userReason='exclude_filter';
       else if([...new Set(include.map(t=>t.field))].some(k=>!include.some(t=>t.field===k&&t.test(fields[k]))))userReason='include_filter';
       else if(exclude.some(t=>t.test(fields[t.field])))userReason='exclude_filter';
-      else if(!Object.hasOwn(criteria,'exclude')&&E(fields)&&!ru&&!(explicitRussia&&defaultRussia&&!nameMatches(name,autoE.filter(p=>!autoR.includes(p)))))userReason='built_in_name';
-      else if(nameMatches(name,HARD_SERVICE_MARKERS.filter(p=>!['список','списки'].includes(p))))userReason='service_marker';
-      else if(!w&&!(explicitWhite&&defaultWhite)&&nameMatches(name,['список','списки']))userReason='service_marker';
+      else if(!explicitExclusions&&defaultNameExclusion)userReason='built_in_name';
+      else if(!explicitExclusions&&defaultServiceExclusion)userReason='service_marker';
     }
     if(!r.legacy&&o.enabled!==true)profileReason=r.reason||'unsupported_node';
     else if(options.noXhttp&&transport==='xhttp')profileReason='no_xhttp';
@@ -1271,7 +1283,7 @@ function csProcess(snapshot,env,options,policy={}) {
     else if(ru&&!actualRussia&&(explicitRussia||nameMatches(name,autoE)))profileReason='russia_transport_only';
     // The historic independent Gemini bridge ignored the legacy main-pool
     // name exclusion for Russia. An explicit user exclusion always wins.
-    const bridgeCandidate=options.gmode===true&&!options.ruchain&&ru&&!w&&(o.russia===true||!nameMatches(name,['выбор','осталось','список','списки']));
+    const bridgeCandidate=options.gmode===true&&!options.ruchain&&ru&&!w&&(explicitExclusions||o.russia===true||!nameMatches(name,['выбор','осталось','список','списки']));
     if(supportReason||userReason)bridgeReason=supportReason||userReason;
     else if(!r.legacy&&o.enabled!==true)bridgeReason=profileReason;
     else if(options.noXhttp&&transport==='xhttp')bridgeReason='no_xhttp';
@@ -1288,7 +1300,7 @@ function csProcess(snapshot,env,options,policy={}) {
     const manualLabels=Array.isArray(o.labels)?o.labels.filter(x=>typeof x==='string'&&x.trim()&&x.length<=64):[];
     const excludedLabels=Array.isArray(o.excludedLabels)?o.excludedLabels:[];
     const assignedLabels=[...new Set([...labels.filter(l=>l.test(fields)&&!excludedLabels.includes(l.name)).map(l=>l.name),...manualLabels])];
-    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:r.profileTechnical??false,providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':csLogicalFamily(r)?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
+    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:r.profileTechnical??false,providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':csLogicalFamily(r)?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
   }
   for(const r of records)rows.push(rowMap.get(r));
   return {active,rows,profiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
