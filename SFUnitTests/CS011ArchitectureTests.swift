@@ -137,6 +137,16 @@ final class CS011ArchitectureTests: XCTestCase {
         XCTAssertEqual(session.technicalProfiles.first?.kind,"separator")
         XCTAssertEqual(session.technicalProfiles.first?.memberIDs.count,1)
         XCTAssertEqual(session.uniqueRows.first?.profileTechnical,false)
+        XCTAssertEqual(session.uniqueCount(where: { $0.isBase }),1)
+        XCTAssertTrue(session.rows.filter { $0.profileTechnical == true }.allSatisfy { !$0.isBase })
+        XCTAssertEqual(session.uniqueRows.first?.userFacingName,"Обычный узел")
+        var policy = session.store
+        if let row = session.uniqueRows.first {
+            policy.setManual(CS01Override(enabled:false),for:row)
+            let applied = await session.apply(policy)
+            XCTAssertTrue(applied)
+            XCTAssertEqual(session.uniqueCount(where: { $0.isBase }),0)
+        }
         #if DEBUG
         try await capture("CS011-06-technical", CS01CatalogView(session:session,initialFilter:"technical",onChange:{}))
         #endif
