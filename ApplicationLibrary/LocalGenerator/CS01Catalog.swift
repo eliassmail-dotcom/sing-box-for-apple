@@ -184,6 +184,7 @@ struct CS01ChangeSummary: Hashable {
 }
 
 struct CS01Store: Codable {
+    var exclusionRulesVersion: Int? = 1
     var name = "Основная"
     var criteria: [String: [CS01Rule]] = [:]
     var filters: [CS01Rule] = []
@@ -208,7 +209,9 @@ struct CS01Store: Codable {
     @MainActor static func load(_ key: String) throws -> Self {
         let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
         guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
-        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        var store = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        store.migrateExclusionRules()
+        return store
     }
     @MainActor static func exists(_ key: String) -> Bool {
         guard let url = try? LocalGeneratorEngine.privateStorageURL("cs01-\(key).json") else { return false }
@@ -328,7 +331,21 @@ struct CS01Store: Codable {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(p).base64EncodedString()) ?? ""
     }
+    // Older custom exclusion lists still had unconditional service markers
+    // applied by the compiler. Preserve them once, then make them editable.
+    mutating func migrateExclusionRules() {
+        guard exclusionRulesVersion == nil else { return }
+        if let previous = criteria["exclude"] {
+            criteria["exclude"] = previous + Self.serviceExclusionDefaults()
+        }
+        exclusionRulesVersion = 1
+    }
+    private static func serviceExclusionDefaults() -> [CS01Rule] {
+        ["выбор", "авто выбор", "автовыбор", "осталось"].map { CS01Rule(value: $0, exclusionScope: "all") }
+            + ["список", "списки"].map { CS01Rule(value: $0, exclusionScope: "nonWhite") }
+    }
     mutating func reset() {
+        exclusionRulesVersion = 1
         criteria = [:]; filters = []; categoryPriority = [:]; logicalPolicies = [:]
         for i in records.indices { records[i].manual = CS01Override() }
     }
@@ -342,8 +359,7 @@ struct CS01Store: Codable {
         let parts = value.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if key == "exclude" {
             return parts.map { CS01Rule(value: $0, exclusionScope: "nonRussia") }
-                + ["выбор", "авто выбор", "автовыбор", "осталось"].map { CS01Rule(value: $0, exclusionScope: "all") }
-                + ["список", "списки"].map { CS01Rule(value: $0, exclusionScope: "nonWhite") }
+                + serviceExclusionDefaults()
         }
         return parts.map { CS01Rule(value: $0) }
     }
