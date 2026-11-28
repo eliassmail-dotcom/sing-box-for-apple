@@ -69,6 +69,7 @@ public class ExtensionProfile: ObservableObject {
     private var startupWaitPolicy: VPNStartupWaitPolicy?
 
     private var connection: NEVPNConnection?
+    private var connectionGeneration = 0
     private var observer: Any?
     private var observesStatus = false
     private let isMock: Bool
@@ -141,13 +142,15 @@ public class ExtensionProfile: ObservableObject {
         guard !isMock, let manager else { return }
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
-        connection = manager.connection
-        status = manager.connection.status
-        connectedDate = manager.connection.connectedDate
+        let current = manager.connection
+        if connection !== current { connectionGeneration += 1 }
+        connection = current
+        status = current.status
+        connectedDate = current.connectedDate
         guard observesStatus || startupWaitPolicy != nil else { return }
         observer = NotificationCenter.default.addObserver(
             forName: NSNotification.Name.NEVPNStatusDidChange,
-            object: manager.connection,
+            object: current,
             queue: nil
         ) { [weak self] notification in
             guard let connection = notification.object as? NEVPNConnection else {
@@ -737,7 +740,6 @@ public class ExtensionProfile: ObservableObject {
                                       operation: operationID, attempt: attemptID,
                                       details: "settings unchanged")
             }
-            DiagnosticsLog.record("vpn.rebindConnection", operation: operationID, attempt: attemptID)
             stage = "startVPNTunnel"
             startupWaitPolicy = VPNStartupWaitPolicy(startedAt: ProcessInfo.processInfo.systemUptime)
             if observer == nil { rebindConnection() }
@@ -746,6 +748,8 @@ public class ExtensionProfile: ObservableObject {
                     NSLocalizedDescriptionKey: "VPN session unavailable after reloading preferences."
                 ])
             }
+            DiagnosticsLog.record("vpn.rebindConnection", operation: operationID, attempt: attemptID,
+                                  details: "sessionGeneration=\(connectionGeneration) status=\(connection.status.rawValue)")
             // Saving an On Demand manager may already have started the tunnel.
             // Starting it again during .connecting can cause a spurious first-launch error.
             if connection.status.isStarted {
@@ -758,6 +762,9 @@ public class ExtensionProfile: ObservableObject {
                     throw NSError(domain: "ExtensionProfile.Start", code: 6,
                         userInfo: [NSLocalizedDescriptionKey: "VPN session is not ready for a new connection."])
                 }
+                let configBytes = (options["configContent"] as? NSString)?.lengthOfBytes(using: String.Encoding.utf8.rawValue) ?? 0
+                DiagnosticsLog.record("vpn.start.request", operation: operationID, attempt: attemptID,
+                                      details: "configUTF8Bytes=\(configBytes) keys=\(options.count) sessionGeneration=\(connectionGeneration)")
                 try await recorded("vpn.startVPNTunnel") {
                     try providerSession.startTunnel(options: options)
                 }
