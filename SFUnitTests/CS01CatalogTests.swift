@@ -71,6 +71,42 @@ final class CS01CatalogTests: XCTestCase {
         XCTAssertEqual(roundtrip.policySignature, store.policySignature)
     }
 
+    func testLogicalPolicyAppliesToNewVariantsAndProviderIdentityTracksChanges() async throws {
+        let engine = LocalGeneratorEngine()
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(source.utf8)) as? [[String: Any]])
+        var nodes = object
+        nodes[0]["provider_id"] = "fixture-provider-1"
+        let raw = String(decoding: try JSONSerialization.data(withJSONObject: nodes), as: UTF8.self)
+        let before = try await engine.execute(variables: env, subscription: raw, query: query, preview: true)
+        let rows = try XCTUnwrap(before.catalog)
+        let first = try XCTUnwrap(rows.first { $0.server == "base.example.net" })
+        var store = CS01Store()
+        let date = Date(timeIntervalSince1970: 100)
+        _ = store.reconcile(rows, at: date)
+        let record = try XCTUnwrap(store.record(first))
+        store.setGroupManual(CS01Override(enabled: false), for: record.logicalID)
+        var variant = nodes[0]
+        variant.removeValue(forKey: "provider_id")
+        variant["server_port"] = 8443
+        nodes.append(variant)
+        nodes[0]["server_port"] = 444
+        let changed = String(decoding: try JSONSerialization.data(withJSONObject: nodes), as: UTF8.self)
+        let after = try await engine.execute(variables: env, subscription: changed, query: query, preview: true)
+        let updated = try XCTUnwrap(after.catalog)
+        let later = Date(timeIntervalSince1970: 200)
+        let diff = store.reconcile(updated, at: later)
+        XCTAssertEqual(diff.changed, 1)
+        XCTAssertEqual(diff.added, 1)
+        let main = try XCTUnwrap(updated.first { $0.port == 444 })
+        let new = try XCTUnwrap(updated.first { $0.port == 8443 })
+        XCTAssertEqual(store.record(main)?.id, record.id)
+        XCTAssertEqual(store.record(main)?.lastModifiedAt, later)
+        XCTAssertEqual(store.record(main)?.logicalID, store.record(new)?.logicalID)
+        XCTAssertEqual(store.policy.overrides[new.id]?.enabled, false)
+        let generated = try await engine.execute(variables: env, subscription: changed, query: query, policy: store.policy)
+        XCTAssertFalse(try XCTUnwrap(generated.json).contains("base.example.net"))
+    }
+
     func testInvalidPolicyDoesNotProduceJSON() async throws {
         let engine = LocalGeneratorEngine()
         var policy = CS01Policy()
