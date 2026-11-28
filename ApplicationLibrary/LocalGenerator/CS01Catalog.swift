@@ -16,9 +16,10 @@ struct CS01Override: Codable, Hashable {
     var russia: Bool?
     var gemini: Bool?
     var labels: [String] = []
+    var excludedLabels: [String]? = nil
     var priority: Int?
     var isEmpty: Bool {
-        enabled == nil && white == nil && russia == nil && gemini == nil && labels.isEmpty && priority == nil
+        enabled == nil && white == nil && russia == nil && gemini == nil && labels.isEmpty && (excludedLabels ?? []).isEmpty && priority == nil
     }
 }
 
@@ -57,12 +58,34 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let sourceJSON: String
     let normalizedJSON: String
     let effectiveJSON: String?
+    // Optional on disk for lossless decoding of B59 archived passports.
+    let present: Bool?
+    let userAllowed: Bool?
+    let userReason: String?
+    let supported: Bool?
+    let supportReason: String?
+    let profileEligible: Bool?
+    let profileReason: String?
+    let included: Bool?
+    let logicalRelation: String?
+    let labels: [String]?
+    var allowed: Bool { userAllowed ?? !["manual_exclusion","include_filter","exclude_filter","built_in_name","service_marker"].contains(reason) }
+    var technicallySupported: Bool { supported ?? reason != "unsupported_node" }
+    var eligible: Bool { profileEligible ?? (technicallySupported && !["white_disabled","russia_transport_only","no_xhttp","dedup","provider_duplicate"].contains(reason)) }
+    var statusText: String {
+        if !allowed { return Self.describe(userReason ?? reason) }
+        if !technicallySupported { return Self.describe(supportReason ?? reason) }
+        if !eligible { return Self.describe(profileReason ?? reason) }
+        return "Разрешён"
+    }
     enum CodingKeys: String, CodingKey {
         case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, sourceIdentifier, protocolName = "protocol"
         case transport, security, server, port, sni, white, russia, gemini
         case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON, effectiveJSON
+        case present, userAllowed, userReason, supported, supportReason, profileEligible, profileReason, included, logicalRelation, labels
     }
-    var reasonText: String {
+    var reasonText: String { Self.describe(reason) }
+    static func describe(_ reason: String) -> String {
         switch reason {
         case "manual_exclusion": "Отключён вручную"
         case "include_filter": "Не прошёл условие включения"
@@ -113,9 +136,16 @@ struct CS01Store: Codable {
     var records: [CS01Record] = []
     var lastSuccessfulUpdate: Date?
 
-    @MainActor static func sourceKey(url: String, pasted: String, variables: [String: String]) throws -> String {
+    @MainActor static func legacySourceKey(url: String, pasted: String, variables: [String: String]) throws -> String {
         if !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pasted" }
         return try LocalGeneratorEngine.cacheKey(url.trimmingCharacters(in: .whitespacesAndNewlines), variables: variables)
+    }
+
+    @MainActor static func migrate(sourceID: UUID, url: String, pasted: String, variables: [String: String]) throws {
+        let key = sourceID.uuidString
+        guard !exists(key) else { return }
+        let legacy = try legacySourceKey(url: url, pasted: pasted, variables: variables)
+        if exists(legacy) { try load(legacy).save(key) }
     }
 
     @MainActor static func load(_ key: String) throws -> Self {
@@ -200,7 +230,7 @@ struct CS01Store: Codable {
             for i in indices { records[i].logicalID = logical }
         }
         logicalIndex = index
-        lastSuccessfulUpdate = date
+        lastSuccessfulUpdate = max(lastSuccessfulUpdate ?? .distantPast, date)
         return result
     }
 
@@ -218,7 +248,7 @@ struct CS01Store: Codable {
     }
     func effectiveManual(_ record: CS01Record) -> CS01Override {
         let group = groupManual(record.logicalID), own = record.manual
-        return CS01Override(enabled: group.enabled == false ? false : own.enabled ?? group.enabled, white: own.white ?? group.white, russia: own.russia ?? group.russia, gemini: own.gemini ?? group.gemini, labels: own.labels.isEmpty ? group.labels : own.labels, priority: own.priority ?? group.priority)
+        return CS01Override(enabled: group.enabled == false ? false : own.enabled ?? group.enabled, white: own.white ?? group.white, russia: own.russia ?? group.russia, gemini: own.gemini ?? group.gemini, labels: Array(Set(group.labels + own.labels)).sorted(), excludedLabels: Array(Set((group.excludedLabels ?? []) + (own.excludedLabels ?? []))).sorted(), priority: own.priority ?? group.priority)
     }
     var policy: CS01Policy {
         var mapped: [String: CS01Override] = [:]
