@@ -176,3 +176,56 @@ assert.ok(run(noRussian,env,q,{},'inspect').generationError);
 const systemRule={criteria:{gemini:[{field:'server',match:'exact',value:'white.example.net'}]}};
 assert.equal(preview(raw,env,q,systemRule).catalog.find(r=>r.id===white.id).gemini,true);
 console.log('CS011_EQUIVALENCE_OK',equivalences,'STATE_SEPARATION_OK LABELS_OK EXPLICIT_INSPECT_OK MISSING_TRANSPORT_OK');
+
+
+// Technical profile projection is deliberately outside generator policy.
+// The actual Happ payload is anonymized with equality-preserving substitutions.
+const happRaw=fs.readFileSync(new URL('./fixtures/happ-technical-profiles.anonymized.json',import.meta.url),'utf8');
+const happDocs=JSON.parse(happRaw);
+const priorSwift=execFileSync('git',['show','138ed10dede60158ad85e5e9a14151c20b870e78:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift'],{encoding:'utf8'});
+const priorBrowser=vm.createContext({...common});
+vm.runInContext(priorSwift.split('###"""')[1].split('"""###')[0],priorBrowser);
+const previous=(raw,query,policy={})=>JSON.parse(priorBrowser.__localYcGenerator(JSON.stringify({raw,env,query,policy,mode:'generate'})));
+const happPreview=preview(happRaw,env,{white:'true',fallback:'true'});
+assert.equal(happPreview.ok,true,happPreview.error);
+assert.equal(happPreview.profiles.length,61);
+assert.equal(happPreview.catalog.length,102);
+assert.equal(new Set(happPreview.catalog.map(r=>r.fingerprint)).size,66);
+assert.equal(new Set(happPreview.catalog.map(r=>r.id)).size,102);
+const technical=happPreview.profiles.filter(p=>p.technical);
+assert.equal(technical.length,4);
+assert.deepEqual(technical.map(p=>p.kind).sort(),['automatic','automatic','information','separator']);
+assert.deepEqual(technical.map(p=>p.memberIDs.length).sort((a,b)=>a-b),[1,8,8,20]);
+assert.equal(happPreview.profiles.filter(p=>p.kind==='fallback').length,8);
+assert.ok(happPreview.catalog.filter(r=>r.fallbackRole).every(r=>!r.profileTechnical));
+assert.equal(happPreview.profiles.flatMap(p=>p.memberIDs).length,102);
+for(const p of happPreview.profiles)for(const id of p.memberIDs){
+  const row=happPreview.catalog.find(r=>r.id===id);
+  assert.equal(row.profileID,p.id);
+  assert.equal(row.profileTechnical,p.technical);
+}
+const six=happPreview.catalog.find(r=>r.name.includes('Белый список 6b')&&r.profileTechnical===false);
+assert.ok(six);
+assert.equal(happPreview.catalog.filter(r=>r.fingerprint===six.fingerprint).length,4);
+assert.equal(happPreview.catalog.filter(r=>r.fingerprint===six.fingerprint&&r.profileTechnical).length,3);
+const ordinaryFingerprints=new Set(happPreview.catalog.filter(r=>!r.profileTechnical).map(r=>r.fingerprint));
+assert.equal(ordinaryFingerprints.size,65);
+assert.equal(new Set(happPreview.catalog.filter(r=>r.profileTechnical&&!ordinaryFingerprints.has(r.fingerprint)).map(r=>r.fingerprint)).size,1);
+let actualComparisons=0;
+for(const query of [{white:'true'},{white:'false'},{white:'true',fallback:'true',dedup:'true'},{white:'true',ruchain:'true',gmode:'true',finalmask:'extended'},{white:'true',no_xhttp:'true',dedup:'false'}]){
+  const before=previous(happRaw,query);
+  const after=run(happRaw,env,query);
+  assert.equal(after.ok,before.ok,JSON.stringify(query));
+  assert.equal(after.json,before.json,JSON.stringify(query));
+  assert.equal(after.error,before.error,JSON.stringify(query));
+  // UI-only visibility is not part of compiler options or policy.
+  const showTechnical=JSON.parse(browser.__localYcGenerator(JSON.stringify({raw:happRaw,env,query,policy:{},mode:'generate',showTechnical:true})));
+  assert.equal(showTechnical.json,after.json);
+  actualComparisons++;
+}
+const nonTechnical=structuredClone(happDocs.find(d=>d.routing?.balancers?.some(b=>b.fallbackTag==='fb_')));
+nonTechnical.remarks='Custom multi connection';
+nonTechnical.routing.balancers[0].strategy.type='roundRobin';
+const ordinaryMulti=preview(JSON.stringify([nonTechnical]),env,{});
+assert.equal(ordinaryMulti.profiles[0].technical,false);
+console.log('CS011_T_REAL_HAPP_OK 61_PROFILES 4_TECHNICAL 8_FALLBACK 102_OCCURRENCES 66_UNIQUE 1_TECHNICAL_ONLY JSON_EQUIVALENCE',actualComparisons);
