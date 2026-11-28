@@ -296,10 +296,9 @@ public struct LocalGeneratorView: View {
                 var store = try CS01Store.load(sourceKey)
                 let raw: String, baseline: LocalGeneratorEngine.Result, date: Date
                 if !source.isEmpty {
-                    raw = source
-                    baseline = try await engine.execute(variables: env, subscription: raw, query: options, preview: true)
-                    date = Date()
-                    origin = "Вставленный текст"
+                    let loaded = try await engine.loadPasted(source, sourceID: sourceID, variables: env, query: options, refresh: false)
+                    raw = loaded.sourceBody; baseline = loaded.result; date = loaded.savedAt
+                    origin = loaded.origin
                 } else {
                     // Reuse the catalog the user reviewed. Explicit refresh is
                     // performed in the subscription editor, not during generation.
