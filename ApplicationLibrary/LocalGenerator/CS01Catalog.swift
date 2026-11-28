@@ -223,7 +223,7 @@ struct CS01Store: Codable {
                 records[i].lastSnapshot = row
                 records[i].sourceKey = row.id
                 records[i].name = row.name
-                records[i].lastSeenAt = date
+                records[i].lastSeenAt = max(records[i].lastSeenAt, date)
                 used.insert(records[i].id)
             } else {
                 let new = CS01Record(sourceKey: row.id, fingerprint: row.fingerprint, providerIdentity: row.providerIdentity, name: row.name, firstSeenAt: date, lastSeenAt: date, lastSnapshot: row)
@@ -264,6 +264,12 @@ struct CS01Store: Codable {
         return result
     }
 
+    mutating func updatePassports(_ rows: [CS01Row]) {
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id,$0) })
+        for i in records.indices where records[i].missingSince == nil {
+            if let row = byID[records[i].sourceKey] { records[i].lastSnapshot = row }
+        }
+    }
     func record(_ row: CS01Row) -> CS01Record? {
         records.first { $0.sourceKey == row.id && $0.missingSince == nil }
     }
