@@ -3125,18 +3125,22 @@ globalThis.__localYcGenerator=function(payload){
   let nodes=studio.legacy;
   if(input.mode!=='preview'&&input.mode!=='inspect'&&!nodes.some(n=>n.server!=='0.0.0.0'))return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'});
   if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length});
-  if(input.mode==='inspect'){
-    let generationError=null;
-    try{
-      const profile=buildProfile(input.raw,env,{...parsed.value,studio});
-      const byID=new Map();
-      for(const node of profile.outbounds){const id=studio.outboundIDs.get(node.tag);if(id){if(!byID.has(id))byID.set(id,[]);byID.get(id).push(csRedact(node));}}
-      for(const row of studio.rows){row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);row.included=byID.has(row.id);}
-    }catch(e){generationError=/^[A-Z0-9_]{1,100}$/.test(String(e?.message||''))?e.message:'GENERATION_FAILED';}
+  // Build once, then derive inclusion and effective passports from that exact graph.
+  // A policy-only preview never reaches this block.
+  try{
+    const profile=buildProfile(input.raw,env,{...parsed.value,studio});
+    const byID=new Map();
+    for(const node of profile.outbounds){
+      const id=studio.outboundIDs.get(node.tag);
+      if(id){if(!byID.has(id))byID.set(id,[]);byID.get(id).push(csRedact(node));}
+    }
+    for(const row of studio.rows){row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);row.included=byID.has(row.id);}
+    return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',catalog:studio.rows,nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length,generationError:null});
+  }catch(e){
+    if(input.mode!=='inspect')throw e;
+    const generationError=/^[A-Z0-9_]{1,100}$/.test(String(e?.message||''))?e.message:'GENERATION_FAILED';
     return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length,generationError});
   }
-  const profile=buildProfile(input.raw,env,{...parsed.value,studio});
-  return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length});
  } catch(error) {
   const code=String(error?.message||'GENERATION_FAILED');
   return JSON.stringify({ok:false,error:/^[A-Z0-9_]{1,100}$/.test(code)?code:'GENERATION_FAILED'});
