@@ -10,6 +10,7 @@ final class CS01Session: ObservableObject {
     @Published var message: String?
     @Published private(set) var changes: CS01ChangeSummary?
     @Published private(set) var ready = false
+    @Published private(set) var generationError: String?
     private var raw = ""
     private var key = ""
     private var env: [String: String] = [:]
@@ -45,7 +46,7 @@ final class CS01Session: ObservableObject {
             let result = candidate.policy.isEmpty ? base : try await engine.execute(variables: variables, subscription: source, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return }
             try candidate.save(key)
-            store = candidate; rows = processed; raw = source; ready = true
+            store = candidate; rows = processed; raw = source; ready = true; generationError = result.generationError
             if refresh { changes = diff }
             message = stale ? "Источник недоступен. Показана последняя успешная копия." : nil
         } catch {
@@ -62,7 +63,7 @@ final class CS01Session: ObservableObject {
             let result = try await LocalGeneratorEngine().execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return false }
             try candidate.save(key)
-            store = candidate; rows = processed; message = nil
+            store = candidate; rows = processed; message = nil; generationError = result.generationError
             return true
         } catch {
             message = error.localizedDescription
@@ -76,7 +77,7 @@ final class CS01Session: ObservableObject {
     }
 
     func setName(_ name: String) {
-        guard !key.isEmpty, !busy else { return }
+        guard !key.isEmpty, ready, !busy else { return }
         var candidate = store
         candidate.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if candidate.name.isEmpty { candidate.name = "Основная" }
@@ -193,12 +194,15 @@ struct CS01SubscriptionView: View {
                     Label(message, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.secondary)
                 }
                 if let changes = session.changes {
-                    Text("Новых: \(changes.added) · прежних: \(changes.unchanged) · вернулись: \(changes.returned) · исчезли: \(changes.missing)")
+                    Text("Новых: \(changes.added) · прежних: \(changes.unchanged) · изменились: \(changes.changed) · вернулись: \(changes.returned) · исчезли: \(changes.missing)")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section {
                 CS01Counts(rows: session.rows)
+                if let error = session.generationError {
+                    Text("Проверка графа: \(error). Действующая конфигурация не изменена.").font(.caption).foregroundStyle(.secondary)
+                }
                 NavigationLink {
                     CS01CatalogView(session: session, onChange: onPolicyChange)
                 } label: { Label("Узлы подписки", systemImage: "list.bullet") }
@@ -348,7 +352,11 @@ private struct CS01CatalogView: View {
                                     ForEach(bucket.rows) { row in nodeLink(row, variant: true) }
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(bucket.rows[0].logicalName)
+                                        HStack {
+                                            Text(bucket.rows[0].logicalName)
+                                            Spacer()
+                                            ForEach(CS01Category.system.filter { c in bucket.rows.contains { c.matches($0) } }) { c in CS01Badge(category: c) }
+                                        }
                                         Text("\(bucket.rows.count) варианта · Provider Fallback").font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
@@ -368,7 +376,9 @@ private struct CS01CatalogView: View {
     private func logicalGroups(_ items: [CS01Row]) -> [(key: UUID, rows: [CS01Row])] {
         var order: [UUID] = [], groups: [UUID: [CS01Row]] = [:]
         for row in items {
-            guard let id = session.store.record(row)?.logicalID else { continue }
+            guard let record = session.store.record(row) else { continue }
+            let confirmedPair = !row.fallbackRole.isEmpty && session.rows.filter { !$0.fallbackRole.isEmpty && $0.logicalName == row.logicalName }.count == 2
+            let id = confirmedPair ? record.logicalID : record.id
             if groups[id] == nil { order.append(id) }
             groups[id, default: []].append(row)
         }
@@ -537,9 +547,12 @@ private struct CS01NodeView: View {
     let onChange: () -> Void
     @State private var manual = CS01Override()
     @State private var loaded = false
-    @State private var showNormalized = false
+    @State private var detailLayer = "source"
 
     private var row: CS01Row? { session.rows.first { $0.id == rowID } }
+    private func passport(_ row: CS01Row) -> String {
+        switch detailLayer { case "normalized": row.normalizedJSON; case "effective": row.effectiveJSON ?? "Нет результата генерации"; default: row.sourceJSON }
+    }
     var body: some View {
         List {
             if let row {
@@ -577,10 +590,11 @@ private struct CS01NodeView: View {
                     if !row.fallbackRole.isEmpty {
                         LabeledContentBackport("Fallback", value: row.fallbackRole == "primary" ? "Основной" : "Резервный")
                     }
-                    Picker("Представление", selection: $showNormalized) { Text("Исходные").tag(false); Text("Нормализованные").tag(true) }.pickerStyle(.segmented)
-                    CS01TechnicalSections(json: showNormalized ? row.normalizedJSON : row.sourceJSON)
+                    Picker("Представление", selection: $detailLayer) { Text("Исходные").tag("source"); Text("Норм.").tag("normalized"); Text("Итоговые").tag("effective") }.pickerStyle(.segmented)
+                    if detailLayer == "effective", row.effectiveJSON == nil { Text("Граф не удалось сформировать с текущими настройками.").font(.caption).foregroundStyle(.secondary) }
+                    CS01TechnicalSections(json: passport(row))
                     NavigationLink {
-                        ScrollView { Text(showNormalized ? row.normalizedJSON : row.sourceJSON).font(.system(.footnote, design: .monospaced)).textSelection(.enabled).padding() }
+                        ScrollView { Text(passport(row)).font(.system(.footnote, design: .monospaced)).textSelection(.enabled).padding() }
                             .navigationTitle("JSON · секреты скрыты")
                     } label: { Label("Полный JSON", systemImage: "curlybraces") }
                 }
@@ -618,12 +632,14 @@ private struct CS01NodeView: View {
 private struct CS01TechnicalSections: View {
     let json: String
     private var sections: [(String, String)] {
-        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return [] }
-        let stream = object["streamSettings"] as? [String: Any] ?? [:]
+        guard let decoded = try? JSONSerialization.jsonObject(with: Data(json.utf8)) else { return [] }
         func pretty(_ value: Any) -> String {
             if let d = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed]), let s = String(data: d, encoding: .utf8) { return s }
             return String(describing: value)
         }
+        if let leaves = decoded as? [[String: Any]] { return leaves.enumerated().map { ("\($0.element["tag"] as? String ?? "Outbound") · \($0.offset + 1)", pretty($0.element)) } }
+        guard let object = decoded as? [String: Any] else { return [] }
+        let stream = object["streamSettings"] as? [String: Any] ?? [:]
         let groups: [(String, [String: Any])] = [
             ("Основные параметры", object.filter { ["type","protocol","tag","server","server_port","uuid","flow","encryption","settings","packet_encoding"].contains($0.key) }),
             ("TLS / REALITY", object.filter { $0.key == "tls" }.merging(stream.filter { ["security","tlsSettings","realitySettings"].contains($0.key) }) { _, r in r }),
@@ -680,12 +696,21 @@ private struct CS01ArchiveView: View {
     @ObservedObject var session: CS01Session
     var body: some View {
         List(session.store.records.filter { $0.missingSince != nil }) { record in
+            NavigationLink {
+                List {
+                    LabeledContentBackport("Node ID", value: record.id.uuidString)
+                    LabeledContentBackport("Первое обнаружение", value: record.firstSeenAt.formatted())
+                    LabeledContentBackport("Последнее обнаружение", value: record.lastSeenAt.formatted())
+                    if let snapshot = record.lastSnapshot { CS01TechnicalSections(json: snapshot.sourceJSON); CS01TechnicalSections(json: snapshot.normalizedJSON) }
+                }.navigationTitle(record.name)
+            } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(record.name)
                 Text("Первое обнаружение: \(record.firstSeenAt.formatted(date: .abbreviated, time: .omitted))").font(.caption)
                 if let date = record.missingSince { Text("Исчез: \(date.formatted(date: .abbreviated, time: .shortened))").font(.caption) }
                 if !record.manual.isEmpty { Text("Ручные настройки сохранены").font(.caption) }
             }.foregroundStyle(.secondary)
+            }
         }.navigationTitle("Архив").navigationBarTitleDisplayMode(.inline)
     }
 }
