@@ -94,6 +94,28 @@ final class CS011ArchitectureTests: XCTestCase {
         XCTAssertEqual(failed.savedAt,accepted.savedAt)
     }
 
+    func testGraphEvidenceMatchesOnlyIdenticalInputs() async throws {
+        let engine = LocalGeneratorEngine()
+        let id = UUID()
+        defer {
+            if let path = try? LocalGeneratorEngine.privateStorageURL("graph-\(id.uuidString).json") { try? FileManager.default.removeItem(at:path) }
+        }
+        let policy = CS01Policy()
+        let result = try await engine.execute(variables:env,subscription:raw,query:query,policy:policy)
+        let graph = try XCTUnwrap(result.catalog)
+        let json = try XCTUnwrap(result.json)
+        let valid = try await LocalGeneratorEngine.validateGraph(json,query:query)
+        XCTAssertEqual(valid,true)
+        let signature = try CS01GraphEvidence.signature(raw:raw,env:env,query:query,policy:policy)
+        try CS01GraphEvidence(signature:signature,generatedAt:Date(),coreValidated:valid,rows:graph).save(sourceID:id)
+        let evidence = try XCTUnwrap(CS01GraphEvidence.load(sourceID:id,signature:signature))
+        XCTAssertEqual(evidence.rows,graph)
+        XCTAssertTrue(evidence.rows.contains { $0.included == true })
+        let changed = try CS01GraphEvidence.signature(raw:raw,env:env,query:["white":"true"],policy:policy)
+        XCTAssertNil(CS01GraphEvidence.load(sourceID:id,signature:changed))
+        XCTAssertFalse(try String(contentsOf:LocalGeneratorEngine.privateStorageURL("graph-\(id.uuidString).json"),encoding:.utf8).contains("11111111-1111-4111-8111-111111111111"))
+    }
+
     #if DEBUG
     func testCaptureNativeStudioScreens() async throws {
         var settings = CS01Settings()
