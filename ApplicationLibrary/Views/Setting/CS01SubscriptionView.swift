@@ -6,6 +6,20 @@ import SwiftUI
 final class CS01Session: ObservableObject {
     @Published private(set) var store = CS01Store()
     @Published private(set) var rows: [CS01Row] = []
+    @Published private(set) var profiles: [CS01ProviderProfile] = []
+    var technicalProfiles: [CS01ProviderProfile] { profiles.filter(\.technical) }
+    // A complete raw fingerprint identifies a connection, not an occurrence.
+    // Prefer ordinary named records, but never hide distinct policy states.
+    var uniqueRows: [CS01Row] {
+        var selected: [CS01Row] = []
+        var seen: Set<String> = []
+        let ordered = rows.filter { $0.profileTechnical != true } + rows.filter { $0.profileTechnical == true }
+        for row in ordered {
+            let key = [row.fingerprint, String(row.allowed), String(row.white), String(row.russia), String(row.gemini), (row.labels ?? []).sorted().joined(separator: ",")].joined(separator: "|")
+            if seen.insert(key).inserted { selected.append(row) }
+        }
+        return selected
+    }
     @Published private(set) var busy = false
     @Published var message: String?
     @Published private(set) var changes: CS01ChangeSummary?
@@ -28,7 +42,7 @@ final class CS01Session: ObservableObject {
             let sourceKey = sourceID.uuidString
             self.sourceID = sourceID
             if sourceKey != key {
-                rows = []; raw = ""; ready = false; changes = nil; coreValidated = nil; graphDate = nil; generationError = nil
+                rows = []; profiles = []; raw = ""; ready = false; changes = nil; coreValidated = nil; graphDate = nil; generationError = nil
                 store = try CS01Store.load(sourceKey)
                 key = sourceKey
             }
@@ -50,7 +64,7 @@ final class CS01Session: ObservableObject {
             guard !Task.isCancelled, let processed = result.catalog else { return }
             candidate.updatePassports(processed)
             try candidate.save(key)
-            store = candidate; raw = source; ready = true; generationError = nil
+            store = candidate; raw = source; profiles = result.profiles ?? base.profiles ?? []; ready = true; generationError = nil
             restoreGraph(processed)
             if refresh { changes = diff }
             message = stale ? "Показана последняя принятая копия. Новые настройки ещё не подтверждены успешным обновлением." : nil
@@ -69,7 +83,7 @@ final class CS01Session: ObservableObject {
             guard !Task.isCancelled, let processed = result.catalog else { return false }
             var next = candidate; next.updatePassports(processed)
             try next.save(key)
-            store = next; message = nil; generationError = nil
+            store = next; profiles = result.profiles ?? profiles; message = nil; generationError = nil
             restoreGraph(processed)
             return true
         } catch {
@@ -95,7 +109,9 @@ final class CS01Session: ObservableObject {
         rows = processed; coreValidated = nil; graphDate = nil
         if let signature = try? CS01GraphEvidence.signature(raw:raw,env:env,query:query,policy:store.policy),
            let evidence = CS01GraphEvidence.load(sourceID:sourceID,signature:signature) {
-            rows = evidence.rows; coreValidated = evidence.coreValidated; graphDate = evidence.generatedAt
+            if evidence.rows.allSatisfy({ $0.profileTechnical != nil }) || profiles.isEmpty {
+                rows = evidence.rows; coreValidated = evidence.coreValidated; graphDate = evidence.generatedAt
+            }
         }
     }
     func inspect() async {
@@ -106,6 +122,7 @@ final class CS01Session: ObservableObject {
             let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: store.policy, inspect: true)
             generationError = result.generationError
             if let graph = result.catalog { rows = graph }
+            profiles = result.profiles ?? profiles
             coreValidated = nil; graphDate = nil
             guard let graph = result.catalog, let json = result.json, generationError == nil else { return }
             let validated = try await LocalGeneratorEngine.validateGraph(json,query:query)
@@ -231,7 +248,7 @@ struct CS01WorkspaceView: View {
                             Button("Восстановить встроенную политику", role: .destructive) { confirmReset = true }
                         } label: { Image(systemName: "ellipsis.circle") }.disabled(session.busy)
                     }
-                    CS01Counts(rows: session.rows)
+                    CS01Counts(rows: session.uniqueRows)
                     if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
                     if let date = session.store.lastSuccessfulUpdate {
                         LabeledContentBackport("Обновлено", value: date.formatted(date: .abbreviated, time: .shortened))
@@ -421,7 +438,7 @@ struct CS01CatalogView: View {
     @State private var sortNewest = false
 
     private var buckets: [(key: UUID, rows: [CS01Row])] {
-        let all = logicalGroups(session.rows)
+        let all = logicalGroups(session.uniqueRows)
         let matched = all.filter { bucket in
             bucket.rows.contains { row in
                 let status = filter == "all" || (filter == "available" && row.allowed) || (filter == "excluded" && !row.allowed) || (filter == "unsupported" && !row.technicallySupported) || (filter == "unused" && row.allowed && row.technicallySupported && !row.eligible)
@@ -474,12 +491,33 @@ struct CS01CatalogView: View {
                 Picker("Состав", selection: $filter) {
                     Text("Все").tag("all"); Text("Разрешённые").tag("available"); Text("Исключённые").tag("excluded")
                     Text("Не поддерживаются").tag("unsupported"); Text("Не используются").tag("unused")
+                    Text("Технические записи (\(session.technicalProfiles.count))").tag("technical")
                 }
                 Picker("Группировка", selection: $grouping) {
                     Text("Источник").tag("source"); Text("Страна").tag("country"); Text("Категории").tag("category")
                     Text("Протокол").tag("protocol"); Text("Транспорт").tag("transport"); Text("Защита").tag("security")
                 }
             }
+            if filter == "technical" {
+                Section("Технические профили провайдера") {
+                    ForEach(session.technicalProfiles.filter { profile in search.isEmpty || profile.title.localizedCaseInsensitiveContains(search) || session.rows.contains { profile.memberIDs.contains($0.id) && [ $0.name, $0.server, $0.sni ].joined(separator: " ").localizedCaseInsensitiveContains(search) } }) { profile in
+                        DisclosureGroup {
+                            Text(profile.purpose).font(.caption).foregroundStyle(.secondary)
+                            ForEach(profile.memberIDs, id: \.self) { id in
+                                if let row = session.rows.first(where: { $0.id == id }) { nodeLink(row, variant: false) }
+                            }
+                        } label: {
+                            HStack {
+                                Text(profile.title).font(.subheadline)
+                                Spacer()
+                                Text("\(profile.memberIDs.count)").font(.caption).foregroundStyle(.secondary)
+                                Text("T").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(5).background(Color.secondary.opacity(0.12), in: Circle())
+                            }
+                        }
+                    }
+                    if session.technicalProfiles.isEmpty { Text("Нет технических профилей").foregroundStyle(.secondary) }
+                }
+            } else {
             ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
                 Section {
                     if sectionBinding(group.0).wrappedValue {
@@ -522,6 +560,7 @@ struct CS01CatalogView: View {
                 }
             }
             if buckets.isEmpty { Text("Нет совпадений").foregroundStyle(.secondary) }
+            }
         }
         .searchable(text: $search, prompt: "Название, сервер, порт, SNI, транспорт")
         .navigationTitle("Узлы подписки")
