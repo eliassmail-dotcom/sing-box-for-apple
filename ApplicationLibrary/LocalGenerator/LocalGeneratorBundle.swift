@@ -860,7 +860,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
       }
       return;
     }
-    if(catalog && ['shadowsocks','ss','vmess','hysteria','hysteria2','tuic','socks','socks5','http','wireguard','ssh','anytls','naive','juicity'].includes(entry.type||entry.protocol)) {
+    if(catalog && (entry.type||entry.protocol) && !['selector','urltest','direct','block','dns','freedom','blackhole','loopback'].includes(entry.type||entry.protocol)) {
       const ep=entry.settings?.vnext?.[0]||entry.settings?.servers?.[0]||{};
       catalog.push({ordinal:ordinal++,raw:entry,sourceTag:entry.tag||profileLabel,node:{type:entry.type||entry.protocol,tag:entry.tag||profileLabel,server:entry.server||ep.address,server_port:entry.server_port||ep.port},legacy:false}); return;
     }
@@ -902,7 +902,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
       if (standalone && typeof doc?.remarks === 'string' && doc.remarks.trim()) {
         source.tag = doc.remarks.trim();
       }
-      candidates.push({ source, meta:metadata.get(item), standalone, profileTitle: String(doc?.remarks || '').trim(),
+      candidates.push({ source, meta:metadata.get(item), standalone, providerID:standalone?csProviderID(doc):null, profileMeta:catalog?Object.fromEntries(Object.entries(doc||{}).filter(([k])=>!['outbounds','nodes'].includes(k))):null, profileTitle: String(doc?.remarks || '').trim(),
         pair, pairRole: pair ? (itemIndex === pair.primaryIndex ? 'primary' : 'backup') : null });
     }
   }
@@ -925,11 +925,11 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
   const knownFingerprintNames = new Map();
   const seenStandalone = new Set();
   for (let index = 0; index < candidates.length; index += 1) {
-    const { source, meta, standalone, profileTitle, pair, pairRole } = candidates[index];
+    const { source, meta, standalone, providerID, profileMeta, profileTitle, pair, pairRole } = candidates[index];
     const normalized = source.type === 'vless'
       ? cleanVlessNode(source, index + 1, extended)
       : cleanArchiveTrojanNode(source, index + 1);
-    const record={...meta,node:normalized||source,legacy:false,profileTitle};
+    const record={...meta,node:normalized||source,legacy:false,profileTitle,providerID,profileMeta};
     if(catalog) catalog.push(record);
     if (!normalized) continue;
     // Fingerprint includes normalized transport, TLS/REALITY, SNI,
@@ -1120,12 +1120,18 @@ function csRule(rule, alias=false) {
   return s=>{const a=String(s||'').toLocaleLowerCase('ru-RU');switch(kind){case'exact':return a===v;case'prefix':return a.startsWith(v);case'suffix':return a.endsWith(v);default:return alias?nameMatches(a,[v]):a.includes(v);}};
 }
 function csRedact(value,key='') {
-  if(/^(id|key|user|username|uri)$/i.test(key)||/uuid|password|passwd|token|secret|credential|authorization|cookie|private.?key|short.?id|psk|encryption|session.?key|uplink.?data.?key|padding.?key|access.?key/i.test(key))return '•••';
+  if(/^(id|key|user|username|uri|sid|auth|authstr)$/i.test(key)||/uuid|password|passwd|token|secret|credential|authorization|cookie|private.?key|short.?id|psk|encryption|session.?key|uplink.?data.?key|padding.?key|access.?key/i.test(key))return '•••';
   if(key.toLowerCase()==='headers'&&value&&typeof value==='object')return Object.fromEntries(Object.keys(value).map(k=>[k,k.toLowerCase()==='host'?String(value[k]).slice(0,253):'•••']));
   if(Array.isArray(value))return value.map(x=>csRedact(x,key));
   if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,csRedact(v,k)]));
   if(typeof value==='string')return value.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,'•••').replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi,'$1•••@').replace(/([?&](?:token|key|auth|password|secret|id)=)[^&#\s]+/gi,'$1•••').slice(0,8192);
   return value;
+}
+const CS_PROVIDER_ID_KEYS=['node_id','nodeId','provider_id','providerId','server_id','serverId','profile_id','profileId','id'];
+function csProviderID(obj){
+  if(!obj||typeof obj!=='object')return null;
+  for(const k of CS_PROVIDER_ID_KEYS){const value=obj[k];if((typeof value==='string'&&value.trim())||typeof value==='number')return sha256(k+':'+String(value));}
+  return null;
 }
 function csFingerprint(record) {
   const raw=record.raw||record.normalized||record.node||{};
@@ -1134,7 +1140,7 @@ function csFingerprint(record) {
     try{const u=new URL(raw.uri);identity={protocol:u.protocol,username:u.username,password:u.password,hostname:u.hostname,port:u.port,path:u.pathname,query:[...u.searchParams].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))}}catch(_){identity={uri:raw.uri.split('#')[0]}}
   }else{
     identity=structuredClone(raw);
-    for(const key of ['tag','name','remarks','displayName','display_name'])delete identity[key];
+    for(const key of ['tag','name','remarks','displayName','display_name',...CS_PROVIDER_ID_KEYS])delete identity[key];
   }
   return sha256(JSON.stringify(canonicalize(identity)));
 }
@@ -1158,7 +1164,7 @@ function csPrepare(raw,env,options,policy={}) {
     counts.set(r.fingerprint,(counts.get(r.fingerprint)||0)+1);same.set(r.fullKey,(same.get(r.fullKey)||0)+1);
   }
   let rawHash;
-  const byNode=new Map(), decisions=new Map(), accepted=[], bridge=[], seen=new Set(), rows=[];
+  const byNode=new Map(), decisions=new Map(), accepted=[], bridge=[], seen=new Set(), rows=[], outboundIDs=new Map();
   for(const r of records){
     const n=r.normalized||r.node||{}, occurrence=(seq.get(r.fullKey)||0)+1;seq.set(r.fullKey,occurrence);
     r.id=counts.get(r.fingerprint)===1?r.fingerprint:r.fullKey;
@@ -1166,7 +1172,8 @@ function csPrepare(raw,env,options,policy={}) {
     if(r.normalized)byNode.set(r.normalized,r);
   }
   const order=active?records:legacy.map(n=>byNode.get(n)).filter(Boolean);
-  for(const r of [...order,...records.filter(r=>!order.includes(r))]){
+  const orderedSet=new Set(order);
+  for(const r of [...order,...records.filter(r=>!orderedSet.has(r))]){
     const n=r.normalized||r.node||{}, o=Object.hasOwn(overrides,r.id)?overrides[r.id]:{};
     const name=String(n.tag||r.sourceTag||'Unknown'), protocol=String(n.type||'unknown'), transport=n.transport?.type||'tcp', security=n.tls?.reality?.enabled?'reality':n.tls?.enabled?'tls':'none';
     const auto={white:W(name),russia:R(name),gemini:G(name)};
@@ -1201,11 +1208,11 @@ function csPrepare(raw,env,options,policy={}) {
     const main=!reason&&!mainReason;
     if(main)accepted.push(n);
     if(useBridge)bridge.push(n);
-    decisions.set(n,{white:w,russia:actualRussia,gemini:g,legacy:r.legacy});
-    r.row={id:r.id,fingerprint:r.fingerprint,name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,available:main||useBridge,reason:reason||(!useBridge?mainReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)};
+    decisions.set(n,{id:r.id,white:w,russia:actualRussia,gemini:g,legacy:r.legacy});
+    r.row={id:r.id,fingerprint:r.fingerprint,providerIdentity:r.providerID||csProviderID(r.raw),name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,available:main||useBridge,reason:reason||(!useBridge?mainReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)};
   }
   for(const r of records)rows.push(r.row);
-  return {active,rows,accepted,bridge,decisions,pairs:options.fallback===true?pairs:null,legacy};
+  return {active,rows,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
 }
 
 function dnsUdp(tag, server, detour) {
@@ -1556,6 +1563,7 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
       const copy = structuredClone(node);
       // Show the original Russian node name for manual bridge selection.
       copy.tag = uniqueOutboundTag(copy.tag, used);
+      if(studio)studio.outboundIDs.set(copy.tag,studio.decisions.get(node)?.id);
       if (isIP(copy.server) === 0) copy.domain_resolver = { server: DNS_TAGS.bootstrap.resolver };
       return copy;
     });
@@ -1575,6 +1583,7 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
   for (const exit of exits) {
     const node = structuredClone(exit);
     node.tag = uniqueOutboundTag('Gemini R 🔗 ' + exit.tag, used);
+    if(studio)studio.outboundIDs.set(node.tag,studio.outboundIDs.get(exit.tag));
     node.detour = russiaTransport;
     node.connect_timeout = VLESS_CONNECT_TIMEOUT;
     delete node.tcp_concurrent;
@@ -1584,6 +1593,7 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
     viaRussia.push(node);
     const strategyNode = structuredClone(node);
     strategyNode.tag = uniqueOutboundTag('Gemini S 🔗 ' + exit.tag, used);
+    if(studio)studio.outboundIDs.set(strategyNode.tag,studio.outboundIDs.get(exit.tag));
     strategyNode.detour = 'Стратегия';
     if (isIP(exit.server) === 0) strategyNode.domain_resolver = { server: strategyResolver };
     viaStrategy.push(strategyNode);
@@ -1932,6 +1942,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
     const tag = uniqueOutboundTag(node.tag, usedTags);
     const normalizedNode = { ...node, tag };
     if (providerPairs && (!studio||decision.legacy) && !isRussiaNode && !isWhiteNode) acceptedSourceTags.set(node.tag,tag);
+    if(studio)studio.outboundIDs.set(tag,decision.id);
     if(studio&&(studio.active?isWhiteNode:nameMatches(tag,whitelistParts)))studioWhiteTags.add(tag);
     if(studio&&decision.gemini)studioGeminiTags.add(tag);
     if (isIP(node.server) === 0) normalizedNode.domain_resolver = { server: DNS_TAGS.bootstrap.resolver };
@@ -1964,6 +1975,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
       const node = structuredClone(ukSource);
       node.tag = uniqueOutboundTag(
         '🇬🇧 IP' + String(index + 1).padStart(2, '0') + ' · ' + address, usedTags);
+      if(studio)studio.outboundIDs.set(node.tag,studio.outboundIDs.get(ukSource.tag));
       node.server = address;
       node.connect_timeout = VLESS_CONNECT_TIMEOUT;
       delete node.domain_resolver;
@@ -1983,6 +1995,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
     ? baseNodes.map((node) => {
       const tag = uniqueOutboundTag('Ru 🔗 ' + node.tag, usedTags);
       chainSourceByTag.set(tag, node.tag);
+      if(studio)studio.outboundIDs.set(tag,studio.outboundIDs.get(node.tag));
       const chainNode = {
         ...node,
         tag,
@@ -3047,7 +3060,16 @@ globalThis.__localYcGenerator=function(payload){
   try {nodes=parseSubscription(input.raw);if(!nodes.some(n=>n.server!=='0.0.0.0'))throw new Error('NO_USABLE_VLESS_NODES')}
   catch(_){if(input.mode!=='preview')return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'})}
   const studio=csPrepare(input.raw,env,parsed.value,input.policy||{});
-  if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length});
+  if(input.mode==='preview'){
+    let generationError=null;
+    try{
+      const profile=buildProfile(input.raw,env,{...parsed.value,studio});
+      const byID=new Map();
+      for(const node of profile.outbounds){const id=studio.outboundIDs.get(node.tag);if(id){if(!byID.has(id))byID.set(id,[]);byID.get(id).push(csRedact(node));}}
+      for(const row of studio.rows)row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);
+    }catch(e){generationError=/^[A-Z0-9_]{1,100}$/.test(String(e?.message||''))?e.message:'GENERATION_FAILED';}
+    return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length,generationError});
+  }
   const profile=buildProfile(input.raw,env,{...parsed.value,studio});
   return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length});
  } catch(error) {
