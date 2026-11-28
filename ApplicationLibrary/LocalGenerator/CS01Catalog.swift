@@ -30,7 +30,27 @@ struct CS01Policy: Codable, Hashable {
     var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) }
 }
 
+struct CS01ProviderProfile: Codable, Identifiable, Hashable {
+    let id: String
+    let title: String
+    let kind: String
+    let technical: Bool
+    let memberIDs: [String]
+    var purpose: String {
+        switch kind {
+        case "automatic": "Автоматический выбор провайдера"
+        case "information": "Информация о подписке"
+        case "separator": "Разделитель списка"
+        case "fallback": "Основной и резервный варианты"
+        case "technical": "Вспомогательный профиль"
+        default: "Профиль подключения"
+        }
+    }
+}
+
 struct CS01Row: Codable, Identifiable, Hashable {
+    let profileID: String?
+    let profileTechnical: Bool?
     let id: String
     let fingerprint: String
     let providerIdentity: String?
@@ -80,6 +100,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
     }
     enum CodingKeys: String, CodingKey {
         case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, sourceIdentifier, protocolName = "protocol"
+        case profileID, profileTechnical
         case transport, security, server, port, sni, white, russia, gemini
         case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON, effectiveJSON
         case present, userAllowed, userReason, supported, supportReason, profileEligible, profileReason, included, logicalRelation, labels
