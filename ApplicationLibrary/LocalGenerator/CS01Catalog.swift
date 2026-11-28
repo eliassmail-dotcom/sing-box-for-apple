@@ -1,0 +1,197 @@
+#if os(iOS)
+import Foundation
+import CryptoKit
+
+struct CS01Rule: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var field = "name"
+    var action = "exclude"
+    var match = "contains"
+    var value = ""
+}
+
+struct CS01Override: Codable, Hashable {
+    var enabled: Bool?
+    var white: Bool?
+    var russia: Bool?
+    var gemini: Bool?
+    var labels: [String] = []
+    var priority: Int?
+    var isEmpty: Bool {
+        enabled == nil && white == nil && russia == nil && gemini == nil && labels.isEmpty && priority == nil
+    }
+}
+
+struct CS01Policy: Codable, Hashable {
+    var criteria: [String: [CS01Rule]] = [:]
+    var filters: [CS01Rule] = []
+    var overrides: [String: CS01Override] = [:]
+    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) }
+}
+
+struct CS01Row: Decodable, Identifiable, Hashable {
+    let id: String
+    let fingerprint: String
+    let name: String
+    let sourceIdentifier: String
+    let protocolName: String
+    let transport: String
+    let security: String
+    let server: String
+    let port: Int
+    let sni: String
+    let white: Bool
+    let russia: Bool
+    let gemini: Bool
+    let autoWhite: Bool
+    let autoRussia: Bool
+    let autoGemini: Bool
+    let available: Bool
+    let reason: String
+    let logicalName: String
+    let fallbackRole: String
+    let sourceJSON: String
+    let normalizedJSON: String
+    enum CodingKeys: String, CodingKey {
+        case id, fingerprint, name, sourceIdentifier, protocolName = "protocol"
+        case transport, security, server, port, sni, white, russia, gemini
+        case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON
+    }
+    var reasonText: String {
+        switch reason {
+        case "manual_exclusion": "Отключён вручную"
+        case "include_filter": "Не прошёл условие включения"
+        case "exclude_filter": "Исключён фильтром"
+        case "built_in_name": "Встроенное исключение по названию"
+        case "service_marker": "Служебная запись"
+        case "white_disabled": "White отключён в генераторе"
+        case "russia_transport_only": "Российский транспорт не используется текущим профилем"
+        case "no_xhttp": "XHTTP отключён в генераторе"
+        case "dedup", "provider_duplicate": "Дубликат по правилам генератора"
+        case "unsupported_node": "Не поддерживается генератором"
+        default: reason.isEmpty ? "Доступен" : reason
+        }
+    }
+}
+
+struct CS01Record: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var logicalID = UUID()
+    var sourceKey: String
+    var fingerprint: String
+    var name: String
+    var firstSeenAt: Date
+    var lastSeenAt: Date
+    var lastModifiedAt: Date?
+    var lastReappearedAt: Date?
+    var missingSince: Date?
+    var manual = CS01Override()
+}
+
+struct CS01ChangeSummary: Hashable {
+    var added = 0
+    var unchanged = 0
+    var returned = 0
+    var missing = 0
+}
+
+struct CS01Store: Codable {
+    var name = "Основная"
+    var criteria: [String: [CS01Rule]] = [:]
+    var filters: [CS01Rule] = []
+    var categoryPriority: [String: Int] = [:]
+    var records: [CS01Record] = []
+    var lastSuccessfulUpdate: Date?
+
+    static func sourceKey(url: String, pasted: String, variables: [String: String]) throws -> String {
+        if !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pasted" }
+        return try LocalGeneratorEngine.cacheKey(url.trimmingCharacters(in: .whitespacesAndNewlines), variables: variables)
+    }
+
+    static func load(_ key: String) throws -> Self {
+        let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
+        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+    }
+    static func exists(_ key: String) -> Bool {
+        guard let url = try? LocalGeneratorEngine.privateStorageURL("cs01-\(key).json") else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+    func save(_ key: String) throws {
+        let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
+        try JSONEncoder().encode(self).write(to: url, options: [.atomic, .completeFileProtection])
+    }
+
+    // Only exact, unambiguous technical identities are carried between snapshots.
+    // Identical occurrences are scoped to the exact source body by the parser.
+    mutating func reconcile(_ rows: [CS01Row], at date: Date) -> CS01ChangeSummary {
+        var result = CS01ChangeSummary()
+        var used = Set<UUID>()
+        let currentCounts = Dictionary(grouping: rows, by: \.fingerprint)
+        let previousCounts = Dictionary(grouping: records, by: \.fingerprint)
+        for row in rows {
+            var candidates = records.indices.filter { records[$0].sourceKey == row.id && !used.contains(records[$0].id) }
+            if candidates.isEmpty, currentCounts[row.fingerprint]?.count == 1,
+               previousCounts[row.fingerprint]?.count == 1 {
+                candidates = records.indices.filter { records[$0].fingerprint == row.fingerprint && !used.contains(records[$0].id) }
+            }
+            if candidates.count == 1, let i = candidates.first {
+                if records[i].missingSince != nil {
+                    records[i].lastReappearedAt = date
+                    records[i].missingSince = nil
+                    result.returned += 1
+                } else { result.unchanged += 1 }
+                if records[i].fingerprint != row.fingerprint { records[i].lastModifiedAt = date }
+                records[i].fingerprint = row.fingerprint
+                records[i].sourceKey = row.id
+                records[i].name = row.name
+                records[i].lastSeenAt = date
+                used.insert(records[i].id)
+            } else {
+                let new = CS01Record(sourceKey: row.id, fingerprint: row.fingerprint, name: row.name, firstSeenAt: date, lastSeenAt: date)
+                records.append(new)
+                used.insert(new.id)
+                result.added += 1
+            }
+        }
+        for i in records.indices where !used.contains(records[i].id) && records[i].missingSince == nil {
+            records[i].missingSince = date
+            result.missing += 1
+        }
+        // Explicit provider fallback relationships only; never infer by country/name.
+        for group in Dictionary(grouping: rows.filter { !$0.fallbackRole.isEmpty }, by: \.logicalName).values where group.count == 2 {
+            let keys = Set(group.map(\.id))
+            let indices = records.indices.filter { keys.contains(records[$0].sourceKey) && records[$0].missingSince == nil }
+            guard indices.count == 2 else { continue }
+            let logical = records[indices[0]].logicalID
+            for i in indices { records[i].logicalID = logical }
+        }
+        lastSuccessfulUpdate = date
+        return result
+    }
+
+    func record(_ row: CS01Row) -> CS01Record? {
+        records.first { $0.sourceKey == row.id && $0.missingSince == nil }
+    }
+    mutating func setManual(_ value: CS01Override, for row: CS01Row) {
+        if let i = records.firstIndex(where: { $0.sourceKey == row.id && $0.missingSince == nil }) { records[i].manual = value }
+    }
+    var policy: CS01Policy {
+        var mapped: [String: CS01Override] = [:]
+        for record in records where record.missingSince == nil && !record.manual.isEmpty { mapped[record.sourceKey] = record.manual }
+        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped)
+    }
+    mutating func reset() {
+        criteria = [:]; filters = []; categoryPriority = [:]
+        for i in records.indices { records[i].manual = CS01Override() }
+    }
+    static func defaults(_ key: String, variables: [String: String]) -> [CS01Rule] {
+        let mapping: [String: (String, String)] = [
+            "white": ("WHITELIST_NODE_NAME_PARTS", "белый"), "russia": ("RUSSIA_CHAIN_NODE_NAME_PARTS", "Россия"),
+            "gemini": ("GEMINI_NODES", ""), "exclude": ("EXCLUDED_NODE_NAME_PARTS", "Россия")
+        ]
+        guard let pair = mapping[key] else { return [] }
+        return (variables[pair.0] ?? pair.1).split(separator: "|").map { CS01Rule(value: String($0).trimmingCharacters(in: .whitespaces)) }.filter { !$0.value.isEmpty }
+    }
+}
+#endif
