@@ -216,6 +216,11 @@ public struct SettingView: View {
                 Tabs.lxFeatures.navigationLink
                 #if os(iOS)
                     Tabs.localGenerator.navigationLink
+                    FormNavigationLink {
+                        IOSOTAUpdateView()
+                    } label: {
+                        Label("Обновления приложения", systemImage: "arrow.down.circle")
+                    }
                 #endif
                 Tabs.groupVisibility.navigationLink
                 #if !os(tvOS)

@@ -10,6 +10,8 @@ struct MainView: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
     @EnvironmentObject private var sendManager: TaildropSendManager
 
+    @StateObject private var otaUpdates = IOSOTAUpdateManager()
+
     @State private var selection: NavigationPage = {
         if Variant.screenshotMode,
            let pageValue = ProcessInfo.processInfo.environment["SCREENSHOT_PAGE"],
@@ -356,6 +358,31 @@ struct MainView: View {
 
     private var mainBody: some View {
         rootContent
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if otaUpdates.showsBanner, let build = otaUpdates.availableBuild {
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await otaUpdates.install() }
+                        } label: {
+                            Label("Обновить · b\(build)", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .disabled(otaUpdates.busy)
+                        Spacer()
+                        Button {
+                            otaUpdates.dismissBanner()
+                        } label: {
+                            Image(systemName: "xmark").font(.caption)
+                        }
+                        .accessibilityLabel("Скрыть обновление")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial)
+                }
+            }
+            .environmentObject(otaUpdates)
+            .task { await otaUpdates.check() }
             .onAppear {
                 updateButtonVisibility()
                 Task { await reloadRemoteServers() }
@@ -414,6 +441,7 @@ struct MainView: View {
             .onChangeCompat(of: scenePhase) { newValue in
                 if newValue == .active {
                     environments.postReload()
+                    Task { await otaUpdates.check() }
                 }
             }
             .onChangeCompat(of: selection) { newValue in
