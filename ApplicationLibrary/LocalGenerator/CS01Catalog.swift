@@ -70,7 +70,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let logicalRelation: String?
     let labels: [String]?
     var allowed: Bool { userAllowed ?? !["manual_exclusion","include_filter","exclude_filter","built_in_name","service_marker"].contains(reason) }
-    var technicallySupported: Bool { supported ?? reason != "unsupported_node" }
+    var technicallySupported: Bool { supported ?? (reason != "unsupported_node") }
     var eligible: Bool { profileEligible ?? (technicallySupported && !["white_disabled","russia_transport_only","no_xhttp","dedup","provider_duplicate"].contains(reason)) }
     var statusText: String {
         if !allowed { return Self.describe(userReason ?? reason) }
