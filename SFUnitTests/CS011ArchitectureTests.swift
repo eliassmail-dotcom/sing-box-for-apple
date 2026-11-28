@@ -1,0 +1,149 @@
+#if os(iOS)
+import Foundation
+import SwiftUI
+import UIKit
+import Libbox
+import XCTest
+@testable import ApplicationLibrary
+
+@MainActor
+final class CS011ArchitectureTests: XCTestCase {
+    private let raw = """
+    [
+      {"type":"vless","tag":"🇨🇭 Швейцария","server":"ch.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"ch.example.net"}},
+      {"type":"vless","tag":"🇨🇭 Швейцария","server":"ch.example.net","server_port":8443,"uuid":"11111111-1111-4111-8111-111111111111","transport":{"type":"xhttp","path":"/test","mode":"auto"},"tls":{"enabled":true,"server_name":"ch.example.net"}},
+      {"type":"vless","tag":"🇦🇹 Австрия белый","server":"at.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"at.example.net"}},
+      {"type":"vless","tag":"🇷🇺 Россия","server":"ru.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"ru.example.net"}},
+      {"type":"vless","tag":"🇩🇪 Германия","server":"de.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"de.example.net"}}
+    ]
+    """
+    private let env = ["GEMINI_NODES":"Швейцария|Австрия","WHITELIST_NODE_NAME_PARTS":"белый","RUSSIA_CHAIN_NODE_NAME_PARTS":"Россия","EXCLUDED_NODE_NAME_PARTS":"Россия"]
+    private let query = ["white":"false","no_xhttp":"true"]
+
+    func testSeparatedStatesAndExplicitInspection() async throws {
+        let engine = LocalGeneratorEngine()
+        let preview = try await engine.execute(variables: env, subscription: raw, query: query, preview: true)
+        let rows = try XCTUnwrap(preview.catalog)
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertTrue(rows.allSatisfy { $0.included == nil && $0.effectiveJSON == nil })
+        for host in ["at.example.net","ru.example.net"] {
+            let row = try XCTUnwrap(rows.first { $0.server == host })
+            XCTAssertTrue(row.allowed)
+            XCTAssertFalse(row.eligible)
+        }
+        let xhttp = try XCTUnwrap(rows.first { $0.transport == "xhttp" })
+        XCTAssertTrue(xhttp.allowed); XCTAssertFalse(xhttp.eligible)
+        let baseline = try await engine.execute(variables: env, subscription: raw, query: query)
+        let policy = CS01Policy(criteria: ["label:TLS":[CS01Rule(field:"security",match:"exact",value:"tls")]], filters: [CS01Rule(field:"port",action:"include",match:"range",value:"1-65535")])
+        let filtered = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
+        XCTAssertEqual(baseline.json, filtered.json)
+        let actual = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy, inspect: true)
+        XCTAssertNil(actual.generationError)
+        XCTAssertEqual(actual.catalog?.first { $0.id == xhttp.id }?.included, false)
+        XCTAssertEqual(actual.catalog?.first { $0.server == "de.example.net" }?.included, true)
+        XCTAssertTrue(try XCTUnwrap(actual.catalog?.first { $0.server == "de.example.net" }?.labels).contains("TLS"))
+        var error: NSError?
+        LibboxCheckConfig(try XCTUnwrap(filtered.json), &error)
+        XCTAssertNil(error)
+    }
+
+    func testSourceUUIDMigrationAndPastedIsolation() async throws {
+        let engine = LocalGeneratorEngine()
+        let legacyURL = "https://example.invalid/" + UUID().uuidString
+        let old = try CS01Store.legacySourceKey(url: legacyURL, pasted: "", variables: env)
+        let id = UUID()
+        let otherID = UUID()
+        let preview = try await engine.execute(variables: env, subscription: raw, query: query, preview: true)
+        let rows = try XCTUnwrap(preview.catalog)
+        var prior = CS01Store()
+        let t0 = Date(timeIntervalSince1970: 100)
+        _ = prior.reconcile(rows, at: t0)
+        let first = rows[0]
+        prior.setManual(CS01Override(enabled:false,gemini:true), for: first)
+        _ = prior.reconcile(Array(rows.dropFirst()), at: t0.addingTimeInterval(10))
+        try prior.save(old)
+        defer {
+            for key in [old,id.uuidString,otherID.uuidString] {
+                if let url = try? LocalGeneratorEngine.privateStorageURL("cs01-\(key).json") { try? FileManager.default.removeItem(at:url) }
+                if let url = try? LocalGeneratorEngine.privateStorageURL("snapshot-\(key).json") { try? FileManager.default.removeItem(at:url) }
+            }
+        }
+        try CS01Store.migrate(sourceID: id, url: legacyURL, pasted:"", variables:env)
+        let migrated = try CS01Store.load(id.uuidString)
+        XCTAssertEqual(migrated.records, prior.records)
+        XCTAssertEqual(migrated.records.first { $0.sourceKey == first.id }?.firstSeenAt,t0)
+        var settings = CS01Settings()
+        settings.sourceID = id
+        settings.subscriptionURL = legacyURL
+        settings.variables = env
+        let cache1 = try LocalGeneratorEngine.cacheKey(legacyURL, variables: settings.variables)
+        settings.variables["SUBSCRIPTION_HAPP_USER_AGENT"] = "different"
+        let cache2 = try LocalGeneratorEngine.cacheKey(legacyURL, variables: settings.variables)
+        XCTAssertNotEqual(cache1,cache2)
+        XCTAssertEqual(settings.sourceID,id)
+        XCTAssertEqual(try CS01Store.load(settings.sourceID.uuidString).records, prior.records)
+        settings.pastedSubscription = raw
+        settings.newSource()
+        XCTAssertNotEqual(settings.sourceID,id)
+        XCTAssertTrue(settings.otherSources.contains { $0.id == id && $0.pasted == raw })
+        XCTAssertFalse(CS01Store.exists(otherID.uuidString))
+        let accepted = try await engine.loadPasted(raw, sourceID: otherID, variables: env, query: query, refresh: true)
+        let failed = try await engine.loadPasted("not a subscription", sourceID: otherID, variables: env, query: query, refresh: true)
+        XCTAssertTrue(failed.stale)
+        XCTAssertEqual(failed.sourceBody,accepted.sourceBody)
+        XCTAssertEqual(failed.savedAt,accepted.savedAt)
+    }
+
+    #if DEBUG
+    func testCaptureNativeStudioScreens() async throws {
+        var settings = CS01Settings()
+        settings.pastedSubscription = raw
+        settings.variables = env
+        settings.query = query
+        let session = CS01Session()
+        defer {
+            for prefix in ["cs01-","snapshot-"] {
+                if let url = try? LocalGeneratorEngine.privateStorageURL(prefix + settings.sourceID.uuidString + ".json") { try? FileManager.default.removeItem(at:url) }
+            }
+        }
+        await session.load(sourceID:settings.sourceID,url:"",pasted:raw,variables:env,query:query,refresh:true)
+        XCTAssertTrue(session.ready)
+        var policy = session.store
+        if let de = session.rows.first(where: { $0.server == "de.example.net" }) {
+            policy.setManual(CS01Override(enabled:false),for:de)
+        }
+        policy.criteria["label:TLS"] = [CS01Rule(field:"security",match:"exact",value:"tls")]
+        let applied = await session.apply(policy)
+        XCTAssertTrue(applied)
+        let row = try XCTUnwrap(session.rows.first)
+        try await capture("CS011-01-workspace", CS01WorkspaceView(fixtureSettings:settings, fixtureSession:session))
+        try await capture("CS011-02-catalog", CS01CatalogView(session:session,onChange:{}))
+        try await capture("CS011-03-node", CS01NodeView(session:session,rowID:row.id,onChange:{}))
+        try await capture("CS011-04-classification", CS01ClassificationView(session:session,variables:env,onChange:{}))
+        try await capture("CS011-05-filters", CS01RulesView(session:session,category:nil,variables:env,onChange:{}))
+    }
+
+    private func capture<V: View>(_ name: String, _ view: V) async throws {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene:$0) } ?? UIWindow(frame:CGRect(x:0,y:0,width:390,height:844))
+        let previous = scene?.windows.first(where: { $0.isKeyWindow })
+        let controller = UIHostingController(rootView:NavigationView { view }.navigationViewStyle(.stack).preferredColorScheme(.light))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; previous?.makeKeyAndVisible() }
+        try await Task.sleep(nanoseconds:700_000_000)
+        controller.view.layoutIfNeeded()
+        let bounds = window.bounds
+        XCTAssertGreaterThan(bounds.width, 0)
+        let renderer = UIGraphicsImageRenderer(bounds:bounds)
+        let shot = renderer.image { ctx in
+            if !window.drawHierarchy(in:bounds,afterScreenUpdates:true) { window.layer.render(in:ctx.cgContext) }
+        }
+        let attachment = XCTAttachment(image:shot)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+    #endif
+}
+#endif
