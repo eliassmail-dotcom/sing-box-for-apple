@@ -891,7 +891,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
   // earlier in the source. A truly new composite-only variant is still kept.
   const candidates = [];
   const explicitPairs = [];
-  for (const doc of docs) {
+  for (const [profileIndex,doc] of docs.entries()) {
     const extracted = [];
     visit(doc, '', extracted);
     const standalone = extracted.length === 1;
@@ -903,7 +903,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
         source.tag = doc.remarks.trim();
       }
       candidates.push({ source, meta:metadata.get(item), standalone, providerID:standalone?csProviderID(doc):null, profileMeta:catalog?Object.fromEntries(Object.entries(doc||{}).filter(([k])=>!['outbounds','nodes'].includes(k))):null, profileTitle: String(doc?.remarks || '').trim(),
-        pair, pairRole: pair ? (itemIndex === pair.primaryIndex ? 'primary' : 'backup') : null });
+        profileIndex, pair, pairRole: pair ? (itemIndex === pair.primaryIndex ? 'primary' : 'backup') : null });
     }
   }
   // Resolve fallback aliases only after the named standalone profiles.
@@ -925,11 +925,11 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
   const knownFingerprintNames = new Map();
   const seenStandalone = new Set();
   for (let index = 0; index < candidates.length; index += 1) {
-    const { source, meta, standalone, providerID, profileMeta, profileTitle, pair, pairRole } = candidates[index];
+    const { source, meta, standalone, providerID, profileMeta, profileTitle, profileIndex, pair, pairRole } = candidates[index];
     const normalized = source.type === 'vless'
       ? cleanVlessNode(source, index + 1, extended)
       : cleanArchiveTrojanNode(source, index + 1);
-    const record={...meta,node:normalized||source,legacy:false,profileTitle,providerID,profileMeta};
+    const record={...meta,node:normalized||source,legacy:false,profileTitle,providerID,profileMeta,profileIndex};
     if(catalog) catalog.push(record);
     if (!normalized) continue;
     // Fingerprint includes normalized transport, TLS/REALITY, SNI,
@@ -1193,10 +1193,35 @@ function csSourceSnapshot(raw,options){
     if(same.get(r.fullKey)>1){rawHash??=sha256(raw);r.id+=':'+occurrence+':'+rawHash;}
     if(r.normalized)byNode.set(r.normalized,r);
   }
-  return {records,pairs,legacy,byNode};
+  // Presentation-only provider profile projection. All original occurrences
+  // remain in records and the legacy generator receives the identical input.
+  let docs=[]; try { const value=JSON.parse(raw); docs=Array.isArray(value)?value:[value]; } catch (_) {}
+  const profiles=[];
+  const profileSequences=new Map();
+  for(const [index,doc] of docs.entries()){
+    if(!Array.isArray(doc?.outbounds)||!doc.outbounds.some(o=>o?.protocol==='vless'||o?.protocol==='trojan')&&!doc.remarks)continue;
+    const members=records.filter(r=>r.profileIndex===index);
+    const title=String(doc.remarks||doc.tag||'Xray').trim();
+    const role=explicitProviderPair(doc);
+    const balancers=Array.isArray(doc.routing?.balancers)?doc.routing.balancers:[];
+    const composite=balancers.some(b=>Array.isArray(b.selector)&&b.selector.some(t=>/^(free|paid)(?:[-_ ]?\d+)?$/i.test(t)));
+    const serviceName=/(?:осталось\s+трафика|remaining\s+traffic)/i.test(title);
+    const separator=/(?:белые\s+списки\s+ниже|white\s*list.*below)/i.test(title);
+    const automatic=/(?:авто\s+выбор|auto\s*(?:select|choose))/i.test(title);
+    const explicitTechnical=doc.technical===true||doc.metadata?.technical===true;
+    const autoEndpoint=members.some(r=>/^auto[.-]/i.test(r.node?.server||''));
+    // Named fallback profiles are ordinary nodes, even when compound.
+    const kind=role?'fallback':explicitTechnical?'technical':serviceName&&(composite||!members.length)?'information':separator&&(composite||!members.length)?'separator':automatic&&(composite||autoEndpoint||members.length===1&&members[0].sourceTag==='proxy')?'automatic':'ordinary';
+    const stable=sha256(JSON.stringify([csProviderID(doc)||title,kind]));
+    const seq=(profileSequences.get(stable)||0)+1;profileSequences.set(stable,seq);
+    const profileID=stable+':'+seq;
+    for(const r of members){r.profileID=profileID;r.profileTechnical=!['ordinary','fallback'].includes(kind);}
+    profiles.push({id:profileID,title:csRedact(title),kind,technical:!['ordinary','fallback'].includes(kind),memberIDs:members.map(r=>r.id)});
+  }
+  return {records,pairs,legacy,byNode,profiles};
 }
 function csProcess(snapshot,env,options,policy={}) {
-  const {records,pairs,legacy,byNode}=snapshot;
+  const {records,pairs,legacy,byNode,profiles}=snapshot;
   const criteria=policy.criteria||{}, overrides=policy.overrides||{}, filters=policy.filters||[];
   if(!Array.isArray(filters)||filters.length>128)throw Error('CS01_INVALID_RULE');
   const active=filters.length>0||Object.keys(criteria).some(k=>!k.startsWith('label:'))||Object.values(overrides).some(o=>o&&['enabled','white','russia','gemini'].some(k=>typeof o[k]==='boolean'));
@@ -1261,10 +1286,10 @@ function csProcess(snapshot,env,options,policy={}) {
     const manualLabels=Array.isArray(o.labels)?o.labels.filter(x=>typeof x==='string'&&x.trim()&&x.length<=64):[];
     const excludedLabels=Array.isArray(o.excludedLabels)?o.excludedLabels:[];
     const assignedLabels=[...new Set([...labels.filter(l=>l.test(fields)&&!excludedLabels.includes(l.name)).map(l=>l.name),...manualLabels])];
-    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':csLogicalFamily(r)?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
+    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:r.profileTechnical??false,providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':csLogicalFamily(r)?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
   }
   for(const r of records)rows.push(rowMap.get(r));
-  return {active,rows,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
+  return {active,rows,profiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
 }
 function csRedactLabel(s){return csRedact(s)}
 function csPrepare(raw,env,options,policy={}) {
@@ -3124,7 +3149,7 @@ globalThis.__localYcGenerator=function(payload){
   const studio=csPrepare(input.raw,env,parsed.value,input.policy||{});
   let nodes=studio.legacy;
   if(input.mode!=='preview'&&input.mode!=='inspect'&&!nodes.some(n=>n.server!=='0.0.0.0'))return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'});
-  if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length});
+  if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,profiles:studio.profiles,sourceNodeCount:studio.rows.length});
   // Build once, then derive inclusion and effective passports from that exact graph.
   // A policy-only preview never reaches this block.
   try{
@@ -3135,11 +3160,11 @@ globalThis.__localYcGenerator=function(payload){
       if(id){if(!byID.has(id))byID.set(id,[]);byID.get(id).push(csRedact(node));}
     }
     for(const row of studio.rows){row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);row.included=byID.has(row.id);}
-    return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',catalog:studio.rows,nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length,generationError:null});
+    return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',catalog:studio.rows,profiles:studio.profiles,nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length,generationError:null});
   }catch(e){
     if(input.mode!=='inspect')throw e;
     const generationError=/^[A-Z0-9_]{1,100}$/.test(String(e?.message||''))?e.message:'GENERATION_FAILED';
-    return JSON.stringify({ok:true,catalog:studio.rows,sourceNodeCount:studio.rows.length,generationError});
+    return JSON.stringify({ok:true,catalog:studio.rows,profiles:studio.profiles,sourceNodeCount:studio.rows.length,generationError});
   }
  } catch(error) {
   const code=String(error?.message||'GENERATION_FAILED');
