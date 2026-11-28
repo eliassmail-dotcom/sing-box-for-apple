@@ -291,6 +291,7 @@ public struct LocalGeneratorView: View {
             let source = pastedSubscription.trimmingCharacters(in: .whitespacesAndNewlines)
             let generated: LocalGeneratorEngine.Result
             let origin: String
+            let evidenceSignature: String
             let sourceKey = sourceID.uuidString
             if CS01Store.exists(sourceKey) {
                 var store = try CS01Store.load(sourceKey)
@@ -309,6 +310,7 @@ public struct LocalGeneratorView: View {
                 guard let rows = baseline.catalog else { throw LocalGeneratorEngine.GeneratorError.generation("CS01_CATALOG_MISSING") }
                 _ = store.reconcile(rows, at: date)
                 try store.save(sourceKey)
+                evidenceSignature = try CS01GraphEvidence.signature(raw: raw, env: env, query: options, policy: store.policy)
                 generated = try await engine.execute(variables: env, subscription: raw, query: options, policy: store.policy)
             } else {
                 throw LocalGeneratorEngine.GeneratorError.invalidInput("Сначала обновите источник в Config Studio.")
@@ -317,12 +319,16 @@ public struct LocalGeneratorView: View {
                   (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
                 throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
             }
+            let validated = try await LocalGeneratorEngine.validateGraph(json, query: options)
             guard inputSignature == signature else {
                 throw LocalGeneratorEngine.GeneratorError.invalidInput("Настройки изменились во время генерации. Повторите генерацию.")
             }
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("sing-box-local-\(UUID().uuidString).json")
             try data.write(to: url, options: [.atomic, .completeFileProtection])
+            if let graph = generated.catalog {
+                try CS01GraphEvidence(signature: evidenceSignature, generatedAt: Date(), coreValidated: validated, rows: graph).save(sourceID: sourceID)
+            }
             resultJSON = json
             resultSignature = inputSignature
             resultOrigin = origin
