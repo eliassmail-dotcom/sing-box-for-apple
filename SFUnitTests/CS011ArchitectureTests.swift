@@ -116,6 +116,19 @@ final class CS011ArchitectureTests: XCTestCase {
         XCTAssertFalse(try String(contentsOf:LocalGeneratorEngine.privateStorageURL("graph-\(id.uuidString).json"),encoding:.utf8).contains("11111111-1111-4111-8111-111111111111"))
     }
 
+    func testInheritedGeminiNameCriteria() async throws {
+        XCTAssertEqual(CS01Settings.geminiNameParts(nil),"Gemini")
+        XCTAssertEqual(CS01Settings.geminiNameParts("1|#2|30a|Gemini"),"Gemini")
+        XCTAssertEqual(CS01Settings.geminiNameParts("1|Switzerland|Austria"),"Switzerland|Austria")
+        XCTAssertEqual(CS01Store.defaults("gemini",variables:["GEMINI_NODES":"1|2|Gemini"]).map(\.value),["Gemini"])
+        let leaf = ["type":"vless","tag":"Austria (Gemini)","server":"one.example.net","uuid":"11111111-1111-4111-8111-111111111111"] as [String:Any]
+        var a = leaf; a["server_port"] = 443
+        var b = a; b["tag"] = "White 30a"; b["server"] = "two.example.net"
+        let payload = String(decoding:try JSONSerialization.data(withJSONObject:[a,b]),as:UTF8.self)
+        let result = try await LocalGeneratorEngine().execute(variables:["GEMINI_NODES":CS01Settings.geminiNameParts("Gemini|30a")],subscription:payload,query:[:],preview:true)
+        XCTAssertEqual(result.catalog?.filter(\.gemini).map(\.userFacingName),["Austria (Gemini)"])
+    }
+
     func testTechnicalProfileProjection() async throws {
         let leaf: [String: Any] = ["tag":"proxy","protocol":"vless","settings":["vnext":[["address":"one.example.net","port":443,"users":[["id":"11111111-1111-4111-8111-111111111111","encryption":"none"]]]]],"streamSettings":["network":"tcp","security":"tls","tlsSettings":["serverName":"one.example.net"]]]
         var copy = leaf; copy["tag"] = "free"
