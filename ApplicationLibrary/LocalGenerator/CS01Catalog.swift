@@ -58,6 +58,8 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let country: String?
     let features: [String]?
     let name: String
+    let displayName: String?
+    var userFacingName: String { displayName ?? name }
     let sourceIdentifier: String
     let protocolName: String
     let transport: String
@@ -99,7 +101,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
         return "Разрешён"
     }
     enum CodingKeys: String, CodingKey {
-        case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, sourceIdentifier, protocolName = "protocol"
+        case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, displayName, sourceIdentifier, protocolName = "protocol"
         case profileID, profileTechnical
         case transport, security, server, port, sni, white, russia, gemini
         case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON, effectiveJSON
