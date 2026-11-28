@@ -34,9 +34,8 @@ final class CS01Session: ObservableObject {
             self.query = query
             let source: String, base: LocalGeneratorEngine.Result, date: Date, stale: Bool
             if !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                source = pasted
-                base = try await engine.execute(variables: variables, subscription: source, query: query, preview: true)
-                date = refresh ? Date() : store.lastSuccessfulUpdate ?? Date(); stale = false
+                let loaded = try await engine.loadPasted(pasted, sourceID: sourceID, variables: variables, query: query, refresh: refresh)
+                source = loaded.sourceBody; base = loaded.result; date = loaded.savedAt; stale = loaded.stale
             } else {
                 guard !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 let loaded = try await engine.loadSource(url.trimmingCharacters(in: .whitespacesAndNewlines), variables: variables, query: query, preview: true, storedOnly: !refresh, sourceID: sourceID)
@@ -50,7 +49,7 @@ final class CS01Session: ObservableObject {
             try candidate.save(key)
             store = candidate; rows = processed; raw = source; ready = true; generationError = result.generationError
             if refresh { changes = diff }
-            message = stale ? "Источник недоступен. Показана последняя успешная копия." : nil
+            message = stale ? "Показана последняя принятая копия. Новые настройки ещё не подтверждены успешным обновлением." : nil
         } catch {
             guard !Task.isCancelled else { return }
             message = error.localizedDescription
@@ -189,7 +188,7 @@ struct CS01WorkspaceView: View {
                                 Task { await reload(refresh: false); editing = true }
                             }
                             ForEach(settings.otherSources) { other in
-                                Button("Источник \(other.id.uuidString.prefix(8))") {
+                                Button((try? CS01Store.load(other.id.uuidString).name) ?? "Источник \(other.id.uuidString.prefix(8))") {
                                     var next = settings; next.select(other); save(next)
                                     Task { await reload(refresh: false) }
                                 }
@@ -198,6 +197,7 @@ struct CS01WorkspaceView: View {
                         } label: { Image(systemName: "ellipsis.circle") }.disabled(session.busy)
                     }
                     CS01Counts(rows: session.rows)
+                    if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
                     if let date = session.store.lastSuccessfulUpdate {
                         LabeledContentBackport("Обновлено", value: date.formatted(date: .abbreviated, time: .shortened))
                     }
@@ -512,6 +512,7 @@ private struct CS01CatalogView: View {
                         if !features.isEmpty { Text(features.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
                         if !row.sni.isEmpty { Text("SNI: \(row.sni)").font(.caption2).foregroundStyle(.secondary) }
                     }
+                    if let labels = row.labels, !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
                     if !row.allowed || !row.eligible || !row.technicallySupported { Text(row.statusText).font(.caption2).foregroundStyle(.secondary) }
                     else if let record = session.store.record(row), Date().timeIntervalSince(record.firstSeenAt) < 86400 { Text("Новый").font(.caption2).foregroundStyle(CS01Category.russia.color) }
                 }
@@ -525,10 +526,11 @@ private struct CS01CatalogView: View {
 }
 
 @MainActor
-private struct CS01ClassificationView: View {
+struct CS01ClassificationView: View {
     @ObservedObject var session: CS01Session
     let variables: [String: String]
     let onChange: () -> Void
+    @State private var newLabel = ""
     var body: some View {
         List {
             Section {
@@ -553,6 +555,22 @@ private struct CS01ClassificationView: View {
                     Text("\(session.rows.filter { $0.allowed && !$0.white && !$0.russia }.count)")
                 }
             }
+            Section("Пользовательские метки") {
+                ForEach(session.store.criteria.keys.filter { $0.hasPrefix("label:") }.sorted(), id: \.self) { key in
+                    let label = String(key.dropFirst(6))
+                    NavigationLink {
+                        CS01RulesView(session: session, category: nil, variables: variables, onChange: onChange, labelName: label)
+                    } label: {
+                        HStack { Label(label, systemImage: "tag"); Spacer(); Text("\(session.rows.filter { ($0.labels ?? []).contains(label) }.count)").foregroundStyle(.secondary) }
+                    }
+                }
+                HStack {
+                    TextField("Новая метка", text: $newLabel)
+                    Button { let name = newLabel.trimmingCharacters(in: .whitespacesAndNewlines); var copy = session.store; copy.criteria["label:" + name] = []; Task { if await session.apply(copy) { newLabel = ""; onChange() } } } label: { Image(systemName: "plus.circle") }.buttonStyle(.borderless)
+                        .disabled(newLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newLabel.count > 64 || session.busy || session.store.criteria["label:" + newLabel.trimmingCharacters(in: .whitespacesAndNewlines)] != nil)
+                }
+                Text("Метки не изменяют маршрутизацию или назначение W/R/G.").font(.caption).foregroundStyle(.secondary)
+            }
             Section {
                 NavigationLink {
                     CS01RulesView(session: session, category: .exclude, variables: variables, onChange: onChange)
@@ -568,6 +586,7 @@ private struct CS01RulesView: View {
     let category: CS01Category?
     let variables: [String: String]
     let onChange: () -> Void
+    var labelName: String? = nil
     @State private var draft: [CS01Rule] = []
     @State private var initialized = false
     @State private var previewRows: [CS01Row] = []
@@ -577,7 +596,8 @@ private struct CS01RulesView: View {
 
     private var candidate: CS01Store {
         var copy = session.store
-        if let category { copy.criteria[category.rawValue] = draft }
+        if let labelName { copy.criteria["label:" + labelName] = draft }
+        else if let category { copy.criteria[category.rawValue] = draft }
         else { copy.filters = draft }
         return copy
     }
@@ -586,7 +606,7 @@ private struct CS01RulesView: View {
             Section {
                 ForEach($draft) { $rule in
                     VStack(alignment: .leading, spacing: 8) {
-                        if category == nil {
+                        if category == nil && labelName == nil {
                             Picker("Действие", selection: $rule.action) { Text("Включить").tag("include"); Text("Исключить").tag("exclude") }
                         }
                         Group {
@@ -605,13 +625,13 @@ private struct CS01RulesView: View {
                 }.onDelete { draft.remove(atOffsets: $0) }
                 Button { draft.append(CS01Rule()) } label: { Label("Добавить условие", systemImage: "plus.circle") }
             } footer: {
-                Text(category == nil ? "Включающие условия одного поля объединяются через ИЛИ, разные поля — через И. Исключение по любому условию убирает узел." : "Достаточно совпадения с одним критерием. Ручное назначение имеет приоритет.")
+                Text(category == nil && labelName == nil ? "Включающие условия одного поля объединяются через ИЛИ, разные поля — через И. Исключение по любому условию убирает узел." : "Достаточно совпадения с одним критерием. Ручное назначение имеет приоритет.")
             }
             Section("Предпросмотр") {
                 if checking { ProgressView() }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
                 CS01Counts(rows: previewRows)
-                ForEach(previewRows.filter { row in category.map { $0.matches(row) } ?? !row.allowed }) { row in
+                ForEach(previewRows.filter { row in labelName.map { (row.labels ?? []).contains($0) } ?? (category.map { $0.matches(row) } ?? !row.allowed) }) { row in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(row.name).font(.subheadline)
                         Text(row.allowed ? "\(row.server):\(row.port)" : row.statusText).font(.caption).foregroundStyle(.secondary)
@@ -630,16 +650,17 @@ private struct CS01RulesView: View {
                 Button("Восстановить встроенные настройки") {
                     draft = category.map { CS01Store.defaults($0.rawValue, variables: variables) } ?? []
                     var copy = session.store
-                    if let category { copy.criteria.removeValue(forKey: category.rawValue) } else { copy.filters = [] }
+                    if let labelName { copy.criteria["label:" + labelName] = [] }
+                    else if let category { copy.criteria.removeValue(forKey: category.rawValue) } else { copy.filters = [] }
                     Task { if await session.apply(copy) { onChange() } }
                 }.disabled(saving || session.busy)
             }
         }
-        .navigationTitle(category?.title ?? "Фильтрация")
+        .navigationTitle(labelName ?? category?.title ?? "Фильтрация")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             guard !initialized else { return }
-            draft = category.map { session.store.criteria[$0.rawValue] ?? CS01Store.defaults($0.rawValue, variables: variables) } ?? session.store.filters
+            draft = labelName.map { session.store.criteria["label:" + $0] ?? [] } ?? (category.map { session.store.criteria[$0.rawValue] ?? CS01Store.defaults($0.rawValue, variables: variables) } ?? session.store.filters)
             previewRows = session.rows; initialized = true
         }
         .task(id: draft) {
@@ -712,6 +733,13 @@ private struct CS01NodeView: View {
                     if !row.white && !row.russia { Text("Base").font(.caption).foregroundStyle(.secondary) }
                     Button("Сбросить ручные назначения") { manual = CS01Override() }
                 }
+                Section("Пользовательские метки") {
+                    ForEach(session.store.criteria.keys.filter { $0.hasPrefix("label:") }.sorted(), id: \.self) { key in
+                        let label = String(key.dropFirst(6))
+                        Picker(label, selection: labelMode(label)) { Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no") }.pickerStyle(.segmented)
+                    }
+                    if let labels = row.labels, !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
+                }
                 Section("Технический паспорт") {
                     LabeledContentBackport("Протокол", value: row.protocolName.uppercased())
                     LabeledContentBackport("SNI", value: row.sni.isEmpty ? "—" : row.sni)
@@ -755,6 +783,14 @@ private struct CS01NodeView: View {
     }
     private func mode(_ key: WritableKeyPath<CS01Override, Bool?>) -> Binding<String> {
         Binding(get: { manual[keyPath: key].map { $0 ? "yes" : "no" } ?? "auto" }, set: { manual[keyPath: key] = $0 == "auto" ? nil : $0 == "yes" })
+    }
+    private func labelMode(_ label: String) -> Binding<String> {
+        Binding(get: { manual.labels.contains(label) ? "yes" : (manual.excludedLabels ?? []).contains(label) ? "no" : "auto" }, set: { value in
+            manual.labels.removeAll { $0 == label }
+            var excluded = manual.excludedLabels ?? []; excluded.removeAll { $0 == label }
+            if value == "yes" { manual.labels.append(label) } else if value == "no" { excluded.append(label) }
+            manual.excludedLabels = excluded
+        })
     }
     private func categoryMode(_ category: CS01Category) -> Binding<String> {
         Binding(get: { category.manual(manual).map { $0 ? "yes" : "no" } ?? "auto" }, set: { category.set($0 == "auto" ? nil : $0 == "yes", in: &manual) })
