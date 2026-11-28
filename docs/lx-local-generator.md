@@ -1,73 +1,18 @@
-# Local generator (iOS) — v1.4.48r5 migration
+# Local generator v2 — stage 1
+
+Pinned cloud source: yfvlconf `660b917f48d7b96cd029699e8d73a2091574a333`, version **2.0.0-alpha.61**.
+The deterministic compiler and option validator are copied from the pinned source; cloud authentication, cloud storage, profile HTTP handlers and server-side caches are not embedded. The deterministic source SHA-256 (trimmed trailing whitespace) is `df75f657a2c70c1a2834f0cac080c28b81e31f96b98f9a8381a94dd94d8ba21e`.
 
 ## Scope
 
-The iOS Settings → Local Generator panel provides an **isolated** in-app
-version of the user-provided Yandex Cloud Function generator v1.4.48r5.
-The original Yandex service, saved profile subscriptions, and active VPN
-connection are left intact.
+Settings → Local Generator is the isolated reserve for the cloud JSON generation endpoint. It does not use or rewrite Config Studio settings, or alter existing remote subscriptions. Input is the provider's HTTPS URL or pasted subscription/JSON node list. Native URLSession uses the alpha.61 Happ request first, falls back to sing-box-LX, and strips HWID on cross-origin redirects. The last successful exact-source subscription can be reused for up to 30 minutes. Settings and cached nodes are stored in private, protected, backup-excluded app storage. No server tokens or credentials are embedded.
 
-Inputs: a VLESS subscription source (direct HTTPS URL, SUB_URL variable or
-pasted text); all v1.4.48r5 KEY=VALUE environment variables; output variant
-personal/corporate/guest/NB/CD; core lx/upstream, iOS/Windows platform and
-log level. An optional authorized raw-node proxy is a separate HTTPS source.
+All applicable alpha.61 query flags and source environment inputs are exposed. `core=lx` is fixed; Windows is export-only. Supply the same provider URL, filtering variables and GEMINI_NODES as the cloud deployment for equivalent output. Cloud-only authentication and archive/storage settings are not client settings.
 
-Outputs: JSON preview, JSON file export, and Create Profile (iOS only).
-Create Profile validates via LibboxCheckConfig, writes a new local config
-file, adds a database Profile and sends profileUpdate. It NEVER changes
-selectedProfileID, starts or restarts the VPN, or replaces an existing
-subscription/profile.
+The compiler runs in an isolated network-disabled WebKit context. The output uses the same DNS, routes, SRS URLs, selectors, groups, chains, corporate OpenConnect, Tailscale and LocalDev opt-ins as the pinned source. It is independent of Yandex Cloud Functions, not independent of all Internet services: the provider and any remote SRS still need connectivity or usable existing caches. Local archive management and configurable node pools belong to later Config Studio stages.
 
-Generator runs from immutable bundled JavaScript in a non-persistent WebKit
-context with network-denying CSP. Native URLSession fetches the subscription.
-The source subscription and server tokens are not logged. Equivalent source
-nodes + variables + target reproduce the Yandex generator output.
-
-## Coexistence: friends' Yandex profiles
-
-**Keep the original Yandex Function ready-JSON endpoint.** Friends who
-cannot sign our unsigned IPA may still import standard sing-box compatible
-profiles in other installable clients. The existing API supports upstream
-profiles by omitting core=lx.
-
-Two distinct Yandex endpoint roles may coexist:
-1. Legacy ready-to-import JSON generator for friends and unmodified clients,
-   including its own pools, routing, DNS and selectors.
-2. Optional authorized raw-node proxy only for local generator connectivity
-   fallback; returns raw subscription nodes, no routing or pools.
-
-The raw proxy endpoint does NOT yet exist in the user's v1.4.48r5 Yandex
-Function. On direct download failure, the app can use the proxy if configured
-and if the function is later updated. The app sends a long secret via
-X-Subscription-Proxy-Key and does not pass the original source URL or token.
-The server itself must have its own configured subscription source.
+Generate JSON only, export, save a local profile, or explicitly generate and start. Local profiles are separate from existing cloud profiles. Before activation, the current Libbox validates the config, then the existing transactional selection/reload path is used. On failure the previous selection is restored and the previous tunnel configuration is restored where possible.
 
 ## Verification
 
-Source: uploaded `VPN_Config_v1.4.48r5_VERIFIED_YANDEX_DEPLOY(1).zip`.
-The bundled JavaScript contains the 13 exact r5 routing/DNS/profile modules
-and their immutable `base-template.json`, adapted to a synchronous,
-network-disabled CommonJS registry for WebKit. No live subscription or
-Yandex tokens are embedded.
-
-Verification in an independent Node VM:
-- Upstream r5 source tests: 18/18 PASS.
-- Bundled WebKit-compatible generator vs native r5 source: 20/20 JSON outputs
-  byte-identical across core (LX/stock), variant (corporate/personal/guest/NB/CD)
-  and platform (iOS/Windows), using synthetic nodes.
-- With 2 Gemini exits, Super A has 4 paths, VLESS uses
-  `bootstrap-direct-dns-group`, and Cloudflare/Google bootstrap-DoH
-  does not include a `detour`. `NET_FALLBACK=true` enables
-  `route.auto_detect_interface`.
-- Bundled uncompressed JS SHA-256:
-  `efde145e9068caf1b7f1aa095b5ac8d025aafb292045b5f196e3366d24490c6a`.
-
-These checks verify static and deterministic generator parity, **not**
-signed-device VPN connectivity. The Xcode simulator and on-device tests
-must still validate embedded WebKit execution, signing, startup and routing.
-
-## Security
-
-No remotely fetched executable JavaScript, no hardcoded subscription secrets,
-input data not logged, no silent changes to selected profile. The generator
-retains its original minimum 3-node requirement and rejects invalid outputs.
+`node scripts/test_local_generator_v2.mjs [path/to/pinned/yfvlconf/app/index.js]` compares the WebKit adapter against the original deterministic code with native Node crypto/IP/base64 functions and synthetic subscription fixtures. The optional cloud path confirms exact source identity. XCTest covers native WebKit, source headers, invalid flags and Libbox validation. A physical signed-device test is required to establish actual VPN connectivity.

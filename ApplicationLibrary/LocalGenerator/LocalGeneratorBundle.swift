@@ -31,7 +31,7 @@ function isIP(value){
  if(!value.includes(':'))return 0;
  let s=value;
  const zone=s.indexOf('%');
- if(zone>=0){if(!/^[0-9A-Za-z_.~:-]+$/.test(s.slice(zone+1)))return 0;s=s.slice(0,zone)}
+ if(zone>=0){if(!/^[0-9A-Za-z.:-]+$/.test(s.slice(zone+1)))return 0;s=s.slice(0,zone)}
  if(s.includes('.')){const i=s.lastIndexOf(':');if(!v4(s.slice(i+1)))return 0;s=s.slice(0,i+1)+'0:0'}
  if(s.includes('::')) {
   if(s.indexOf('::')!==s.lastIndexOf('::'))return 0;

@@ -107,6 +107,10 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         let input: [String: Any] = [
             "env": variables, "raw": subscription, "query": query,
         ]
+        let settingsData = try JSONSerialization.data(withJSONObject: ["env": variables, "query": query])
+        guard settingsData.count <= 120_000 else {
+            throw GeneratorError.invalidInput("Параметры генератора превышают лимит")
+        }
         let inputData = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
         let encoded = inputData.base64EncodedString()
         do {

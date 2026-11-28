@@ -1,145 +1,124 @@
 #if os(iOS)
 import Foundation
+import Libbox
 import XCTest
 @testable import ApplicationLibrary
 
 @MainActor
 final class LocalGeneratorEngineTests: XCTestCase {
     private let offlineNodes = """
-    {"outbounds":[
-      {"type":"vless","tag":"🇩🇪 Германия","server":"de.example.invalid","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","flow":"xtls-rprx-vision","tls":{"enabled":true,"server_name":"example.invalid","reality":{"enabled":true,"public_key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","short_id":"0123456789abcdef"}}},
-      {"type":"vless","tag":"🇨🇭 Gemini","server":"ch.example.invalid","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","flow":"xtls-rprx-vision","tls":{"enabled":true,"server_name":"example.invalid","reality":{"enabled":true,"public_key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","short_id":"0123456789abcdef"}}},
-      {"type":"vless","tag":"🇫🇷 Франция","server":"fr.example.invalid","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","flow":"xtls-rprx-vision","tls":{"enabled":true,"server_name":"example.invalid","reality":{"enabled":true,"public_key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA","short_id":"0123456789abcdef"}}}
-    ]}
+    [
+      {"type":"vless","tag":"Gemini Base","server":"base.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"base.example.net"}},
+      {"type":"vless","tag":"Gemini Second","server":"second.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"second.example.net"}},
+      {"type":"vless","tag":"Белый список exit","server":"white.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"white.example.net"}},
+      {"type":"vless","tag":"Россия transport","server":"ru.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"ru.example.net"}},
+      {"type":"vless","tag":"Россия transport 2","server":"ru2.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"ru2.example.net"}}
+    ]
     """
+    private let env = [
+        "EXCLUDED_NODE_NAME_PARTS": "Россия",
+        "WHITELIST_NODE_NAME_PARTS": "белый",
+        "RUSSIA_CHAIN_NODE_NAME_PARTS": "Россия",
+        "GEMINI_NODES": "Gemini",
+        "CORP_DNS_DYNAMIC": "true",
+    ]
 
-    func testEnvironmentInputAllowsEqualsInSubscriptionToken() throws {
+    func testEnvironmentParserStillAcceptsEqualsInTokens() throws {
         let values = try LocalGeneratorEngine.parseVariables(
-            "SUB_URL=https://example.invalid/sub?key=abcdef==\n" +
-            "# this is a comment\n" +
-            "CONNECT_TIMEOUT=2\n" +
-            "SELECTOR_INTERRUPT=false"
+            "SUB_URL=https://example.invalid/sub?key=abcdef==\n# comment\nGEMINI_NODES=Gemini"
         )
-        XCTAssertEqual(values["CONNECT_TIMEOUT"], "2")
         XCTAssertEqual(values["SUB_URL"], "https://example.invalid/sub?key=abcdef==")
-        XCTAssertEqual(values["SELECTOR_INTERRUPT"], "false")
-        XCTAssertThrowsError(try LocalGeneratorEngine.parseVariables("BAD KEY=not allowed"))
+        XCTAssertEqual(values["GEMINI_NODES"], "Gemini")
+        XCTAssertThrowsError(try LocalGeneratorEngine.parseVariables("BAD KEY=value"))
         XCTAssertThrowsError(try LocalGeneratorEngine.parseVariables("TEST=1\nTEST=2"))
     }
 
-    func testStreamingSubscriptionLimitRejectsBeforeAppendingExtraByte() throws {
+    func testStreamingLimit() throws {
         var data = Data()
         for byte in [UInt8(1), 2, 3] {
             try LocalGeneratorEngine.appendLimitedSubscriptionByte(byte, to: &data, limit: 3)
         }
-        XCTAssertEqual(data, Data([1, 2, 3]))
-        XCTAssertThrowsError(
-            try LocalGeneratorEngine.appendLimitedSubscriptionByte(4, to: &data, limit: 3)
-        )
-        // The fourth byte was not allocated into the accumulated buffer.
+        XCTAssertThrowsError(try LocalGeneratorEngine.appendLimitedSubscriptionByte(4, to: &data, limit: 3))
         XCTAssertEqual(data, Data([1, 2, 3]))
     }
 
-    func testBundledGeneratorZlibPayloadIsValidAndRunnable() throws {
-        // Isolate the compressed bundle from WKWebView lifecycle. Older
-        // versions passed the RFC 1950 zlib header to a raw DEFLATE decoder,
-        // so the JS loader failed before the generator could execute.
+    func testCurrentBundledCompiler() throws {
         let script = try LocalGeneratorBundle.javascript()
-        XCTAssertGreaterThan(script.utf8.count, 4_096)
+        XCTAssertTrue(script.contains("2.0.0-alpha.61"))
         XCTAssertTrue(script.contains("__localYcGenerator"))
-        // A second decode must produce identical source, not mutable state.
+        XCTAssertFalse(script.contains("storage.yandexcloud.net"))
+        XCTAssertFalse(script.contains("process.env.PERSONAL_TOKEN"))
+        XCTAssertFalse(script.contains("async function getProfile"))
         XCTAssertEqual(script, try LocalGeneratorBundle.javascript())
     }
 
-    func testBundledGeneratorContainsR6Modules() throws {
-        let script = try LocalGeneratorBundle.javascript()
-        XCTAssertTrue(script.contains("v1.4.48r6"))
-        XCTAssertTrue(script.contains("mskix-dns"))
-        XCTAssertTrue(script.contains("mskix-dns-backup"))
-        XCTAssertFalse(script.contains("karing-direct-dns"))
-        XCTAssertTrue(script.contains("bootstrap-direct-dns-group"))
-        XCTAssertTrue(script.contains("Gemini • Super • A"))
-        XCTAssertTrue(script.contains("__localYcGenerator"))
+    func testSourceHeaderParityAndNoInventedHWID() {
+        let defaults = LocalGeneratorEngine.sourceHeaders("happ", variables: [:])
+        XCTAssertEqual(defaults["User-Agent"], "Happ/6.4.0")
+        XCTAssertEqual(defaults["X-Device-Os"], "iOS")
+        XCTAssertEqual(defaults["X-Device-Locale"], "ru")
+        XCTAssertNil(defaults["X-Hwid"])
+        let supplied = LocalGeneratorEngine.sourceHeaders("happ", variables: [
+            "SUBSCRIPTION_HAPP_HWID": "synthetic-id",
+            "SUBSCRIPTION_HAPP_USER_AGENT": "Custom/1",
+            "SUBSCRIPTION_HAPP_DEVICE_MODEL": "bad\nheader",
+        ])
+        XCTAssertEqual(supplied["X-Hwid"], "synthetic-id")
+        XCTAssertEqual(supplied["User-Agent"], "Custom/1")
+        XCTAssertNil(supplied["X-Device-Model"])
+        let legacy = LocalGeneratorEngine.sourceHeaders("legacy", variables: ["SUBSCRIPTION_HAPP_HWID": "synthetic-id"])
+        XCTAssertEqual(legacy["User-Agent"], "sing-box-LX")
+        XCTAssertNil(legacy["X-Hwid"])
     }
 
-    func testR6TwoGeminiNodesAndBootstrapOnDevice() async throws {
-        // Two Gemini exits plus one normal node must create four members:
-        // two direct paths and two chains. No external subscription is fetched.
-        let nodes = offlineNodes.replacingOccurrences(
-            of: "🇫🇷 Франция", with: "🇦🇹 Gemini"
-        )
-        let result = try await LocalGeneratorEngine().generate(
-            variables: [
-                "GEMINI_NODES": "Gemini",
-                "NET_FALLBACK": "true",
-                "CONNECT_TIMEOUT": "2",
-                "SELECTOR_INTERRUPT": "false",
-                "TEST_INTERVAL": "5",
-            ],
-            subscription: nodes,
-            variant: "personal",
-            core: "lx",
-            platform: "ios",
-            log: "info"
-        )
-        let json = try XCTUnwrap(result.json)
-        let root = try XCTUnwrap(JSONSerialization.jsonObject(
-            with: Data(json.utf8)
-        ) as? [String: Any])
-        let route = try XCTUnwrap(root["route"] as? [String: Any])
-        XCTAssertEqual(route["auto_detect_interface"] as? Bool, true)
-        let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
-        let superA = try XCTUnwrap(outbounds.first {
-            ($0["tag"] as? String) == "Gemini • Super • A"
-        })
-        let members = try XCTUnwrap(superA["outbounds"] as? [String])
-        XCTAssertEqual(members.count, 4)
-        XCTAssertEqual(Set(members).count, 4)
-        XCTAssertEqual(members.filter { $0.hasPrefix("C • ") }.count, 2)
-        XCTAssertTrue(outbounds.filter { ($0["type"] as? String) == "vless" }.allSatisfy {
-            ($0["domain_resolver"] as? String) == "bootstrap-direct-dns-group"
-        })
-        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
-        let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
-        for tag in ["bootstrap-cloudflare-doh", "bootstrap-google-doh"] {
-            let server = try XCTUnwrap(servers.first { ($0["tag"] as? String) == tag })
-            XCTAssertNil(server["detour"], "DoH bootstrap detour must not be emitted for LX")
-        }
-        XCTAssertTrue(servers.contains { ($0["tag"] as? String) == "mskix-dns" })
-        XCTAssertTrue(servers.contains { ($0["tag"] as? String) == "mskix-dns-backup" })
-        XCTAssertFalse(servers.contains { ($0["tag"] as? String) == "karing-direct-dns" })
-    }
-
-    func testBundledGeneratorBuildsRealJSONOfflineWithoutYandex() async throws {
+    func testOfflineDefaultAndCombinedIOSProfile() async throws {
         let engine = LocalGeneratorEngine()
-        let generated = try await engine.generate(
-            variables: [
-                "GEMINI_NODES": "Gemini",
-                "CONNECT_TIMEOUT": "2",
-                "SELECTOR_INTERRUPT": "false",
-                "TEST_INTERVAL": "5",
-            ],
-            subscription: offlineNodes,
-            variant: "personal",
-            core: "lx",
-            platform: "ios",
-            log: "info"
-        )
-        XCTAssertTrue(generated.ok)
-        let json = try XCTUnwrap(generated.json)
-        let root = try XCTUnwrap(JSONSerialization.jsonObject(
-            with: Data(json.utf8)
-        ) as? [String: Any])
-        let out = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
-        XCTAssertTrue(out.contains { ($0["tag"] as? String) == "Стратегия" })
-        XCTAssertTrue(out.contains { ($0["tag"] as? String) == "Gemini+" })
+        let plain = try await engine.generate(variables: env, subscription: offlineNodes, query: [:])
+        let json = try XCTUnwrap(plain.json)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         XCTAssertEqual(route["final"] as? String, "Стратегия")
-        XCTAssertFalse((root["endpoints"] as? [[String: Any]] ?? []).contains {
-            ($0["tag"] as? String) == "corporate-vpn"
-        })
-        // Creating a profile is a distinct, explicit user action.
-        // This test intentionally does not write to ProfileManager.
+        XCTAssertNil(root["endpoints"])
+        let combined = try await engine.generate(variables: env, subscription: offlineNodes, query: [
+            "white":"false", "gmode":"true", "gemini_dns":"true", "ruchain":"true",
+            "corp":"true", "corp_demo":"true", "tail":"true", "localdev":"true",
+            "ip_race":"true", "sniff_guard":"true", "int":"true", "tol":"300",
+        ])
+        let combinedJSON = try XCTUnwrap(combined.json)
+        let full = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(combinedJSON.utf8)) as? [String: Any])
+        let endpoints = try XCTUnwrap(full["endpoints"] as? [[String: Any]])
+        XCTAssertEqual(endpoints.compactMap { $0["tag"] as? String }, ["corporate-vpn", "cd-vpn", "tailscale"])
+        let outbounds = try XCTUnwrap(full["outbounds"] as? [[String: Any]])
+        XCTAssertTrue(outbounds.contains { ($0["tag"] as? String) == "Gemini" })
+        XCTAssertTrue(outbounds.contains { ($0["tag"] as? String) == "Ru 🔗 Авто" })
+        let inbounds = try XCTUnwrap(full["inbounds"] as? [[String: Any]])
+        XCTAssertEqual(inbounds.first?["loopback_address"] as? [String], ["10.7.0.1"])
+        XCTAssertEqual(combined.sourceNodeCount, 5)
+        var error: NSError?
+        LibboxCheckConfig(combinedJSON, &error)
+        XCTAssertNil(error, "The current bundled Libbox must accept the local output")
+    }
+
+    func testBase64URIAndValidation() async throws {
+        let links = [
+            "vless://11111111-1111-4111-8111-111111111111@base.example.net:443?security=tls&sni=base.example.net#Base",
+            "vless://11111111-1111-4111-8111-111111111111@white.example.net:443?security=tls&sni=white.example.net#White",
+        ].joined(separator: "\n")
+        let engine = LocalGeneratorEngine()
+        let plain = try await engine.generate(variables: [:], subscription: links, query: [:])
+        let base64 = try await engine.generate(variables: [:], subscription: Data(links.utf8).base64EncodedString(), query: [:])
+        XCTAssertEqual(plain.json, base64.json)
+        for query in [
+            ["localdev":"true","platform":"windows"], ["gemini_dns":"true"],
+            ["tol":"0"], ["white":"yes"], ["core":"upstream"], ["unknown":"true"],
+        ] {
+            do {
+                _ = try await engine.generate(variables: env, subscription: offlineNodes, query: query)
+                XCTFail("Invalid query was accepted")
+            } catch let error as LocalGeneratorEngine.GeneratorError {
+                if case .generation = error {} else { XCTFail("Unexpected error: \(error)") }
+            }
+        }
     }
 }
 #endif
