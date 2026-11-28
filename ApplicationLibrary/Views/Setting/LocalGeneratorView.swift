@@ -230,7 +230,7 @@ public struct LocalGeneratorView: View {
                 Button {
                     Task { await createProfile(start: false) }
                 } label: {
-                    Label("Создать профиль без запуска", systemImage: "plus.rectangle.on.folder")
+                    Label("Создать / обновить профиль", systemImage: "plus.rectangle.on.folder")
                 }
                 .disabled(!isCurrentResult || busy || windows)
             }
@@ -376,7 +376,16 @@ public struct LocalGeneratorView: View {
             guard inputSignature == signature else {
                 throw LocalGeneratorEngine.GeneratorError.invalidInput("Параметры изменились во время проверки.")
             }
-            let uniqueName = try await ProfileManager.uniqueName(name)
+            let existing = try await ProfileManager.get(by: name)
+            if let existing {
+                guard Self.isGeneratorOwnedProfile(existing) else {
+                    throw LocalGeneratorEngine.GeneratorError.invalidInput("Профиль с таким именем уже существует и не создан локальным генератором. Выберите другое имя.")
+                }
+                try await replaceGeneratedProfile(existing, json: json, start: start)
+                environments.profileUpdate.send()
+                alert = AlertState(title: "Профиль обновлён", message: "«\(name)» обновлён без создания копии.")
+                return
+            }
             let filename = "config_local_\(UUID().uuidString).json"
             let relativePath = "configs/\(filename)"
             let directory = FilePath.sharedDirectory.appendingPathComponent("configs", isDirectory: true)
@@ -385,7 +394,7 @@ public struct LocalGeneratorView: View {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 try json.write(to: configFile, atomically: true, encoding: .utf8)
             }
-            let profile = Profile(name: uniqueName, type: .local, path: relativePath, autoUpdate: false)
+            let profile = Profile(name: name, type: .local, path: relativePath, autoUpdate: false, lastUpdated: Date())
             do {
                 try await ProfileManager.create(profile)
             } catch {
@@ -395,18 +404,60 @@ public struct LocalGeneratorView: View {
             defer { environments.profileUpdate.send() }
             if start {
                 try await activate(profile)
-                alert = AlertState(title: "VPN запущен", message: "«\(uniqueName)» — локальный профиль. Яндекс Функция не использовалась.")
+                alert = AlertState(title: "VPN запущен", message: "«\(name)» — локальный профиль. Яндекс Функция не использовалась.")
             } else {
-                alert = AlertState(title: "Профиль создан", message: "«\(uniqueName)» добавлен в список. Текущий VPN не изменён.")
+                alert = AlertState(title: "Профиль создан", message: "«\(name)» добавлен в список. Текущий VPN не изменён.")
             }
         } catch {
             alert = AlertState(title: start ? "Запуск локального VPN" : "Создать профиль", message: error.localizedDescription)
         }
     }
 
+    /// Recognise existing b55 profiles by the dedicated generator path, never
+    /// overwrite an imported local, iCloud or remote profile by name alone.
+    static func isGeneratorOwnedProfile(_ profile: Profile) -> Bool {
+        guard profile.type == .local, profile.id != nil,
+              profile.path.hasPrefix("configs/config_local_"),
+              profile.path.hasSuffix(".json") else { return false }
+        let identifier = profile.path.dropFirst("configs/config_local_".count).dropLast(".json".count)
+        return UUID(uuidString: String(identifier)) != nil
+    }
+
+    private func replaceGeneratedProfile(_ profile: Profile, json: String, start: Bool) async throws {
+        let configFile = FilePath.sharedDirectory.appendingPathComponent(profile.path)
+        let oldData = try await BlockingIO.run { try Data(contentsOf: configFile) }
+        let selected = await SharedPreferences.selectedProfileID.get() == profile.mustID
+        let connected = environments.extensionProfile?.status == .connected
+        if selected && environments.extensionProfile?.isTransitioning == true {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Дождитесь завершения переключения VPN.")
+        }
+        let oldUpdated = profile.lastUpdated
+        let restore: () async throws -> Void = {
+            try await BlockingIO.run { try oldData.write(to: configFile, options: .atomic) }
+        }
+        do {
+            try await BlockingIO.run { try Data(json.utf8).write(to: configFile, options: .atomic) }
+            profile.lastUpdated = Date()
+            try await ProfileManager.update(profile)
+            if start || (selected && connected) {
+                try await activate(profile, restoreConfigOnFailure: restore)
+            }
+        } catch {
+            let originalError = error
+            do {
+                try await restore()
+                profile.lastUpdated = oldUpdated
+                try await ProfileManager.update(profile)
+            } catch {
+                throw LocalGeneratorEngine.GeneratorError.generation("PROFILE_UPDATE_ROLLBACK_FAILED")
+            }
+            throw originalError
+        }
+    }
+
     /// Reuse the established transactional selection/reload behavior. The
     /// previous profile stays in the database and is restored on failure.
-    private func activate(_ profile: Profile) async throws {
+    private func activate(_ profile: Profile, restoreConfigOnFailure: (() async throws -> Void)? = nil) async throws {
         guard let id = profile.id, environments.remoteServer == nil else {
             throw LocalGeneratorEngine.GeneratorError.invalidInput("Локальный запуск недоступен в режиме удалённого управления.")
         }
@@ -437,6 +488,15 @@ public struct LocalGeneratorView: View {
             environments.selectedProfileUpdate.send()
         } catch {
             await SharedPreferences.selectedProfileID.set(previous)
+            // Restore bytes before reloading the previously selected profile,
+            // including when previous == id (in-place refresh).
+            if let restoreConfigOnFailure {
+                do { try await restoreConfigOnFailure() }
+                catch {
+                    environments.selectedProfileUpdate.send()
+                    throw LocalGeneratorEngine.GeneratorError.generation("PROFILE_UPDATE_ROLLBACK_FAILED")
+                }
+            }
             if previous >= 0 {
                 do {
                     if tunnel.status == .connected {
