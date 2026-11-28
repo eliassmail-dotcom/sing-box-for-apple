@@ -398,6 +398,32 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         throw sourceError
     }
 
+    // A pasted source has a UUID like a network source; edits are new
+    // snapshots of that source, and an invalid edit never replaces it.
+    func loadPasted(_ input: String, sourceID: UUID, variables: [String:String], query: [String:String], refresh: Bool) async throws -> GeneratedSubscription {
+        let file = try Self.privateStorageURL("snapshot-\(sourceID.uuidString).json")
+        let previous = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(CachedSubscription.self, from: $0) }
+        let key = SHA256.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
+        if !refresh, let previous {
+            let result = try await execute(variables: variables, subscription: previous.body, query: query, preview: true)
+            return GeneratedSubscription(result: result, origin: "Последняя принятая подписка", sourceBody: previous.body, savedAt: previous.savedAt, stale: previous.key != key)
+        }
+        do {
+            let result = try await execute(variables: variables, subscription: input, query: query, preview: true)
+            guard (result.catalog ?? []).contains(where: { $0.technicallySupported && $0.protocolName == "vless" && $0.server != "0.0.0.0" }) else {
+                throw GeneratorError.generation("SUBSCRIPTION_NO_USABLE_NODES")
+            }
+            let date = previous?.key == key ? previous!.savedAt : Date()
+            try JSONEncoder().encode(CachedSubscription(key: key, savedAt: date, body: input)).write(to: file, options: [.atomic,.completeFileProtection])
+            return GeneratedSubscription(result: result, origin: "Вставленный текст", sourceBody: input, savedAt: date, stale: false)
+        } catch {
+            try Task.checkCancellation()
+            guard let previous else { throw error }
+            let result = try await execute(variables: variables, subscription: previous.body, query: query, preview: true)
+            return GeneratedSubscription(result: result, origin: "Последняя принятая подписка", sourceBody: previous.body, savedAt: previous.savedAt, stale: true)
+        }
+    }
+
     /// This intentionally does not expose the URL or any response body to
     /// analytics, crash reports, console messages, or UIAlert errors.
     private static func fetchSubscription(
