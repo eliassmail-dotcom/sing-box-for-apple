@@ -319,7 +319,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 if preview, !(generated.catalog ?? []).contains(where: { $0.protocolName == "vless" && $0.reason != "unsupported_node" && $0.server != "0.0.0.0" }) { throw GeneratorError.generation("SUBSCRIPTION_NO_USABLE_NODES") }
                 let savedAt = Date()
                 // Never replace a good source with an invalid/partial response.
-                if let cacheURL = try? Self.privateStorageURL("source.json"),
+                if let cacheURL = try? Self.privateStorageURL(preview ? "source-\(key).json" : "source.json"),
                    let cache = try? JSONEncoder().encode(CachedSubscription(key: key, savedAt: savedAt, body: body)) {
                     try? cache.write(to: cacheURL, options: [.atomic, .completeFileProtection])
                 }
@@ -333,7 +333,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 if error is URLError { break }
             }
         }
-        if let cacheURL = try? Self.privateStorageURL("source.json"),
+        if let cacheURL = try? Self.privateStorageURL(preview ? "source-\(key).json" : "source.json"),
            let size = (try? cacheURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
            size <= 5 * 1024 * 1024,
            let data = try? Data(contentsOf: cacheURL),
