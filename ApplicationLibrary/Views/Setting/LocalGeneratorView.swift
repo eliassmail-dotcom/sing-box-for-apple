@@ -53,6 +53,14 @@ public struct LocalGeneratorView: View {
                 routingSection
                 transportSection
                 advancedSection
+                if page == .settings {
+                    Section {
+                        Button("Сохранить параметры") {
+                            do { try saveSettings(); alert = AlertState(title:"Параметры",message:"Сохранено.") }
+                            catch { alert = AlertState(title:"Параметры",message:"Не удалось сохранить параметры.") }
+                        }.disabled(!settingsLoaded)
+                    }
+                }
             }
             if page != .settings { actionsSection; resultSection }
         }
@@ -60,6 +68,9 @@ public struct LocalGeneratorView: View {
         .navigationBarTitleDisplayMode(.inline)
         .alert($alert)
         .onAppear { restoreSettings() }
+        .onChange(of: query) { _ in if settingsLoaded && page != .generation { try? saveSettings() } }
+        .onChange(of: variables) { _ in if settingsLoaded && page != .generation { try? saveSettings() } }
+        .onChange(of: profileName) { _ in if settingsLoaded && page != .generation { try? saveSettings() } }
         .onDisappear { if settingsLoaded { try? saveSettings() } }
     }
 
@@ -327,6 +338,9 @@ public struct LocalGeneratorView: View {
                 .appendingPathComponent("sing-box-local-\(UUID().uuidString).json")
             try data.write(to: url, options: [.atomic, .completeFileProtection])
             if let graph = generated.catalog {
+                var store = try CS01Store.load(sourceKey)
+                store.updatePassports(graph)
+                try store.save(sourceKey)
                 try CS01GraphEvidence(signature: evidenceSignature, generatedAt: Date(), coreValidated: validated, rows: graph).save(sourceID: sourceID)
             }
             resultJSON = json
