@@ -1,0 +1,88 @@
+#if os(iOS)
+import Foundation
+import Libbox
+import XCTest
+@testable import ApplicationLibrary
+
+@MainActor
+final class CS01CatalogTests: XCTestCase {
+    private let source = """
+    [
+      {"type":"vless","tag":"Gemini Base","server":"base.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"base.example.net"}},
+      {"type":"vless","tag":"Gemini Other","server":"other.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"other.example.net"}},
+      {"type":"vless","tag":"White","server":"white.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"white.example.net"}},
+      {"type":"vless","tag":"Россия One","server":"ru.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"ru.example.net"}},
+      {"type":"vless","tag":"Россия Two","server":"ru2.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"server_name":"ru2.example.net"}}
+    ]
+    """
+    private let env = ["GEMINI_NODES": "Gemini", "WHITELIST_NODE_NAME_PARTS": "White", "EXCLUDED_NODE_NAME_PARTS": "Россия", "RUSSIA_CHAIN_NODE_NAME_PARTS": "Россия"]
+    private let query = ["gmode": "true", "ruchain": "true", "corp": "true", "corp_demo": "true"]
+
+    func testSharedPreviewAndGeneratedGraph() async throws {
+        let engine = LocalGeneratorEngine()
+        let result = try await engine.execute(variables: env, subscription: source, query: query, preview: true)
+        let rows = try XCTUnwrap(result.catalog)
+        XCTAssertEqual(rows.count, 5)
+        let row = try XCTUnwrap(rows.first { $0.server == "base.example.net" })
+        let ru = try XCTUnwrap(rows.first { $0.server == "ru.example.net" })
+        let white = try XCTUnwrap(rows.first { $0.server == "white.example.net" })
+        var policy = CS01Policy()
+        policy.overrides[row.id] = CS01Override(enabled: false)
+        policy.overrides[ru.id] = CS01Override(enabled: false)
+        policy.overrides[white.id] = CS01Override(white: false, gemini: true)
+        let filtered = try await engine.execute(variables: env, subscription: source, query: query, policy: policy, preview: true)
+        XCTAssertFalse(try XCTUnwrap(filtered.catalog?.first { $0.id == row.id }).available)
+        let generated = try await engine.execute(variables: env, subscription: source, query: query, policy: policy)
+        let json = try XCTUnwrap(generated.json)
+        XCTAssertFalse(json.contains("base.example.net"))
+        XCTAssertFalse(json.contains("ru.example.net"))
+        XCTAssertTrue(json.contains("white.example.net"))
+        var error: NSError?
+        LibboxCheckConfig(json, &error)
+        XCTAssertNil(error)
+    }
+
+    func testIdentityArchiveAndPersistence() async throws {
+        let engine = LocalGeneratorEngine()
+        let first = try await engine.execute(variables: env, subscription: source, query: query, preview: true)
+        let rows = try XCTUnwrap(first.catalog)
+        var store = CS01Store()
+        let t0 = Date(timeIntervalSince1970: 100)
+        let t1 = Date(timeIntervalSince1970: 200)
+        let t2 = Date(timeIntervalSince1970: 300)
+        XCTAssertEqual(store.reconcile(rows, at: t0).added, 5)
+        let row = rows[0]
+        let stable = try XCTUnwrap(store.record(row)?.id)
+        store.setManual(CS01Override(enabled: false, gemini: true), for: row)
+        XCTAssertEqual(store.reconcile(Array(rows.dropFirst()), at: t1).missing, 1)
+        XCTAssertEqual(store.records.first { $0.id == stable }?.missingSince, t1)
+        let renewed = try await engine.execute(variables: env, subscription: source.replacingOccurrences(of: "Gemini Base", with: "Renamed"), query: query, preview: true)
+        let renewedRows = try XCTUnwrap(renewed.catalog)
+        XCTAssertEqual(store.reconcile(renewedRows, at: t2).returned, 1)
+        let renamed = try XCTUnwrap(renewedRows.first { $0.server == row.server })
+        let record = try XCTUnwrap(store.record(renamed))
+        XCTAssertEqual(record.id, stable)
+        XCTAssertEqual(record.firstSeenAt, t0)
+        XCTAssertEqual(record.lastReappearedAt, t2)
+        XCTAssertEqual(record.manual.enabled, false)
+        let roundtrip = try JSONDecoder().decode(CS01Store.self, from: JSONEncoder().encode(store))
+        XCTAssertEqual(roundtrip.record(renamed)?.manual.gemini, true)
+        XCTAssertEqual(roundtrip.policy.overrides[renamed.id]?.enabled, false)
+        XCTAssertEqual(roundtrip.policySignature, store.policySignature)
+    }
+
+    func testInvalidPolicyDoesNotProduceJSON() async throws {
+        let engine = LocalGeneratorEngine()
+        var policy = CS01Policy()
+        policy.filters = [CS01Rule(field: "name", action: "exclude", match: "regex", value: "[")]
+        do {
+            _ = try await engine.execute(variables: env, subscription: source, query: query, policy: policy, preview: true)
+            XCTFail("Invalid regex accepted")
+        } catch let failure as LocalGeneratorEngine.GeneratorError {
+            if case .generation(let code) = failure { XCTAssertEqual(code, "CS01_INVALID_REGEX") }
+            else { XCTFail("Unexpected error") }
+        }
+        XCTAssertTrue((try await engine.execute(variables: env, subscription: source, query: query)).ok)
+    }
+}
+#endif
