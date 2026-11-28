@@ -929,7 +929,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
     const normalized = source.type === 'vless'
       ? cleanVlessNode(source, index + 1, extended)
       : cleanArchiveTrojanNode(source, index + 1);
-    const record={...meta,node:normalized||source,legacy:false};
+    const record={...meta,node:normalized||source,legacy:false,profileTitle};
     if(catalog) catalog.push(record);
     if (!normalized) continue;
     // Fingerprint includes normalized transport, TLS/REALITY, SNI,
@@ -1154,7 +1154,7 @@ function csPrepare(raw,env,options,policy={}) {
   const counts=new Map(), same=new Map(), seq=new Map();
   for(const r of records){
     const n=r.normalized||r.node||{};r.fingerprint=csFingerprint(r);
-    r.fullKey=r.fingerprint+':'+sha256(String(r.sourceTag||n.tag||''));
+    r.fullKey=r.fingerprint+':'+sha256(JSON.stringify([r.sourceTag||n.tag||'',r.profileTitle||'']));
     counts.set(r.fingerprint,(counts.get(r.fingerprint)||0)+1);same.set(r.fullKey,(same.get(r.fullKey)||0)+1);
   }
   let rawHash;
@@ -1178,6 +1178,7 @@ function csPrepare(raw,env,options,policy={}) {
     else if(!r.legacy&&o.enabled!==true)reason=r.reason||'unsupported_node';
     else if(options.noXhttp&&transport==='xhttp')reason='no_xhttp';
     else if(o.enabled===false)reason='manual_exclusion';
+    else if(o.enabled!==true&&Object.hasOwn(criteria,'exclude')&&E(name))reason='exclude_filter';
     else if(o.enabled!==true){
       const include=tests.filter(t=>t.action==='include'), exclude=tests.filter(t=>t.action==='exclude');
       // OR within each field, AND across different fields.
@@ -1187,9 +1188,9 @@ function csPrepare(raw,env,options,policy={}) {
     if(!reason){
       if(w&&options.white===false)mainReason='white_disabled';
       else if(active&&ru&&!actualRussia)mainReason='russia_transport_only';
-      else if(o.enabled!==true&&!actualRussia&&E(name)&&!(active&&o.russia===false))mainReason='built_in_name';
+      else if(o.enabled!==true&&!actualRussia&&!Object.hasOwn(criteria,'exclude')&&E(name)&&!(active&&o.russia===false&&auto.russia&&!nameMatches(name,autoE.filter(p=>!autoR.includes(p)))))mainReason='built_in_name';
       else if(o.enabled!==true&&nameMatches(name,HARD_SERVICE_MARKERS.filter(p=>!['список','списки'].includes(p))))mainReason='service_marker';
-      else if(o.enabled!==true&&!w&&nameMatches(name,['список','списки']))mainReason='service_marker';
+      else if(o.enabled!==true&&!w&&!(active&&o.white===false&&auto.white)&&nameMatches(name,['список','списки']))mainReason='service_marker';
       if(!mainReason&&options.dedup===true&&o.enabled!==true){
         const family=name.replace(/ #\d+$/,'').toLocaleLowerCase('ru-RU');
         const key=JSON.stringify([family,actualRussia,w,options.gmode===true&&(active?g:nameMatches(name,autoG)),createArchiveFingerprint({...n,sourceFinalMask:n.sourceFinalMask,sourceFinalMaskExt:n.sourceFinalMaskExt})]);
