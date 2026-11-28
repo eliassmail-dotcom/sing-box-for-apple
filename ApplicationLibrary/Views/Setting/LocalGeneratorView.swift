@@ -11,6 +11,7 @@ import NetworkExtension
 @MainActor
 public struct LocalGeneratorView: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
+    @State private var sourceID = UUID()
     @State private var subscriptionURL = ""
     @State private var pastedSubscription = ""
     @State private var query: [String: String] = ["white": "true"]
@@ -33,15 +34,10 @@ public struct LocalGeneratorView: View {
 
     private let engine = LocalGeneratorEngine()
 
-    private struct SavedSettings: Codable {
-        let subscriptionURL: String
-        let query: [String: String]
-        let variables: [String: String]
-        let profileName: String
-        let pastedSubscription: String?
-    }
-
-    public init() {}
+    enum Page { case settings, generation, both }
+    private let page: Page
+    public init() { page = .both }
+    init(page: Page) { self.page = page }
 
     private var windows: Bool { query["platform"] == "windows" }
     private var busy: Bool { isGenerating || isCreating }
@@ -53,41 +49,18 @@ public struct LocalGeneratorView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            sourceSection
-            routingSection
-            transportSection
-            advancedSection
-            actionsSection
-            resultSection
+            if page != .generation {
+                routingSection
+                transportSection
+                advancedSection
+            }
+            if page != .settings { actionsSection; resultSection }
         }
-        .navigationTitle("Локальный генератор")
+        .navigationTitle(page == .settings ? "Параметры генератора" : "Формирование конфигурации")
         .navigationBarTitleDisplayMode(.inline)
         .alert($alert)
         .onAppear { restoreSettings() }
         .onDisappear { if settingsLoaded { try? saveSettings() } }
-    }
-
-    private var sourceSection: some View {
-        Section("Исходная подписка") {
-            NavigationLink {
-                CS01SubscriptionView(url: $subscriptionURL, pasted: $pastedSubscription, variables: variables, query: query) {
-                    policyRevision += 1
-                    try? saveSettings()
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Управление подпиской", systemImage: "list.bullet.rectangle")
-                    Text(subscriptionURL.isEmpty && pastedSubscription.isEmpty ? "URL, каталог, фильтры и классификация" : "CS-01 · каталог и пользовательская политика")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }.disabled(busy)
-            Picker("Формат запроса", selection: environmentBinding("SUBSCRIPTION_CLIENT", fallback: "happ")) {
-                Text("Happ → sing-box-LX").tag("happ")
-                Text("sing-box-LX").tag("legacy")
-            }
-            Text("При ошибке обновления последний успешный каталог сохраняется локально. Яндекс не используется.")
-                .font(.footnote).foregroundStyle(.secondary)
-        }
     }
 
     private var routingSection: some View {
@@ -157,16 +130,6 @@ public struct LocalGeneratorView: View {
             }
             flag("diag_log", "Диагностические логи")
             flag("diag_uk_ips", "Тест IP Великобритании")
-            DisclosureGroup("Параметры Happ") {
-                variableField("SUBSCRIPTION_HAPP_USER_AGENT", "User-Agent")
-                variableField("SUBSCRIPTION_HAPP_LOCALE", "Locale")
-                labeledField("HWID (если используется)") {
-                    SecureField("Не задан", text: environmentBinding("SUBSCRIPTION_HAPP_HWID"))
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                }
-                variableField("SUBSCRIPTION_HAPP_OS_VERSION", "Версия ОС")
-                variableField("SUBSCRIPTION_HAPP_DEVICE_MODEL", "Модель устройства")
-            }
             labeledField("Название локального профиля") {
                 TextField("Локальный VPN", text: $profileName)
             }
@@ -278,29 +241,33 @@ public struct LocalGeneratorView: View {
 
     private func restoreSettings() {
         guard !settingsLoaded else { return }
-        settingsLoaded = true
-        guard let url = try? LocalGeneratorEngine.privateStorageURL("settings.json"),
-              let data = try? Data(contentsOf: url),
-              let saved = try? JSONDecoder().decode(SavedSettings.self, from: data) else { return }
-        subscriptionURL = saved.subscriptionURL
-        pastedSubscription = saved.pastedSubscription ?? ""
-        query = saved.query
-        variables = saved.variables
-        profileName = saved.profileName
+        do {
+            let saved = try CS01Settings.load()
+            sourceID = saved.sourceID
+            subscriptionURL = saved.subscriptionURL
+            pastedSubscription = saved.pastedSubscription ?? ""
+            query = saved.query
+            variables = saved.variables
+            profileName = saved.profileName
+            settingsLoaded = true
+        } catch {
+            alert = AlertState(title: "Настройки", message: "Не удалось прочитать сохранённые параметры.")
+        }
     }
 
     private func saveSettings() throws {
-        let url = try LocalGeneratorEngine.privateStorageURL("settings.json")
-        let settings = SavedSettings(subscriptionURL: subscriptionURL, query: query, variables: variables, profileName: profileName, pastedSubscription: pastedSubscription.isEmpty ? nil : pastedSubscription)
-        let data = try JSONEncoder().encode(settings)
-        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        var saved = try CS01Settings.load()
+        guard saved.sourceID == sourceID else { throw LocalGeneratorEngine.GeneratorError.generation("SOURCE_CHANGED") }
+        saved.query = query
+        saved.variables = variables
+        saved.profileName = profileName
+        try saved.save()
     }
 
     private var signature: Data {
-        let key = try? CS01Store.sourceKey(url: subscriptionURL, pasted: pastedSubscription, variables: variables)
-        let policy = key.flatMap { try? CS01Store.load($0).policySignature } ?? ""
+        let policy = (try? CS01Store.load(sourceID.uuidString).policySignature) ?? ""
         return (try? JSONSerialization.data(withJSONObject: [
-            "url": subscriptionURL, "pasted": pastedSubscription,
+            "sourceID": sourceID.uuidString, "url": subscriptionURL, "pasted": pastedSubscription,
             "query": query, "variables": variables, "policy": policy, "revision": policyRevision,
         ], options: [.sortedKeys])) ?? Data()
     }
@@ -310,7 +277,7 @@ public struct LocalGeneratorView: View {
     }
 
     private func generate() async -> Bool {
-        guard !busy else { return false }
+        guard !busy, settingsLoaded else { return false }
         isGenerating = true
         resultJSON = ""
         resultSignature = nil
@@ -324,7 +291,7 @@ public struct LocalGeneratorView: View {
             let source = pastedSubscription.trimmingCharacters(in: .whitespacesAndNewlines)
             let generated: LocalGeneratorEngine.Result
             let origin: String
-            let sourceKey = try CS01Store.sourceKey(url: subscriptionURL, pasted: source, variables: env)
+            let sourceKey = sourceID.uuidString
             if CS01Store.exists(sourceKey) {
                 var store = try CS01Store.load(sourceKey)
                 let raw: String, baseline: LocalGeneratorEngine.Result, date: Date
@@ -336,7 +303,7 @@ public struct LocalGeneratorView: View {
                 } else {
                     // Reuse the catalog the user reviewed. Explicit refresh is
                     // performed in the subscription editor, not during generation.
-                    let loaded = try await engine.loadSource(subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines), variables: env, query: options, preview: true, storedOnly: true)
+                    let loaded = try await engine.loadSource(subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines), variables: env, query: options, preview: true, storedOnly: true, sourceID: sourceID)
                     raw = loaded.sourceBody; baseline = loaded.result; date = loaded.savedAt
                     origin = "\(loaded.origin) · \(date.formatted(date: .abbreviated, time: .shortened))"
                 }
@@ -344,16 +311,8 @@ public struct LocalGeneratorView: View {
                 _ = store.reconcile(rows, at: date)
                 try store.save(sourceKey)
                 generated = try await engine.execute(variables: env, subscription: raw, query: options, policy: store.policy)
-            } else if !source.isEmpty {
-                generated = try await engine.generate(variables: env, subscription: source, query: options)
-                origin = "Вставленный текст"
             } else {
-                let loaded = try await engine.generateFromURL(
-                    subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                    variables: env, query: options
-                )
-                generated = loaded.result
-                origin = loaded.origin
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("Сначала обновите источник в Config Studio.")
             }
             guard let json = generated.json, let data = json.data(using: .utf8),
                   (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
