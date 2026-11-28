@@ -4,29 +4,27 @@ import SwiftUI
 #if os(iOS)
 import Libbox
 import Library
+import NetworkExtension
 
-/// Isolated migration tool. It generates and imports a new local profile but
-/// NEVER changes the current active profile, VPN session or remote subscription.
+/// Isolated reserve for the current Yandex profile compiler.
+/// No Config Studio editor or remote subscription is mutated.
 @MainActor
 public struct LocalGeneratorView: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
-
-    @State private var variables = ""
     @State private var subscriptionURL = ""
     @State private var pastedSubscription = ""
-    @State private var fallbackEnabled = false
-    @State private var proxyURL = ""
-    @State private var proxyToken = ""
-    @State private var variant = "personal"
-    @State private var core = "lx"
-    @State private var platform = "ios"
-    @State private var logLevel = "info"
+    @State private var query: [String: String] = ["white": "true"]
+    @State private var variables: [String: String] = [
+        "EXCLUDED_NODE_NAME_PARTS": "Россия",
+        "WHITELIST_NODE_NAME_PARTS": "белый",
+        "RUSSIA_CHAIN_NODE_NAME_PARTS": "Россия",
+    ]
     @State private var profileName = "Локальный VPN"
-
+    @State private var settingsLoaded = false
     @State private var isGenerating = false
     @State private var isCreating = false
     @State private var resultJSON = ""
-    @State private var resultSignature = ""
+    @State private var resultSignature: Data?
     @State private var exportURL: URL?
     @State private var resultOrigin = ""
     @State private var resultNodes = 0
@@ -34,246 +32,311 @@ public struct LocalGeneratorView: View {
 
     private let engine = LocalGeneratorEngine()
 
+    private struct SavedSettings: Codable {
+        let subscriptionURL: String
+        let query: [String: String]
+        let variables: [String: String]
+        let profileName: String
+    }
+
     public init() {}
+
+    private var windows: Bool { query["platform"] == "windows" }
+    private var busy: Bool { isGenerating || isCreating }
 
     public var body: some View {
         FormView {
             Section {
-                Text("Изолированный локальный генератор на основе v1.4.48r6. Профиль Яндекс-функции и текущий VPN не изменяются.")
+                Text("Локальный генератор v2.0.0-alpha.61. JSON формируется на iPhone. Яндекс Функция не вызывается; облачные профили остаются без изменений.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-
-            Section("Исходная подписка") {
-                TextField("HTTPS-ссылка на VLESS-подписку", text: $subscriptionURL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                Text("Если URL не задан здесь, используется SUB_URL из переменных ниже. Подписка скачивается напрямую с iPhone.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Text("Или вставьте текст подписки вручную:")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $pastedSubscription)
-                    .font(.system(.footnote, design: .monospaced))
-                    .frame(minHeight: 70, maxHeight: 130)
-            }
-
-            Section("Параметры генератора") {
-                NavigationLink {
-                    StudioLocalVariablesView()
-                } label: {
-                    Label("Фильтры узлов, проверки и DNS", systemImage: "slider.horizontal.3")
-                }
-                Text("Настройки задаются переключателями, списками и меню. Изменения не затрагивают текущий VPN.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                NavigationLink {
-                    StudioGeneratorExtrasView(variables: $variables)
-                } label: {
-                    Label("Дополнительные параметры", systemImage: "list.bullet.rectangle")
-                }
-            }
-
-            Section("Вариант выходного JSON") {
-                Picker("Профиль", selection: $variant) {
-                    Text("Личный").tag("personal")
-                    Text("Корпоративный").tag("corporate")
-                    Text("Гостевой").tag("guest")
-                    Text("NB · без белых узлов").tag("nb")
-                    Text("CD · два OpenConnect").tag("cd")
-                }
-                Picker("Платформа", selection: $platform) {
-                    Text("iOS").tag("ios")
-                    Text("Windows").tag("windows")
-                }
-                Picker("Ядро", selection: $core) {
-                    Text("sing-box lx++").tag("lx")
-                    Text("Стандартное sing-box").tag("upstream")
-                }
-                Picker("Логирование", selection: $logLevel) {
-                    Text("Info").tag("info")
-                    if platform == "ios" {
-                        Text("Debug").tag("debug")
-                    }
-                }
-            }
-
-            Section("Резервный источник узлов") {
-                Toggle("Яндекс-прокси при недоступности подписки", isOn: $fallbackEnabled)
-                if fallbackEnabled {
-                    TextField("HTTPS URL функции-proxy", text: $proxyURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    SecureField("Ключ доступа к прокси (не менее 32 символов)", text: $proxyToken)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Text("Нужен отдельный API Яндекс-функции, отдающий только сырую подписку/узлы. Старая функция, возвращающая готовый JSON, для этой роли не подходит. URL исходной подписки и её токен через Яндекс не передаются.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Прямой источник используется всегда; Яндекс не вызывается.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("Генерация") {
-                Button {
-                    Task { await generate() }
-                } label: {
-                    HStack {
-                        Label("Подготовить профиль", systemImage: "slider.horizontal.3")
-                        Spacer()
-                        if isGenerating { ProgressView() }
-                    }
-                }
-                .disabled(isGenerating || isCreating)
-                if !resultJSON.isEmpty {
-                    Text("Источник: \(resultOrigin) · узлов VLESS: \(resultNodes)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    NavigationLink {
-                        StudioGeneratedPreviewView(content: resultJSON)
-                    } label: {
-                        Label("Посмотреть состав профиля", systemImage: "rectangle.3.group")
-                    }
-                    if #available(iOS 16.0, *), let exportURL {
-                        ShareLink(item: exportURL) {
-                            Label("Экспортировать JSON", systemImage: "square.and.arrow.up")
-                        }
-                    }
-                }
-            }
-
-            Section("Создать профиль в приложении") {
-                TextField("Название", text: $profileName)
-                Button {
-                    Task { await createProfile() }
-                } label: {
-                    HStack {
-                        Label("Создать профиль", systemImage: "plus.rectangle.on.folder")
-                        Spacer()
-                        if isCreating { ProgressView() }
-                    }
-                }
-                .disabled(!isCurrentResult || isCreating || isGenerating || platform != "ios")
-                Text(platform == "ios"
-                     ? "Создаёт отдельный локальный профиль после проверки JSON ядром. Не переключает текущий профиль и не запускает VPN."
-                     : "Windows JSON можно экспортировать. Кнопка «Создать профиль» доступна для iOS.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
+            sourceSection
+            routingSection
+            transportSection
+            advancedSection
+            actionsSection
+            resultSection
         }
         .navigationTitle("Локальный генератор")
         .navigationBarTitleDisplayMode(.inline)
         .alert($alert)
-        .onAppear {
-            if variables.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                variables = StudioGeneratorVariables.lines()
+        .onAppear { restoreSettings() }
+        .onDisappear { if settingsLoaded { try? saveSettings() } }
+    }
+
+    private var sourceSection: some View {
+        Section("Исходная подписка") {
+            TextField("HTTPS-ссылка провайдера", text: $subscriptionURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+            Text("Или вставьте исходную подписку / список узлов:")
+                .font(.footnote).foregroundStyle(.secondary)
+            TextEditor(text: $pastedSubscription)
+                .font(.system(.footnote, design: .monospaced))
+                .frame(minHeight: 70, maxHeight: 130)
+            Picker("Формат запроса", selection: environmentBinding("SUBSCRIPTION_CLIENT", fallback: "happ")) {
+                Text("Happ → sing-box-LX").tag("happ")
+                Text("sing-box-LX").tag("legacy")
+            }
+            Text("При недоступности провайдера используется последняя успешная подписка того же источника, не старше 30 минут. Яндекс не используется.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private var routingSection: some View {
+        Section("Маршрутизация и сети") {
+            flag("white", "Белые списки")
+            flag("ruchain", "Цепочки через Россию")
+            flag("gmode", "Google / Gemini")
+            flag("gemini_dns", "Отдельный DNS Gemini")
+                .disabled(query["gmode"] != "true")
+            flag("corp", "Корпоративный VPN")
+            flag("corp_demo", "Demo VPN")
+            Toggle("Динамический корпоративный DNS", isOn: Binding(
+                get: { variables["CORP_DNS_DYNAMIC"] == "true" },
+                set: { variables["CORP_DNS_DYNAMIC"] = String($0) }
+            ))
+            flag("tail", "Tailscale")
+            flag("localdev", "LocalDevVPN (iOS)")
+                .disabled(windows)
+            Toggle("Торренты напрямую", isOn: Binding(
+                get: { query["torrent"] == "direct" },
+                set: { query["torrent"] = $0 ? "direct" : nil }
+            ))
+            variableField("GEMINI_NODES", "Gemini: фрагменты имён через |")
+            variableField("EXCLUDED_NODE_NAME_PARTS", "Исключённые узлы")
+            variableField("WHITELIST_NODE_NAME_PARTS", "Белые узлы")
+            variableField("RUSSIA_CHAIN_NODE_NAME_PARTS", "Российские мосты")
+            Text("Для gmode=true укажите GEMINI_NODES точно так же, как в Яндекс Функции.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private var transportSection: some View {
+        Section("Транспорт и устойчивость") {
+            flag("ip_race", "IP Race")
+            flag("direct_frag", "Direct Fragment")
+            flag("hybrid_check", "Hybrid Check")
+            flag("sniff_guard", "Sniff Guard")
+            flag("dedup", "Дедупликация")
+            flag("fallback", "Резервирование провайдера")
+            flag("no_xhttp", "Исключить XHTTP")
+            flag("int", "Прерывать соединения при переключении")
+            Picker("FinalMask", selection: queryBinding("finalmask", fallback: "false")) {
+                Text("Выключен").tag("false")
+                Text("Включён").tag("true")
+                Text("Extended").tag("extended")
+            }
+            TextField("Tolerance, мс (по умолчанию ядра)", text: queryBinding("tol", fallback: ""))
+                .keyboardType(.numberPad)
+        }
+    }
+
+    private var advancedSection: some View {
+        Section("Дополнительно") {
+            Picker("Платформа", selection: Binding(
+                get: { query["platform"] ?? "" },
+                set: { value in
+                    query["platform"] = value.isEmpty ? nil : value
+                    if value == "windows" { query["localdev"] = nil }
+                }
+            )) {
+                Text("iOS").tag("")
+                Text("Windows · экспорт").tag("windows")
+            }
+            Text("Ядро: sing-box LX")
+                .foregroundStyle(.secondary)
+            Picker("Диагностический таймаут", selection: queryBinding("diag_timeout", fallback: "2")) {
+                Text("2 с").tag("2")
+                Text("6 с").tag("6")
+            }
+            flag("diag_log", "Диагностические логи")
+            flag("diag_uk_ips", "Тест IP Великобритании")
+            DisclosureGroup("Параметры Happ") {
+                variableField("SUBSCRIPTION_HAPP_USER_AGENT", "User-Agent")
+                variableField("SUBSCRIPTION_HAPP_LOCALE", "Locale")
+                SecureField("HWID (если используется)", text: environmentBinding("SUBSCRIPTION_HAPP_HWID"))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                variableField("SUBSCRIPTION_HAPP_OS_VERSION", "Версия ОС")
+                variableField("SUBSCRIPTION_HAPP_DEVICE_MODEL", "Модель устройства")
+            }
+            TextField("Название локального профиля", text: $profileName)
+        }
+    }
+
+    private var actionsSection: some View {
+        Section("Генерация") {
+            Button {
+                Task {
+                    if await generate() { await createProfile(start: true) }
+                }
+            } label: {
+                HStack {
+                    Label("Сформировать и запустить", systemImage: "play.fill")
+                    Spacer()
+                    if busy { ProgressView() }
+                }
+            }
+            .disabled(busy || windows || environments.remoteServer != nil)
+            Button {
+                Task { _ = await generate() }
+            } label: {
+                Label("Только сформировать JSON", systemImage: "doc.badge.plus")
+            }
+            .disabled(busy)
+            Button("Сохранить параметры") {
+                do {
+                    try saveSettings()
+                    alert = AlertState(title: "Локальный генератор", message: "Параметры сохранены на устройстве.")
+                } catch {
+                    alert = AlertState(title: "Локальный генератор", message: "Не удалось сохранить локальные параметры.")
+                }
+            }
+            .disabled(busy)
+        }
+    }
+
+    @ViewBuilder
+    private var resultSection: some View {
+        if !resultJSON.isEmpty {
+            Section("Результат") {
+                Text("Источник: \(resultOrigin) · узлов VLESS: \(resultNodes)")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !isCurrentResult {
+                    Text("Параметры изменились. Сформируйте JSON заново.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                NavigationLink {
+                    StudioGeneratedPreviewView(content: resultJSON)
+                } label: {
+                    Label("Посмотреть состав профиля", systemImage: "rectangle.3.group")
+                }
+                if #available(iOS 16.0, *), let exportURL {
+                    ShareLink(item: exportURL) {
+                        Label("Экспортировать JSON", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(!isCurrentResult)
+                }
+                Button {
+                    Task { await createProfile(start: false) }
+                } label: {
+                    Label("Создать профиль без запуска", systemImage: "plus.rectangle.on.folder")
+                }
+                .disabled(!isCurrentResult || busy || windows)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            // Update the curated local settings without losing any extra
-            // variables that were entered on the advanced form.
-            mergeDeviceVariables()
-        }
-        .onChange(of: platform) { newValue in
-            if newValue == "windows" { logLevel = "info" }
-        }
     }
 
-    private func mergeDeviceVariables() {
-        var current = (try? LocalGeneratorEngine.parseVariables(variables)) ?? [:]
-        let owned = Set(StudioGeneratorVariables.categories.flatMap { $0.fields.map(\.key) })
-        for key in owned { current.removeValue(forKey: key) }
-        current.merge(StudioGeneratorVariables.load(), uniquingKeysWith: { _, new in new })
-        variables = current.keys.sorted().map { "\($0)=\(current[$0] ?? "")" }.joined(separator: "\n")
+    private func queryBinding(_ key: String, fallback: String) -> Binding<String> {
+        Binding(get: { query[key] ?? fallback }, set: {
+            query[key] = $0.isEmpty ? nil : $0
+            if key == "gmode" && $0 != "true" { query["gemini_dns"] = nil }
+        })
     }
 
-    /// Prevent saving a stale JSON after the user modifies any input field.
-    private var signature: String {
-        [variables, subscriptionURL, pastedSubscription, String(fallbackEnabled),
-         proxyURL, proxyToken, variant, core, platform, logLevel].joined(separator: "\u{001F}")
+    private func environmentBinding(_ key: String, fallback: String = "") -> Binding<String> {
+        Binding(get: { variables[key] ?? fallback }, set: { variables[key] = $0 })
+    }
+
+    private func variableField(_ key: String, _ title: String) -> some View {
+        TextField(title, text: environmentBinding(key))
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+    }
+
+    private func flag(_ key: String, _ label: String) -> some View {
+        Toggle(label, isOn: Binding(
+            get: { query[key] == "true" },
+            set: {
+                query[key] = String($0)
+                if key == "gmode" && !$0 { query["gemini_dns"] = nil }
+            }
+        ))
+    }
+
+    private func restoreSettings() {
+        guard !settingsLoaded else { return }
+        settingsLoaded = true
+        guard let url = try? LocalGeneratorEngine.privateStorageURL("settings.json"),
+              let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode(SavedSettings.self, from: data) else { return }
+        subscriptionURL = saved.subscriptionURL
+        query = saved.query
+        variables = saved.variables
+        profileName = saved.profileName
+    }
+
+    private func saveSettings() throws {
+        let url = try LocalGeneratorEngine.privateStorageURL("settings.json")
+        let settings = SavedSettings(subscriptionURL: subscriptionURL, query: query, variables: variables, profileName: profileName)
+        let data = try JSONEncoder().encode(settings)
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+    }
+
+    private var signature: Data {
+        (try? JSONSerialization.data(withJSONObject: [
+            "url": subscriptionURL, "pasted": pastedSubscription,
+            "query": query, "variables": variables,
+        ], options: [.sortedKeys])) ?? Data()
     }
 
     private var isCurrentResult: Bool {
         !resultJSON.isEmpty && resultSignature == signature
     }
 
-    private func generate() async {
-        guard !isGenerating else { return }
+    private func generate() async -> Bool {
+        guard !busy else { return false }
         isGenerating = true
         resultJSON = ""
-        resultSignature = ""
+        resultSignature = nil
+        if let exportURL { try? FileManager.default.removeItem(at: exportURL) }
         exportURL = nil
         defer { isGenerating = false }
         do {
             let inputSignature = signature
-            let env = try LocalGeneratorEngine.parseVariables(variables)
-            let sourceURL = subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? (env["SUB_URL"] ?? "")
-                : subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let env = variables
+            let options = query
+            let source = pastedSubscription.trimmingCharacters(in: .whitespacesAndNewlines)
+            let generated: LocalGeneratorEngine.Result
             let origin: String
-            let source: String
-            if !pastedSubscription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                source = pastedSubscription
+            if !source.isEmpty {
+                generated = try await engine.generate(variables: env, subscription: source, query: options)
                 origin = "Вставленный текст"
             } else {
-                guard !sourceURL.isEmpty else {
-                    throw LocalGeneratorEngine.GeneratorError.invalidInput(
-                        "Укажите SUB_URL или вставьте текст подписки"
-                    )
-                }
-                let loaded = try await LocalGeneratorEngine.loadSubscription(
-                    from: sourceURL,
-                    userAgent: env["USER_AGENT"] ?? "sing-box",
-                    proxyURL: fallbackEnabled ? proxyURL : nil,
-                    proxyToken: fallbackEnabled ? proxyToken : nil
+                let loaded = try await engine.generateFromURL(
+                    subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                    variables: env, query: options
                 )
-                source = loaded.text
-                origin = loaded.origin == .direct ? "Напрямую" : "Яндекс-прокси"
+                generated = loaded.result
+                origin = loaded.origin
             }
-            let generated = try await engine.generate(
-                variables: env, subscription: source, variant: variant,
-                core: core, platform: platform, log: logLevel
-            )
-            guard let json = generated.json else {
-                throw LocalGeneratorEngine.GeneratorError.javascriptUnavailable
-            }
-            // Validate JSON syntax before presenting or exporting. Full libbox
-            // semantic validation is performed again when creating a profile.
-            guard let data = json.data(using: .utf8),
+            guard let json = generated.json, let data = json.data(using: .utf8),
                   (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
                 throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
             }
             guard inputSignature == signature else {
-                throw LocalGeneratorEngine.GeneratorError.invalidInput(
-                    "Настройки изменились во время генерации. Повторите генерацию."
-                )
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("Настройки изменились во время генерации. Повторите генерацию.")
             }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("sing-box-local-\(UUID().uuidString).json")
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
             resultJSON = json
             resultSignature = inputSignature
             resultOrigin = origin
             resultNodes = generated.nodeCount ?? 0
-            exportURL = try makeExportFile(json: json)
+            exportURL = url
+            try? saveSettings()
+            return true
         } catch {
-            alert = AlertState(title: "Локальный генератор",
-                               message: error.localizedDescription)
+            alert = AlertState(title: "Локальный генератор", message: error.localizedDescription)
+            return false
         }
     }
 
-    private func makeExportFile(json: String) throws -> URL {
-        let filename = "sing-box-local-\(variant)-\(platform).json"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-        try json.write(to: url, atomically: true, encoding: .utf8)
-        return url
-    }
-
-    private func createProfile() async {
-        guard !isCreating, isCurrentResult, platform == "ios" else { return }
+    private func createProfile(start: Bool) async {
+        guard !busy, isCurrentResult, !windows else { return }
         let name = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
             alert = AlertState(title: "Создать профиль", message: "Укажите название профиля.")
@@ -283,49 +346,95 @@ public struct LocalGeneratorView: View {
         defer { isCreating = false }
         do {
             let json = resultJSON
-            // Same semantic validation as in NewProfileViewModel.
+            let inputSignature = signature
             try await BlockingIO.run {
                 var error: NSError?
-                LibboxCheckConfig(json, &error)
+                LibboxCheckConfig(try LXProfileOverrides.normalizeWireGuardIdleForLX36(json), &error)
                 if let error { throw error }
             }
-            let id = try await ProfileManager.nextID()
+            guard inputSignature == signature else {
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("Параметры изменились во время проверки.")
+            }
             let uniqueName = try await ProfileManager.uniqueName(name)
-            let relativePath = "configs/config_\(id).json"
-            let directory = FilePath.sharedDirectory.appendingPathComponent(
-                "configs", isDirectory: true
-            )
-            let configFile = directory.appendingPathComponent("config_\(id).json")
+            let filename = "config_local_\(UUID().uuidString).json"
+            let relativePath = "configs/\(filename)"
+            let directory = FilePath.sharedDirectory.appendingPathComponent("configs", isDirectory: true)
+            let configFile = directory.appendingPathComponent(filename)
             try await BlockingIO.run {
-                try FileManager.default.createDirectory(
-                    at: directory, withIntermediateDirectories: true
-                )
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 try json.write(to: configFile, atomically: true, encoding: .utf8)
             }
+            let profile = Profile(name: uniqueName, type: .local, path: relativePath, autoUpdate: false)
             do {
-                let profile = Profile(
-                    name: uniqueName, type: .local, path: relativePath,
-                    autoUpdate: false
-                )
                 try await ProfileManager.create(profile)
             } catch {
                 try? FileManager.default.removeItem(at: configFile)
                 throw error
             }
-            environments.profileUpdate.send()
-            alert = AlertState(
-                title: "Профиль создан",
-                message: "«\(uniqueName)» добавлен в список. Текущий профиль и работающий VPN не изменены."
-            )
+            defer { environments.profileUpdate.send() }
+            if start {
+                try await activate(profile)
+                alert = AlertState(title: "VPN запущен", message: "«\(uniqueName)» — локальный профиль. Яндекс Функция не использовалась.")
+            } else {
+                alert = AlertState(title: "Профиль создан", message: "«\(uniqueName)» добавлен в список. Текущий VPN не изменён.")
+            }
         } catch {
-            alert = AlertState(title: "Создать профиль",
-                               message: error.localizedDescription)
+            alert = AlertState(title: start ? "Запуск локального VPN" : "Создать профиль", message: error.localizedDescription)
+        }
+    }
+
+    /// Reuse the established transactional selection/reload behavior. The
+    /// previous profile stays in the database and is restored on failure.
+    private func activate(_ profile: Profile) async throws {
+        guard let id = profile.id, environments.remoteServer == nil else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Локальный запуск недоступен в режиме удалённого управления.")
+        }
+        if environments.extensionProfile == nil || environments.extensionProfile?.status == .invalid {
+            try await ExtensionProfile.install()
+            await environments.reload()
+        }
+        guard let tunnel = environments.extensionProfile, !tunnel.isTransitioning,
+              tunnel.status == .connected || tunnel.status == .disconnected else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Дождитесь завершения переключения VPN. Локальный профиль сохранён.")
+        }
+        let previous = await SharedPreferences.selectedProfileID.get()
+        let wasConnected = tunnel.status == .connected
+        await SharedPreferences.selectedProfileID.set(id)
+        do {
+            guard await SharedPreferences.selectedProfileID.get() == id else {
+                throw LocalGeneratorEngine.GeneratorError.generation("PROFILE_SELECTION_FAILED")
+            }
+            if wasConnected {
+                try await tunnel.reloadService()
+            } else {
+                try await tunnel.start()
+            }
+            guard tunnel.status.isConnectedStrict else {
+                throw LocalGeneratorEngine.GeneratorError.generation("VPN_NOT_CONNECTED")
+            }
+            environments.connect()
+            environments.selectedProfileUpdate.send()
+        } catch {
+            await SharedPreferences.selectedProfileID.set(previous)
+            if previous >= 0 {
+                do {
+                    if tunnel.status == .connected {
+                        try await tunnel.reloadService()
+                    } else if tunnel.status == .disconnected {
+                        try await tunnel.refreshDesiredStartOptions(allowDeferredWhenIsolated: true)
+                        if wasConnected { try await tunnel.start() }
+                    }
+                } catch {
+                    environments.selectedProfileUpdate.send()
+                    throw LocalGeneratorEngine.GeneratorError.generation("VPN_START_AND_ROLLBACK_FAILED")
+                }
+            }
+            environments.selectedProfileUpdate.send()
+            throw error
         }
     }
 }
 #else
-import SwiftUI
-
 public struct LocalGeneratorView: View {
     public init() {}
     public var body: some View {
