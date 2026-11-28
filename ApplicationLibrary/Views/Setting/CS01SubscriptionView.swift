@@ -48,6 +48,7 @@ final class CS01Session: ObservableObject {
             let diff = candidate.reconcile(catalog, at: date)
             let result = candidate.policy.isEmpty ? base : try await engine.execute(variables: variables, subscription: source, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return }
+            candidate.updatePassports(processed)
             try candidate.save(key)
             store = candidate; raw = source; ready = true; generationError = nil
             restoreGraph(processed)
@@ -66,8 +67,9 @@ final class CS01Session: ObservableObject {
         do {
             let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return false }
-            try candidate.save(key)
-            store = candidate; message = nil; generationError = nil
+            var next = candidate; next.updatePassports(processed)
+            try next.save(key)
+            store = next; message = nil; generationError = nil
             restoreGraph(processed)
             return true
         } catch {
@@ -117,7 +119,7 @@ final class CS01Session: ObservableObject {
         }
     }
     func setName(_ name: String) {
-        guard !key.isEmpty, ready, !busy else { return }
+        guard !key.isEmpty, !busy else { return }
         var candidate = store
         candidate.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if candidate.name.isEmpty { candidate.name = "Основная" }
@@ -268,7 +270,7 @@ struct CS01WorkspaceView: View {
                                     Text(saved?.name ?? "Подписка")
                                     if let saved {
                                         let current = saved.records.filter { $0.missingSince == nil }
-                                        Text("\(current.count) получено · \(saved.lastSuccessfulUpdate?.formatted(date: .abbreviated, time: .shortened) ?? "Не обновлялась")").font(.caption).foregroundStyle(.secondary)
+                                        Text("\(current.count) получено · \(current.filter { $0.lastSnapshot?.allowed == true }.count) разрешено · \(saved.lastSuccessfulUpdate?.formatted(date: .abbreviated, time: .shortened) ?? "Не обновлялась")").font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             }.disabled(session.busy)
@@ -450,7 +452,7 @@ struct CS01CatalogView: View {
         return order.map { ($0, grouped[$0] ?? []) }
     }
     private func ids(_ storage: String) -> Set<String> { Set(storage.split(separator: "|").map(String.init)) }
-    private func sectionID(_ name: String) -> String { session.sourceID.uuidString + ":" + grouping + ":" + Data(name.utf8).base64EncodedString() }
+    private func sectionID(_ name: String) -> String { session.sourceID.uuidString + ":" + grouping + ":" + (grouping == "source" ? "source" : Data(name.utf8).base64EncodedString()) }
     private func sectionBinding(_ name: String) -> Binding<Bool> {
         let id = sectionID(name)
         return Binding(get: { !ids(collapsed).contains(id) }, set: { value in
