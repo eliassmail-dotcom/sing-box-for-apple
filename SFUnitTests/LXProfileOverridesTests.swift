@@ -133,8 +133,22 @@ final class LXProfileOverridesTests: XCTestCase {
         XCTAssertNil(pair["balancer"])
         let smart = try XCTUnwrap(groups.first { ($0["tag"] as? String) == LXProfileOverrides.preferredFallbackTag })
         XCTAssertEqual(smart["mode"] as? String, "least_test")
-        XCTAssertEqual(smart["priority_outbounds"] as? [String], ["Country #1","Country #2"])
-        XCTAssertEqual(smart["outbounds"] as? [String], ["Country #1","Country #2","w"])
+        XCTAssertEqual(smart["priority_outbounds"] as? [String], ["Country"])
+        XCTAssertEqual(smart["outbounds"] as? [String], ["Country","w"])
+
+        // b53's generated flat pair migrates without changing source groups.
+        var old = root
+        var oldGroups = groups
+        let index = try XCTUnwrap(oldGroups.firstIndex { ($0["tag"] as? String) == LXProfileOverrides.preferredFallbackTag })
+        oldGroups[index]["priority_outbounds"] = ["Country #1","Country #2"]
+        oldGroups[index]["outbounds"] = ["Country #1","Country #2","w"]
+        old["outbounds"] = oldGroups
+        let oldJSON = String(decoding: try JSONSerialization.data(withJSONObject: old), as: UTF8.self)
+        let migrated = try LXProfileOverrides.apply(oldJSON, profileID: 42, storedJSON: store.encode())
+        let migratedGroups = try XCTUnwrap(try parsed(migrated)["outbounds"] as? [[String: Any]])
+        let migratedSmart = try XCTUnwrap(migratedGroups.first { ($0["tag"] as? String) == LXProfileOverrides.preferredFallbackTag })
+        XCTAssertEqual(migratedSmart["outbounds"] as? [String], ["Country","w"])
+        XCTAssertEqual(try LXProfileOverrides.apply(migrated, profileID: 42, storedJSON: store.encode()), migrated)
     }
 
     func testModeOverrideRejectsLeakedNativeAdaptiveFields() throws {

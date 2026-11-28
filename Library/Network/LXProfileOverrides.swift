@@ -244,8 +244,9 @@ public enum LXProfileOverrides {
     private static let chainTags = ["Ru 🔗 Авто"]
 
     // This feature requires an LX kernel implementing priority_outbounds.
-    // Smart is built as ONE flat URLTest pool: direct members from the Base tier
-    // followed by complete Russia-chain leaves, then White-only members.
+    // Smart is built as ONE URLTest pool: direct candidates from the Base tier
+    // followed by complete Russia-chain candidates, then White-only candidates.
+    // Explicit provider failover pairs stay atomic; ordinary pool groups are flattened.
     // The first and second tier are explicitly encoded in the LX core.
     //
     // Do not nest the two source URLTest groups here. A parent priority group that
@@ -259,8 +260,12 @@ public enum LXProfileOverrides {
     // Smart group is only selected when the user chooses it from the Dashboard.
     private static func flattenedURLTestMembers(
         _ rootTag: String,
-        in outbounds: [[String: Any]]
+        in outbounds: [[String: Any]],
+        preserveProviderPairs: Bool
     ) throws -> (tags: [String], probeURLs: [String]) {
+        let providerPairs = preserveProviderPairs
+            ? GroupPresentationSettings.providerPairTags(inConfigOutbounds: outbounds)
+            : Set<String>()
         var byTag: [String: [String: Any]] = [:]
         for item in outbounds {
             if let tag = item["tag"] as? String {
@@ -291,8 +296,12 @@ public enum LXProfileOverrides {
                 guard let members = item["outbounds"] as? [String], !members.isEmpty else {
                     throw OverrideError.invalidOption("URLTest-группа \(tag) не содержит узлов")
                 }
-                for member in members {
-                    try visit(member)
+                if providerPairs.contains(tag), item["mode"] as? String == "failover" {
+                    // The parent ranks the pair as one candidate. Its own native
+                    // failover group, not the Smart RTT ranking, selects the variant.
+                    if included.insert(tag).inserted { result.append(tag) }
+                } else {
+                    for member in members { try visit(member) }
                 }
                 activeGroups.remove(tag)
                 expandedGroups.insert(tag)
@@ -312,14 +321,15 @@ public enum LXProfileOverrides {
     private static func smartMembers(
         base: String,
         white: String,
-        in outbounds: [[String: Any]]
+        in outbounds: [[String: Any]],
+        preserveProviderPairs: Bool = true
     ) throws -> (all: [String], preferred: [String], secondary: [String], legacy: [String], probeURLs: [String]) {
-        let preferred = try flattenedURLTestMembers(base, in: outbounds)
-        let whiteMembers = try flattenedURLTestMembers(white, in: outbounds)
+        let preferred = try flattenedURLTestMembers(base, in: outbounds, preserveProviderPairs: preserveProviderPairs)
+        let whiteMembers = try flattenedURLTestMembers(white, in: outbounds, preserveProviderPairs: preserveProviderPairs)
         let chainTag = chainTags.first { tag in
             outbounds.contains { ($0["tag"] as? String) == tag && ($0["type"] as? String) == "urltest" }
         }
-        let chainMembers = try chainTag.map { try flattenedURLTestMembers($0, in: outbounds) }
+        let chainMembers = try chainTag.map { try flattenedURLTestMembers($0, in: outbounds, preserveProviderPairs: preserveProviderPairs) }
         let preferredSet = Set(preferred.tags)
         let legacyWhite = whiteMembers.tags.filter { !preferredSet.contains($0) }
         let secondary = (chainMembers?.tags ?? []).filter { !preferredSet.contains($0) }
@@ -362,6 +372,8 @@ public enum LXProfileOverrides {
             throw OverrideError.invalidOption("для резервирования требуются группы Базовая и Белые")
         }
         let members = try smartMembers(base: base, white: white, in: outbounds)
+        // Accept precisely the older generated flat shapes as migration inputs.
+        let previousMembers = try smartMembers(base: base, white: white, in: outbounds, preserveProviderPairs: false)
         let expectedMembers = members.all
         let expectedPreferred = members.preferred
         let expectedSecondary = members.secondary
@@ -390,7 +402,14 @@ public enum LXProfileOverrides {
                 (existing["outbounds"] as? [String]) == members.legacy &&
                 (existing["priority_outbounds"] as? [String]) == expectedPreferred &&
                 (existing["secondary_priority_outbounds"] as? [String] ?? []).isEmpty
-            guard oldGeneratedShape || legacyFlatShape || newGeneratedShape else {
+            let previousFlatShape =
+                (existing["type"] as? String) == "urltest" &&
+                (existing["priority_outbounds"] as? [String]) == previousMembers.preferred &&
+                (((existing["outbounds"] as? [String]) == previousMembers.all &&
+                  (existing["secondary_priority_outbounds"] as? [String] ?? []) == previousMembers.secondary) ||
+                 ((existing["outbounds"] as? [String]) == previousMembers.legacy &&
+                  (existing["secondary_priority_outbounds"] as? [String] ?? []).isEmpty))
+            guard oldGeneratedShape || legacyFlatShape || newGeneratedShape || previousFlatShape else {
                 throw OverrideError.invalidOption("существующая резервная группа имеет несовместимую конфигурацию")
             }
             outbounds.remove(at: existingIndex)
