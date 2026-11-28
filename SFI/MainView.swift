@@ -227,15 +227,15 @@ struct MainView: View {
             AccessoryInset(profile: profile) {
                 statusBarPill
             } fab: {
-                fabInset
+                fabInset(profile: profile)
             }
         }
     }
 
-    private var fabInset: some View {
+    private func fabInset(profile: ExtensionProfile) -> some View {
         HStack {
             Spacer()
-            FABStartButton()
+            FABStartButton(profile: profile, alert: $alert)
         }
         .padding(.horizontal, 20)
         .padding(.top, 8)
@@ -512,12 +512,16 @@ struct MainView: View {
 
     private struct FABStartButton: View {
         @EnvironmentObject private var environments: ExtensionEnvironments
-        @State private var alert: AlertState?
+        @ObservedObject var profile: ExtensionProfile
+        @Binding var alert: AlertState?
+        @State private var isStarting = false
 
         var body: some View {
             Button {
-                guard let profile = environments.extensionProfile else { return }
-                Task {
+                guard !isStarting, !profile.isTransitioning else { return }
+                isStarting = true
+                Task { @MainActor in
+                    defer { isStarting = false }
                     do {
                         try await profile.start()
                     } catch {
@@ -534,8 +538,7 @@ struct MainView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .buttonStyle(.plain)
-            .disabled(environments.extensionProfile == nil || environments.emptyProfiles)
-            .alert($alert)
+            .disabled(isStarting || profile.isTransitioning || environments.emptyProfiles)
         }
 
         private struct FABBackgroundModifier: ViewModifier {

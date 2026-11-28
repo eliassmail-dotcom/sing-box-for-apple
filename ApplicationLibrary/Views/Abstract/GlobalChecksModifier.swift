@@ -50,7 +50,8 @@ public struct GlobalChecksModifier: ViewModifier {
     @Environment(\.selection) private var selection
 
     @State private var alert: AlertState?
-    @State private var notStarted = false
+    @State private var disconnectObservation = VPNDisconnectAlertObservation()
+    @State private var disconnectCheck: Task<Void, Never>?
     @Environment(\.openURL) private var openURL
 
     #if os(macOS)
@@ -146,34 +147,28 @@ public struct GlobalChecksModifier: ViewModifier {
     }
 
     private func handleStatusChange(_ status: NEVPNStatus?) {
-        Task { @MainActor in
-            guard let status else { return }
-            switch status {
-            case .connected:
-                notStarted = false
-                await checkDeprecatedNotes()
-            case .connecting:
-                notStarted = true
-            case .disconnected:
-                if #available(iOS 16.0, macOS 13.0, tvOS 17.0, *) {
-                    if notStarted, let profile = environments.extensionProfile {
-                        await checkLastDisconnectError(profile: profile)
-                    }
-                }
-                notStarted = false
-            default:
-                break
-            }
+        disconnectCheck?.cancel()
+        guard let status else { return }
+        let unmanaged = ExtensionProfile.passiveStatusGeneration
+        let generation = disconnectObservation.update(status, unmanagedGeneration: unmanaged)
+        if status == .connected {
+            Task { await checkDeprecatedNotes() }
         }
-    }
-
-    @available(iOS 16.0, macOS 13.0, tvOS 17.0, *)
-    private nonisolated func checkLastDisconnectError(profile: ExtensionProfile) async {
-        if let alertState = await profile.checkLastDisconnectError() {
+        if status == .disconnected && unmanaged == nil {
+            DiagnosticsLog.record("vpn.disconnect.alert.deferred", details: "managedTransition")
+        }
+        guard #available(iOS 16.0, macOS 13.0, tvOS 17.0, *), let generation,
+              let profile = environments.extensionProfile, profile.status == .disconnected else { return }
+        disconnectCheck = Task { @MainActor in
+            guard !Task.isCancelled, ExtensionProfile.passiveStatusGeneration == generation,
+                  let alertState = await profile.checkLastDisconnectError(),
+                  !Task.isCancelled, environments.extensionProfile === profile, profile.status == .disconnected,
+                  ExtensionProfile.passiveStatusGeneration == generation else { return }
+            #if !os(iOS)
             try? await profile.stop()
-            await MainActor.run {
-                alert = alertState
-            }
+            #endif
+            DiagnosticsLog.record("vpn.disconnect.alert.presented", details: "externalStart")
+            alert = alertState
         }
     }
 

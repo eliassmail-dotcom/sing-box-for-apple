@@ -302,6 +302,26 @@ public enum DiagnosticsLog {
         return lines
     }
 
+    // The initializer and callback entrance can precede shared directory resolution.
+    // Preserve their original IDs and timestamps, including a previous short-lived
+    // process whose local event reached disk before the next successful activation.
+    static func shareEarlyTunnelEvents() {
+        guard process == .tunnel, let directory = lock.locked({ _sharedDirectory }),
+              let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return }
+        enqueueProbe {
+            let early = readEvents(from: localDirectory(), allProcesses: false).filter {
+                $0.build == build && ($0.stage == "tunnel.init.ready" || $0.stage == "tunnel.start.entered")
+            }.suffix(16)
+            guard !early.isEmpty else { return }
+            let shared = Set(readEvents(from: directory, allProcesses: false).map(\.id))
+            for event in early where !shared.contains(event.id) {
+                guard var data = try? JSONEncoder().encode(event) else { continue }
+                data.append(0x0A)
+                appendLine(data, directory: directory)
+            }
+        }
+    }
+
     /// Human-readable report: header lines, the merged timeline and the
     /// dropped-event counter. Available even when the VPN or File Provider
     /// are broken; unreadable sections are reported as UNKNOWN.
@@ -319,6 +339,7 @@ public enum DiagnosticsLog {
         let events = collectEvents()
         if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
             lines.append(contentsOf: groupObservations(in: events, build: build))
+            lines.append(contentsOf: startAttributions(in: events, build: build))
         }
         let seen = Set(events.map(\.process))
         for expected in ["APP", "TUNNEL", "FILEPROVIDER"] where !seen.contains(expected) {
@@ -352,6 +373,24 @@ public enum DiagnosticsLog {
         }
     }
 
+    /// Both sources originate inside the provider. A globally connected status
+    /// alone never confirms who started it, even in a functioning App Group.
+    static func startAttributions(in events: [Event], build: String) -> [String] {
+        let current = events.filter { $0.build == build && $0.result == Result.pass.rawValue }
+        let completed = current.filter { $0.process == Process.tunnel.rawValue && $0.stage == "tunnel.start.completed" }
+        let receipts = current.filter { $0.process == Process.app.rawValue && $0.stage == "vpn.start.connected" }
+        return current.compactMap { event in
+            guard event.process == Process.app.rawValue, event.stage == "vpn.session.connected",
+                  let operation = event.operation else { return nil }
+            let label = "vpn session op=\(operation) attempted=\(event.attempt ?? "none")"
+            guard let attempt = event.attempt else { return "\(label) source=existingSession" }
+            let matches: (Event) -> Bool = { $0.operation == operation && $0.attempt == attempt }
+            if completed.contains(where: matches) { return "\(label) source=tunnelCompleted" }
+            if receipts.contains(where: matches) { return "\(label) source=providerMessage" }
+            return "\(label) source=unobserved"
+        }
+    }
+
     /// Writes the report into the app's Documents directory (visible in the
     /// Files app when UIFileSharingEnabled is set), so it can be extracted
     /// even when the share sheet is unavailable. Returns nil on failure.
@@ -380,7 +419,7 @@ public enum DiagnosticsLog {
         if allProcesses {
             names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         } else {
-            names = ["diagnostics-\(process.rawValue).jsonl"]
+            names = ["diagnostics-\(process.rawValue).jsonl.1", "diagnostics-\(process.rawValue).jsonl"]
         }
         for name in names {
             let isActive = name.hasPrefix("diagnostics-") && name.hasSuffix(".jsonl")

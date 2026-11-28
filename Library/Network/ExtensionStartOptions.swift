@@ -1,9 +1,20 @@
+import CryptoKit
 import Darwin
 import Foundation
 
 enum ExtensionStartOptions {
     static let snapshotFileName = "start_options.plist"
     static let lastGoodSnapshotFileName = "last_good_start_options.plist"
+    static let expectedRevisionKey = "expectedDesiredSnapshotRevision"
+    private static let snapshotWriteLock = NSLock()
+
+    static func persistable(_ options: [String: NSObject]) -> [String: NSObject] {
+        var value = options
+        for key in ["diagnosticOperationID", "diagnosticSessionID", "diagnosticAttemptID", expectedRevisionKey] {
+            value.removeValue(forKey: key)
+        }
+        return value
+    }
 
     static func encode(_ options: [String: NSObject]) throws -> Data {
         try PropertyListSerialization.data(fromPropertyList: options, format: .binary, options: 0)
@@ -19,11 +30,41 @@ enum ExtensionStartOptions {
         return options
     }
 
-    static func readSnapshot(from url: URL) throws -> [String: NSObject]? {
-        guard FileManager.default.fileExists(atPath: url.path) else {
+    private static func readSnapshotData(from url: URL) throws -> Data? {
+        do {
+            return try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             return nil
         }
-        return try decode(Data(contentsOf: url))
+    }
+
+    static func readSnapshot(from url: URL) throws -> [String: NSObject]? {
+        try readSnapshotData(from: url).map(decode)
+    }
+
+    private static func revision(of bytes: Data?) -> String {
+        guard let bytes else { return "absent" }
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func revision(at url: URL) throws -> String {
+        revision(of: try readSnapshotData(from: url))
+    }
+
+    private enum Expected {
+        case contents([String: NSObject]?)
+        case revision(String)
+    }
+
+    // Called by the provider after it starts the effective configuration.
+    // A newer user edit wins even when the app cannot receive the provider's reply.
+    static func commitSuccessfulStart(_ options: [String: NSObject], to url: URL) throws -> Bool {
+        guard let expected = options[expectedRevisionKey] as? String,
+              let op = options["diagnosticOperationID"] as? String, UUID(uuidString: op) != nil,
+              let attempt = options["diagnosticAttemptID"] as? String, UUID(uuidString: attempt) != nil
+        else { return false }
+        try writeSnapshot(persistable(options), to: url, expected: .revision(expected))
+        return true
     }
 
     /// Compare-and-write the complete start-options snapshot under a cross-process
@@ -34,6 +75,14 @@ enum ExtensionStartOptions {
         to url: URL,
         expectedCurrent: [String: NSObject]?
     ) throws {
+        try writeSnapshot(options, to: url, expected: .contents(expectedCurrent))
+    }
+
+    private static func writeSnapshot(_ options: [String: NSObject], to url: URL, expected: Expected) throws {
+        // POSIX record locks serialize processes, but two callers in the same
+        // process share a lock owner.
+        snapshotWriteLock.lock()
+        defer { snapshotWriteLock.unlock() }
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -61,13 +110,19 @@ enum ExtensionStartOptions {
             _ = Darwin.fcntl(descriptor, F_SETLK, &recordLock)
         }
 
-        let current = try readSnapshot(from: url)
+        let bytes = try readSnapshotData(from: url)
+        let current = try bytes.map(decode)
+        if let current, dictionariesEqual(current, options) { return }
         let expectedMatches: Bool
-        if let current {
-            expectedMatches = dictionariesEqual(current, expectedCurrent) ||
-                dictionariesEqual(current, options)
-        } else {
-            expectedMatches = expectedCurrent == nil
+        switch expected {
+        case .contents(let target):
+            if let current {
+                expectedMatches = dictionariesEqual(current, target)
+            } else {
+                expectedMatches = target == nil
+            }
+        case .revision(let target):
+            expectedMatches = revision(of: bytes) == target
         }
 
         guard expectedMatches else {
@@ -103,6 +158,16 @@ struct VPNStartReceipt: Codable {
     let attempt: String?
     let group: String
     let stages: [String]
+
+    enum ReplyError: Error, Equatable { case noData, empty, tooLarge, invalidReceipt }
+
+    static func decodeReply(_ data: Data?) throws -> Self {
+        guard let data else { throw ReplyError.noData }
+        guard !data.isEmpty else { throw ReplyError.empty }
+        guard data.count <= 16384 else { throw ReplyError.tooLarge }
+        guard let receipt = try? JSONDecoder().decode(Self.self, from: data) else { throw ReplyError.invalidReceipt }
+        return receipt
+    }
 
     func matches(operation requested: String, issued: String) -> Bool {
         operation == requested && attempt == issued

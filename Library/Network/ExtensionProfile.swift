@@ -11,22 +11,51 @@ private let logger = Logger(category: "ExtensionProfile")
 // Pure observation policy: a transient disconnected status immediately after
 // startVPNTunnel is not a failure. No network or background timer is introduced.
 struct VPNStartupWaitPolicy {
+    private let startedAt: TimeInterval
     private var disconnectedSince: TimeInterval?
-    private var sawProgress = false
+    private var lastProgress: TimeInterval?
 
-    mutating func shouldFail(status: NEVPNStatus, now: TimeInterval) -> Bool {
+    init(startedAt: TimeInterval = -.infinity) { self.startedAt = startedAt }
+
+    mutating func observe(_ status: NEVPNStatus, at time: TimeInterval) {
+        guard time >= startedAt, time >= (lastProgress ?? startedAt) else { return }
         switch status {
         case .connecting, .reasserting, .connected:
-            sawProgress = true
-            disconnectedSince = nil
-            return false
+            lastProgress = time
+            if let since = disconnectedSince, since <= time { disconnectedSince = nil }
         case .disconnected:
-            if disconnectedSince == nil { disconnectedSince = now }
-            return now - (disconnectedSince ?? now) >= (sawProgress ? 0.75 : 6.0)
+            disconnectedSince = min(disconnectedSince ?? time, time)
         default:
             disconnectedSince = nil
-            return false
         }
+    }
+
+    mutating func shouldFail(status: NEVPNStatus, now: TimeInterval) -> Bool {
+        observe(status, at: now)
+        guard status == .disconnected, let since = disconnectedSince else { return false }
+        return now - since >= (lastProgress == nil ? 6.0 : 0.75)
+    }
+}
+
+/// Correlate an external connecting -> disconnected sequence. A start initiated
+/// by this process already has an owner that will report the final result.
+public struct VPNDisconnectAlertObservation {
+    private var connectingGeneration: UInt64?
+    public init() {}
+
+    public mutating func update(_ status: NEVPNStatus, unmanagedGeneration: UInt64?) -> UInt64? {
+        switch status {
+        case .connecting:
+            connectingGeneration = unmanagedGeneration
+        case .disconnected:
+            defer { connectingGeneration = nil }
+            if connectingGeneration == unmanagedGeneration { return connectingGeneration }
+        case .connected, .disconnecting, .invalid:
+            connectingGeneration = nil
+        default:
+            break
+        }
+        return nil
     }
 }
 
@@ -37,6 +66,7 @@ public class ExtensionProfile: ObservableObject {
     private var manager: NEVPNManager?
     private var needsColdSession = true
     private var observationIDs: (operation: String?, attempt: String?)?
+    private var startupWaitPolicy: VPNStartupWaitPolicy?
 
     private var connection: NEVPNConnection?
     private var observer: Any?
@@ -47,6 +77,11 @@ public class ExtensionProfile: ObservableObject {
     @Published public var connectedDate: Date?
     @Published public private(set) var isTransitioning = false
     private static var transitionInProgress = false
+    private static var transitionGeneration: UInt64 = 0
+    /// A passive UI observer may report a disconnect only within one unmanaged transition.
+    public static var passiveStatusGeneration: UInt64? {
+        transitionInProgress ? nil : transitionGeneration
+    }
 
     private func beginTransition() throws {
         guard !Self.transitionInProgress else {
@@ -55,10 +90,16 @@ public class ExtensionProfile: ObservableObject {
             ])
         }
         Self.transitionInProgress = true
+        Self.transitionGeneration &+= 1
         isTransitioning = true
     }
 
     private func endTransition() {
+        startupWaitPolicy = nil
+        if !observesStatus, let observer {
+            NotificationCenter.default.removeObserver(observer)
+            self.observer = nil
+        }
         isTransitioning = false
         Self.transitionInProgress = false
     }
@@ -103,7 +144,7 @@ public class ExtensionProfile: ObservableObject {
         connection = manager.connection
         status = manager.connection.status
         connectedDate = manager.connection.connectedDate
-        guard observesStatus else { return }
+        guard observesStatus || startupWaitPolicy != nil else { return }
         observer = NotificationCenter.default.addObserver(
             forName: NSNotification.Name.NEVPNStatusDidChange,
             object: manager.connection,
@@ -112,13 +153,17 @@ public class ExtensionProfile: ObservableObject {
             guard let connection = notification.object as? NEVPNConnection else {
                 return
             }
+            let observed = connection.status
+            let observedAt = ProcessInfo.processInfo.systemUptime
             Task { @MainActor in
                 // Ignore notifications queued before a preferences reload rebound the session.
                 guard let self, self.connection === connection else { return }
+                self.startupWaitPolicy?.observe(observed, at: observedAt)
                 if let ids = self.observationIDs {
                     DiagnosticsLog.record("vpn.status.notification", operation: ids.operation, attempt: ids.attempt,
-                                          details: "status=\(connection.status.rawValue)")
+                                          details: "status=\(observed.rawValue)")
                 }
+                guard self.observesStatus else { return }
                 self.status = connection.status
                 self.connectedDate = connection.connectedDate
                 if connection.status == .disconnected {
@@ -317,7 +362,11 @@ public class ExtensionProfile: ObservableObject {
         #endif
         // Capture the current snapshot before preparing the candidate. The
         // post-connect write is compare-and-swap: a newer concurrent change wins.
+        #if os(iOS)
+        let revision = desiredRevisionForStart()
+        #else
         let expectedDesiredOptions = currentDesiredStartOptionsForWrite()
+        #endif
         DiagnosticsLog.configureSharedDirectory(FilePath.hasSharedContainer ? FilePath.sharedDirectory : nil)
         let operationID = UUID().uuidString
         let firstAttemptID = UUID().uuidString
@@ -340,13 +389,16 @@ public class ExtensionProfile: ObservableObject {
         options["diagnosticOperationID"] = NSString(string: operationID)
         options["diagnosticSessionID"] = NSString(string: DiagnosticsLog.session)
         options["diagnosticAttemptID"] = NSString(string: firstAttemptID)
+        #if os(iOS)
+        if let revision { options[ExtensionStartOptions.expectedRevisionKey] = revision as NSString }
+        #endif
         do {
             defer { observationIDs = nil }
             let issuedAttempt = try await connectWithOneSessionRecovery(options)
-            DiagnosticsLog.record("vpn.session.connected", result: .pass, operation: operationID,
+            DiagnosticsLog.record("vpn.session.connected", result: .pass, operation: operationID, attempt: issuedAttempt,
                                   details: "requestedAttempt=\(issuedAttempt ?? "none")")
             #if os(iOS)
-            confirmStart(operation: operationID, issued: issuedAttempt, options: options, expected: expectedDesiredOptions)
+            confirmStart(operation: operationID, issued: issuedAttempt)
             #else
             DiagnosticsLog.record("vpn.start.connected", result: .pass, operation: operationID, attempt: issuedAttempt)
             persistConnectedSnapshot(options: options, expected: expectedDesiredOptions, operation: operationID)
@@ -365,16 +417,13 @@ public class ExtensionProfile: ObservableObject {
     // A small read-only reply names the successful start from inside the provider.
     // It is asynchronous so a missing receipt never delays or restarts a live VPN.
     #if os(iOS)
-    private func confirmStart(operation: String, issued: String?, options: [String: NSObject], expected: [String: NSObject]?) {
+    private func confirmStart(operation: String, issued: String?) {
         guard let session = connection as? NETunnelProviderSession, session.status == .connected else { return }
         do {
+            DiagnosticsLog.record("vpn.receipt.request", operation: operation, attempt: issued)
             try session.sendProviderMessage(Data((VPNStartReceipt.prefix + operation).utf8)) { data in
-                Task { @MainActor in
-                    guard let data, data.count <= 16384,
-                          let receipt = try? JSONDecoder().decode(VPNStartReceipt.self, from: data) else {
-                        DiagnosticsLog.record("vpn.start.attribution", operation: operation, details: "providerReplyUnavailable")
-                        return
-                    }
+                do {
+                    let receipt = try VPNStartReceipt.decodeReply(data)
                     DiagnosticsLog.record("vpn.start.attribution", operation: operation,
                         details: "providerOperation=\(receipt.operation ?? "external") providerAttempt=\(receipt.attempt ?? "none") \(receipt.group)")
                     for line in receipt.stages.prefix(24) {
@@ -386,8 +435,9 @@ public class ExtensionProfile: ObservableObject {
                         return
                     }
                     DiagnosticsLog.record("vpn.start.connected", result: .pass, operation: operation, attempt: issued)
-                    guard self.connection === session, session.status == .connected else { return }
-                    self.persistConnectedSnapshot(options: options, expected: expected, operation: operation)
+                } catch {
+                    DiagnosticsLog.record("vpn.start.attribution", operation: operation, attempt: issued,
+                        details: "providerReplyUnavailable reason=\(error) bytes=\(data?.count ?? 0)")
                 }
             }
         } catch {
@@ -395,22 +445,29 @@ public class ExtensionProfile: ObservableObject {
                                   errorCode: (error as NSError).code, details: "providerMessageFailed")
         }
     }
-    #endif
+    private func desiredRevisionForStart() -> String? {
+        guard FilePath.hasSharedContainer else { return nil }
+        do {
+            return try ExtensionStartOptions.revision(at: FilePath.sharedDirectory.appendingPathComponent(ExtensionStartOptions.snapshotFileName))
+        } catch {
+            let error = error as NSError
+            DiagnosticsLog.record("vpn.snapshot.revision", result: .fail, errorDomain: error.domain, errorCode: error.code)
+            return nil
+        }
+    }
+    #else
 
     private func persistConnectedSnapshot(options: [String: NSObject], expected: [String: NSObject]?, operation: String) {
         guard FilePath.hasSharedContainer else { return }
-        var persistable = options
-        for key in ["diagnosticOperationID", "diagnosticSessionID", "diagnosticAttemptID"] {
-            persistable.removeValue(forKey: key)
-        }
         do {
-            try persistDesiredStartOptions(persistable, expectedCurrent: expected)
+            try persistDesiredStartOptions(ExtensionStartOptions.persistable(options), expectedCurrent: expected)
             DiagnosticsLog.record("vpn.snapshot.persist", result: .pass, operation: operation)
         } catch {
             DiagnosticsLog.record("vpn.snapshot.persist", result: .fail, operation: operation,
                                   errorDomain: (error as NSError).domain, errorCode: (error as NSError).code)
         }
     }
+    #endif
 
     /// The first Packet Tunnel launch after replacing a re-signed IPA can fail
     /// while iOS is still disposing a previous PluginKit session. Do not report
@@ -530,7 +587,8 @@ public class ExtensionProfile: ObservableObject {
     private func awaitConnected(timeout: TimeInterval = 20, operationID: String?, attemptID: String?) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var lastReportedStatus: Int?
-        var observation = VPNStartupWaitPolicy()
+        if startupWaitPolicy == nil { startupWaitPolicy = VPNStartupWaitPolicy(startedAt: ProcessInfo.processInfo.systemUptime) }
+        defer { startupWaitPolicy = nil }
         while ProcessInfo.processInfo.systemUptime < deadline {
             try Task.checkCancellation()
             guard let connection else {
@@ -551,7 +609,7 @@ public class ExtensionProfile: ObservableObject {
                     NSLocalizedDescriptionKey: "VPN configuration became invalid during startup."
                 ])
             }
-            if observation.shouldFail(status: connection.status, now: ProcessInfo.processInfo.systemUptime) {
+            if startupWaitPolicy?.shouldFail(status: connection.status, now: ProcessInfo.processInfo.systemUptime) == true {
                 var disconnectError: NSError?
                 if #available(iOS 16.0, macOS 13.0, tvOS 17.0, *) {
                     DiagnosticsLog.record("vpn.lastError.query", operation: operationID, attempt: attemptID)
@@ -566,14 +624,15 @@ public class ExtensionProfile: ObservableObject {
                 }
                 // The status can change during the asynchronous system query.
                 // Never retry a connection that has started in the meantime.
-                guard self.connection === connection, connection.status == .disconnected else {
-                    observation = VPNStartupWaitPolicy()
+                guard self.connection === connection, connection.status == .disconnected,
+                      startupWaitPolicy?.shouldFail(status: connection.status, now: ProcessInfo.processInfo.systemUptime) == true else {
                     continue
                 }
+                let underlying = disconnectError?.userInfo[NSUnderlyingErrorKey] as? NSError
                 DiagnosticsLog.record("vpn.await.disconnected", result: .fail, operation: operationID,
                                       attempt: attemptID, errorDomain: disconnectError?.domain,
                                       errorCode: disconnectError?.code,
-                                      details: "stable disconnected before connection")
+                                      details: "stable disconnected before connection underlying=\(underlying?.domain ?? "none")/\(underlying?.code ?? 0)")
                 var info: [String: Any] = [
                     NSLocalizedDescriptionKey: "VPN remained disconnected during startup.",
                     "VPNStartStage": "awaitConnected"
@@ -680,6 +739,8 @@ public class ExtensionProfile: ObservableObject {
             }
             DiagnosticsLog.record("vpn.rebindConnection", operation: operationID, attempt: attemptID)
             stage = "startVPNTunnel"
+            startupWaitPolicy = VPNStartupWaitPolicy(startedAt: ProcessInfo.processInfo.systemUptime)
+            if observer == nil { rebindConnection() }
             guard let connection else {
                 throw NSError(domain: "ExtensionProfile.Start", code: 2, userInfo: [
                     NSLocalizedDescriptionKey: "VPN session unavailable after reloading preferences."
@@ -908,8 +969,15 @@ public class ExtensionProfile: ObservableObject {
             return
         }
         // Keep old desired/last-good until a new connection is confirmed.
+        #if os(iOS)
+        let revision = desiredRevisionForStart()
+        #else
         let expectedDesiredOptions = currentDesiredStartOptionsForWrite()
+        #endif
         var options = try await prepareStartOptions()
+        #if os(iOS)
+        if let revision { options[ExtensionStartOptions.expectedRevisionKey] = revision as NSString }
+        #endif
         let operation = UUID().uuidString
         let attempt = UUID().uuidString
         options["diagnosticOperationID"] = NSString(string: operation)
@@ -929,7 +997,9 @@ public class ExtensionProfile: ObservableObject {
             let issued = try await start(with: options)
             try await awaitConnected(operationID: operation, attemptID: attempt)
             #if os(iOS)
-            confirmStart(operation: operation, issued: issued ? attempt : nil, options: options, expected: expectedDesiredOptions)
+            DiagnosticsLog.record("vpn.session.connected", result: .pass, operation: operation, attempt: issued ? attempt : nil,
+                                  details: "restart")
+            confirmStart(operation: operation, issued: issued ? attempt : nil)
             #else
             if issued { persistConnectedSnapshot(options: options, expected: expectedDesiredOptions, operation: operation) }
             #endif

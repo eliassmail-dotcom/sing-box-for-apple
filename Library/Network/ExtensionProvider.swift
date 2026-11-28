@@ -92,11 +92,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         guard let lastGoodStartOptionsURL else { return }
         // Same invariant as the app-side desired snapshot: correlation
         // identifiers stay in the live payload only, never in persisted files.
-        var persistable = options
-        for key in ["diagnosticOperationID", "diagnosticSessionID", "diagnosticAttemptID"] {
-            persistable.removeValue(forKey: key)
-        }
-        let data = try ExtensionStartOptions.encode(persistable)
+        let data = try ExtensionStartOptions.encode(ExtensionStartOptions.persistable(options))
         try data.write(to: lastGoodStartOptionsURL, options: .atomic)
     }
 
@@ -236,6 +232,9 @@ open class ExtensionProvider: NEPacketTunnelProvider {
                             details: "origin=\(operationID != nil ? "app" : "external")")
         await startedSession.set(nil, nil)
         DiagnosticsLog.configureSharedDirectory(FilePath.hasSharedContainer ? FilePath.sharedDirectory : nil)
+        #if os(iOS)
+        defer { DiagnosticsLog.shareEarlyTunnelEvents() }
+        #endif
         DiagnosticsLog.record("appgroup.access",
                             result: FilePath.hasSharedContainer ? .pass : .fail,
                             details: AppConfiguration.signingDiagnostics)
@@ -310,11 +309,8 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             }
         #endif
 
-        var effectiveOptions = try resolveStartOptions(startOptions, operationID: operationID, attemptID: attemptID)
-        // Correlation metadata belongs to the live diagnostic context only.
-        for key in ["diagnosticOperationID", "diagnosticSessionID", "diagnosticAttemptID"] {
-            effectiveOptions.removeValue(forKey: key)
-        }
+        let requestedOptions = try resolveStartOptions(startOptions, operationID: operationID, attemptID: attemptID)
+        let effectiveOptions = ExtensionStartOptions.persistable(requestedOptions)
         do {
             try validateStartOptions(effectiveOptions)
             DiagnosticsLog.record("tunnel.options.validated", result: .pass, operation: operationID, attempt: attemptID)
@@ -438,6 +434,20 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         }
         // Promote only after the service has actually started. A failed candidate
         // must never replace the previous last-known-good configuration.
+        #if os(iOS)
+        if FilePath.hasSharedContainer, let startOptionsURL,
+           startOptions?["configContent"] != nil, operationID != nil {
+            do {
+                let committed = try ExtensionStartOptions.commitSuccessfulStart(requestedOptions, to: startOptionsURL)
+                DiagnosticsLog.record("tunnel.snapshot.persist", result: committed ? .pass : .unknown,
+                                      operation: operationID, attempt: attemptID, details: committed ? nil : "noExpectedRevisionOrIDs")
+            } catch {
+                let error = error as NSError
+                DiagnosticsLog.record("tunnel.snapshot.persist", result: .fail, operation: operationID, attempt: attemptID,
+                                      errorDomain: error.domain, errorCode: error.code)
+            }
+        }
+        #endif
         do {
             try persistLastGoodStartOptions(effectiveOptions)
             DiagnosticsLog.record("tunnel.lastgood.persist", result: .pass, operation: operationID, attempt: attemptID)
@@ -629,6 +639,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         if messageData.count == prefix.utf8.count + 36,
            let message = String(data: messageData, encoding: .utf8), message.hasPrefix(prefix),
            let id = UUID(uuidString: String(message.dropFirst(prefix.count))) {
+            DiagnosticsLog.record("tunnel.receipt.request", operation: id.uuidString)
             let (operation, attempt) = await startedSession.ids()
             let stages: [String]
             if FilePath.hasSharedContainer {
@@ -636,8 +647,11 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             } else {
                 stages = await Task.detached(priority: .utility) { DiagnosticsLog.startStages(operation: id.uuidString) }.value
             }
-            return try? JSONEncoder().encode(VPNStartReceipt(operation: operation, attempt: attempt,
-                                                             group: AppConfiguration.signingDiagnostics, stages: stages))
+            let reply = try? JSONEncoder().encode(VPNStartReceipt(operation: operation, attempt: attempt,
+                                                                  group: AppConfiguration.signingDiagnostics, stages: stages))
+            DiagnosticsLog.record("tunnel.receipt.reply", result: reply == nil ? .fail : .pass,
+                                  operation: id.uuidString, attempt: attempt, details: "bytes=\(reply?.count ?? 0)")
+            return reply
         }
         #endif
         // The control command must be recognized BEFORE the legacy settings
