@@ -38,6 +38,7 @@ public struct LocalGeneratorView: View {
         let query: [String: String]
         let variables: [String: String]
         let profileName: String
+        let pastedSubscription: String?
     }
 
     public init() {}
@@ -282,6 +283,7 @@ public struct LocalGeneratorView: View {
               let data = try? Data(contentsOf: url),
               let saved = try? JSONDecoder().decode(SavedSettings.self, from: data) else { return }
         subscriptionURL = saved.subscriptionURL
+        pastedSubscription = saved.pastedSubscription ?? ""
         query = saved.query
         variables = saved.variables
         profileName = saved.profileName
@@ -289,7 +291,7 @@ public struct LocalGeneratorView: View {
 
     private func saveSettings() throws {
         let url = try LocalGeneratorEngine.privateStorageURL("settings.json")
-        let settings = SavedSettings(subscriptionURL: subscriptionURL, query: query, variables: variables, profileName: profileName)
+        let settings = SavedSettings(subscriptionURL: subscriptionURL, query: query, variables: variables, profileName: profileName, pastedSubscription: pastedSubscription.isEmpty ? nil : pastedSubscription)
         let data = try JSONEncoder().encode(settings)
         try data.write(to: url, options: [.atomic, .completeFileProtection])
     }
