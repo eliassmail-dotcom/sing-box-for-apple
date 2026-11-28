@@ -8,6 +8,7 @@ struct CS01Rule: Codable, Hashable, Identifiable {
     var action = "exclude"
     var match = "contains"
     var value = ""
+    var exclusionScope: String? = nil
 }
 
 struct CS01Override: Codable, Hashable {
@@ -84,6 +85,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let present: Bool?
     let userAllowed: Bool?
     let userReason: String?
+    let exclusionMatched: Bool?
     let supported: Bool?
     let supportReason: String?
     let profileEligible: Bool?
@@ -107,7 +109,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
         case profileID, profileTechnical
         case transport, security, server, port, sni, white, russia, gemini
         case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON, effectiveJSON
-        case present, userAllowed, userReason, supported, supportReason, profileEligible, profileReason, included, logicalRelation, labels
+        case present, userAllowed, userReason, exclusionMatched, supported, supportReason, profileEligible, profileReason, included, logicalRelation, labels
     }
     var reasonText: String { Self.describe(reason) }
     static func describe(_ reason: String) -> String {
@@ -338,8 +340,12 @@ struct CS01Store: Codable {
         guard let pair = mapping[key] else { return [] }
         let value = key == "gemini" ? CS01Settings.geminiNameParts(variables[pair.0]) : (variables[pair.0] ?? pair.1)
         let parts = value.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let russiaParts = (variables["RUSSIA_CHAIN_NODE_NAME_PARTS"] ?? "Россия").split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
-        return parts.filter { key != "exclude" || !russiaParts.contains($0.lowercased()) }.map { CS01Rule(value: $0) }
+        if key == "exclude" {
+            return parts.map { CS01Rule(value: $0, exclusionScope: "nonRussia") }
+                + ["выбор", "авто выбор", "автовыбор", "осталось"].map { CS01Rule(value: $0, exclusionScope: "all") }
+                + ["список", "списки"].map { CS01Rule(value: $0, exclusionScope: "nonWhite") }
+        }
+        return parts.map { CS01Rule(value: $0) }
     }
 }
 #endif
