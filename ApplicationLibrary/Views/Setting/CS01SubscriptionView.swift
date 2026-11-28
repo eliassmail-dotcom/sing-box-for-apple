@@ -111,7 +111,10 @@ final class CS01Session: ObservableObject {
             let validated = try await LocalGeneratorEngine.validateGraph(json,query:query)
             let signature = try CS01GraphEvidence.signature(raw:raw,env:env,query:query,policy:store.policy)
             let evidence = CS01GraphEvidence(signature:signature,generatedAt:Date(),coreValidated:validated,rows:graph)
+            var next = store; next.updatePassports(graph)
+            try next.save(key)
             try evidence.save(sourceID:sourceID)
+            store = next
             coreValidated = validated; graphDate = evidence.generatedAt
         } catch {
             generationError = "CORE_OR_GRAPH_VALIDATION_FAILED"
@@ -927,7 +930,11 @@ private struct CS01ArchiveView: View {
                     LabeledContentBackport("Node ID", value: record.id.uuidString)
                     LabeledContentBackport("Первое обнаружение", value: record.firstSeenAt.formatted())
                     LabeledContentBackport("Последнее обнаружение", value: record.lastSeenAt.formatted())
-                    if let snapshot = record.lastSnapshot { CS01TechnicalSections(json: snapshot.sourceJSON); CS01TechnicalSections(json: snapshot.normalizedJSON) }
+                    if let snapshot = record.lastSnapshot {
+                        Section("Исходные") { CS01TechnicalSections(json: snapshot.sourceJSON) }
+                        Section("Нормализованные") { CS01TechnicalSections(json: snapshot.normalizedJSON) }
+                        if let effective = snapshot.effectiveJSON { Section("Последние итоговые") { CS01TechnicalSections(json: effective) } }
+                    }
                 }.navigationTitle(record.name)
             } label: {
             VStack(alignment: .leading, spacing: 4) {
