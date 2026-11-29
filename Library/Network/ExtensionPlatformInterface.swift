@@ -1,5 +1,6 @@
 import Foundation
 import Libbox
+import Network
 import NetworkExtension
 import os
 import UserNotifications
@@ -216,7 +217,7 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
             // for each new service. Never retain or close a Go-owned descriptor.
             let signature = TUNNetworkSettingsKey(settings)
             if let fd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32,
-               fd >= 0, fcntl(fd, F_GETFD) != -1,
+               TUNSettingsReuseState.isOpen(fd),
                tunReuse.matches(signature, fd: fd) {
                 networkSettings = settings
                 ret0_.pointee = fd
@@ -225,26 +226,33 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
             }
             let generation = tunReuse.invalidate()
         #endif
-        networkSettings = settings
         try await tunnel.setTunnelNetworkSettings(settings)
+        networkSettings = settings
 
         if let tunFd = tunnel.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32 {
             #if os(iOS)
-                if tunFd >= 0, fcntl(tunFd, F_GETFD) != -1 {
-                    tunReuse.recordApplied(signature, fd: tunFd, generation: generation)
-                }
+            if TUNSettingsReuseState.isOpen(tunFd) {
+                tunReuse.recordApplied(signature, fd: tunFd, generation: generation)
                 DiagnosticsLog.record("tunnel.tun.configure", result: .pass)
-            #endif
+                ret0_.pointee = tunFd
+                return
+            }
+            #else
             ret0_.pointee = tunFd
             return
+            #endif
         }
 
         let tunFdFromLoop = LibboxGetTunnelFileDescriptor()
-        if tunFdFromLoop != -1 {
-            ret0_.pointee = tunFdFromLoop
-        } else {
+        #if os(iOS)
+        let validFallback = TUNSettingsReuseState.isOpen(tunFdFromLoop)
+        #else
+        let validFallback = tunFdFromLoop != -1
+        #endif
+        guard validFallback else {
             throw NSError(domain: "ExtensionPlatformInterface", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "Missing file descriptor")])
         }
+        ret0_.pointee = tunFdFromLoop
     }
 
     public func usePlatformAutoDetectControl() -> Bool {
@@ -303,34 +311,29 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         tunnel.writeMessage(message)
     }
 
-    private var nwMonitor: NWPathMonitor?
-    private var lastNetworkPath: String?
-
     public func startDefaultInterfaceMonitor(_ listener: LibboxInterfaceUpdateListenerProtocol?) throws {
-        guard let listener else {
-            return
-        }
+        guard let listener else { return }
         let monitor = NWPathMonitor()
-        nwMonitor = monitor
-        let semaphore = DispatchSemaphore(value: 0)
-        monitor.pathUpdateHandler = { path in
-            self.onUpdateDefaultInterface(listener, path)
-            semaphore.signal()
-            monitor.pathUpdateHandler = { path in
-                self.onUpdateDefaultInterface(listener, path)
+        // A new Go listener must receive its initial interface even if the
+        // previous service saw exactly the same Wi-Fi/cellular path.
+        var lastNetworkPath: String?
+        let registration = VPNPathRegistration(cancel: { monitor.cancel() })
+        monitor.pathUpdateHandler = { [weak self, weak registration] path in
+            guard let self, let registration, registration.isActive else { return }
+            let networkPath = self.describeNetworkPath(path)
+            listener.updateNetworkPath(networkPath)
+            if networkPath != lastNetworkPath {
+                lastNetworkPath = networkPath
+                self.updateDefaultInterface(listener, path)
             }
+            registration.delivered()
         }
-        monitor.start(queue: DispatchQueue.global())
-        semaphore.wait()
+        guard tunnel.paths.install(registration, monitor: monitor) else { throw CancellationError() }
+        monitor.start(queue: DispatchQueue(label: "org.yc.vpn.path"))
+        try registration.waitForFirstUpdate()
     }
 
-    private func onUpdateDefaultInterface(_ listener: LibboxInterfaceUpdateListenerProtocol, _ path: Network.NWPath) {
-        let networkPath = describeNetworkPath(path)
-        listener.updateNetworkPath(networkPath)
-        if networkPath == lastNetworkPath {
-            return
-        }
-        lastNetworkPath = networkPath
+    private func updateDefaultInterface(_ listener: LibboxInterfaceUpdateListenerProtocol, _ path: Network.NWPath) {
         guard path.status != .unsatisfied,
               let defaultInterface = path.availableInterfaces.first
         else {
@@ -377,13 +380,11 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
     }
 
     public func closeDefaultInterfaceMonitor(_: LibboxInterfaceUpdateListenerProtocol?) throws {
-        nwMonitor?.cancel()
-        nwMonitor = nil
-        lastNetworkPath = nil
+        tunnel.paths.closeMonitor()
     }
 
     public func getInterfaces() throws -> LibboxNetworkInterfaceIteratorProtocol {
-        guard let nwMonitor else {
+        guard let nwMonitor = tunnel.paths.currentMonitor else {
             throw NSError(domain: "ExtensionPlatformInterface", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "NWMonitor not started")])
         }
         let path = nwMonitor.currentPath
@@ -590,8 +591,7 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
             tunReuse.invalidate()
         #endif
         networkSettings = nil
-        nwMonitor?.cancel()
-        nwMonitor = nil
+        tunnel.paths.closeMonitor()
         #if os(macOS)
             neighborCallbackListener?.invalidate()
             neighborCallbackListener = nil

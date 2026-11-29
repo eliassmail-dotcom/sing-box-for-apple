@@ -78,6 +78,10 @@ enum ExtensionStartOptions {
         try writeSnapshot(options, to: url, expected: .contents(expectedCurrent))
     }
 
+    static func writeSnapshot(_ options: [String: NSObject], to url: URL, expectedRevision: String) throws {
+        try writeSnapshot(options, to: url, expected: .revision(expectedRevision))
+    }
+
     private static func writeSnapshot(_ options: [String: NSObject], to url: URL, expected: Expected) throws {
         // POSIX record locks serialize processes, but two callers in the same
         // process share a lock owner.

@@ -472,17 +472,15 @@ public class ExtensionProfile: ObservableObject {
     }
     #endif
 
-    /// The first Packet Tunnel launch after replacing a re-signed IPA can fail
-    /// while iOS is still disposing a previous PluginKit session. Do not report
-    /// a successful session as failed, and never loop indefinitely. This only
-    /// retries once after iOS has returned to the disconnected state; a bad
-    /// entitlement or config will still surface as an error.
+    /// One fallback after an observed launch failure. A disconnect alone cannot
+    /// identify which component failed to activate the provider.
     /// Returns the issued attempt, if any. Only a provider receipt establishes attribution.
     private func connectWithOneSessionRecovery(_ options: [String: NSObject]) async throws -> String? {
         let operationID = options["diagnosticOperationID"] as? String
         let attemptID = options["diagnosticAttemptID"] as? String
+        var issued = false
         do {
-            let issued = try await start(with: options)
+            issued = try await start(with: options)
             try await awaitConnected(operationID: operationID, attemptID: attemptID)
             return issued ? attemptID : nil
         } catch {
@@ -491,11 +489,11 @@ public class ExtensionProfile: ObservableObject {
             DiagnosticsLog.record("vpn.attempt.failed", result: .fail, operation: operationID, attempt: attemptID,
                                   errorDomain: firstError.domain, errorCode: firstError.code)
             // Never reset a live or still-connecting tunnel.
-            let recoveryAllowed = manager != nil && connection?.status == .disconnected
+            let recoveryAllowed = manager != nil && VPNRecoveryDecision.allows(firstError, issued: issued, status: connection?.status)
             DiagnosticsLog.record("vpn.recovery.decision", result: .unknown,
                                    operation: operationID, attempt: attemptID,
                                    details: "first=\(firstError.domain)/\(firstError.code) status=\(connection?.status.rawValue ?? -1) allowed=\(recoveryAllowed)")
-            guard let manager, connection?.status == .disconnected else {
+            guard let manager, recoveryAllowed else {
                 throw error
             }
             logger.warning("Initial VPN start failed (\(firstError.domain, privacy: .public)/\(firstError.code)); reloading NetworkExtension preferences and retrying once")
@@ -631,6 +629,7 @@ public class ExtensionProfile: ObservableObject {
                       startupWaitPolicy?.shouldFail(status: connection.status, now: ProcessInfo.processInfo.systemUptime) == true else {
                     continue
                 }
+                VPNActivationTrace.mark("host.disconnected", operation: operationID, attempt: attemptID)
                 let underlying = disconnectError?.userInfo[NSUnderlyingErrorKey] as? NSError
                 DiagnosticsLog.record("vpn.await.disconnected", result: .fail, operation: operationID,
                                       attempt: attemptID, errorDomain: disconnectError?.domain,
@@ -765,6 +764,8 @@ public class ExtensionProfile: ObservableObject {
                 let configBytes = (options["configContent"] as? NSString)?.lengthOfBytes(using: String.Encoding.utf8.rawValue) ?? 0
                 DiagnosticsLog.record("vpn.start.request", operation: operationID, attempt: attemptID,
                                       details: "configUTF8Bytes=\(configBytes) keys=\(options.count) sessionGeneration=\(connectionGeneration)")
+                VPNActivationTrace.mark("host.issue", operation: operationID, attempt: attemptID)
+                DiagnosticsLog.record("vpn.activation.identity", operation: operationID, attempt: attemptID, details: VPNActivationTrace.identity)
                 try await recorded("vpn.startVPNTunnel") {
                     try providerSession.startTunnel(options: options)
                 }
@@ -846,13 +847,23 @@ public class ExtensionProfile: ObservableObject {
         if isMock {
             return
         }
+        try beginTransition()
+        defer { endTransition() }
+        var revision: String?
+        #if os(iOS)
+        if FilePath.hasSharedContainer {
+            revision = try ExtensionStartOptions.revision(at: FilePath.sharedDirectory.appendingPathComponent(ExtensionStartOptions.snapshotFileName))
+        }
+        #endif
         let options = try await prepareStartOptions()
-        let data = try ExtensionStartOptions.encode(options)
-        guard let session = connection as? NETunnelProviderSession else {
+        let request = UUID()
+        let data = try VPNReloadIPC.request(options, id: request, expectedRevision: revision)
+        guard let session = connection as? NETunnelProviderSession, session.status == .connected else {
             throw NSError(domain: "ExtensionStartOptions", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "Tunnel session unavailable",
             ])
         }
+        DiagnosticsLog.record("vpn.reload.request", operation: request.uuidString)
         let response = try await withCheckedThrowingContinuation { continuation in
             do {
                 try session.sendProviderMessage(data) { response in
@@ -862,11 +873,14 @@ public class ExtensionProfile: ObservableObject {
                 continuation.resume(throwing: error)
             }
         }
-        if let response, !response.isEmpty {
-            let message = String(data: response, encoding: .utf8) ?? "Unknown error"
-            throw NSError(domain: "ExtensionStartOptions", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: message,
-            ])
+        do {
+            try VPNReloadIPC.verify(response, id: request)
+            DiagnosticsLog.record("vpn.reload.confirmed", result: .pass, operation: request.uuidString)
+        } catch {
+            DiagnosticsLog.record("vpn.reload.unconfirmed", result: .fail, operation: request.uuidString,
+                                  errorDomain: (error as NSError).domain, errorCode: (error as NSError).code,
+                                  details: "replyBytes=\(response?.count ?? 0)")
+            throw error
         }
         // The Packet Tunnel provider atomically commits the desired snapshot
         // before acknowledging this message. Do not perform a second, unlocked
@@ -956,7 +970,11 @@ public class ExtensionProfile: ObservableObject {
             }
             manager.isOnDemandEnabled = false
             try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            rebindConnection()
         }
+        let target = manager.connection
+        #if !os(iOS)
         do {
             try await Task.detached(priority: .userInitiated) {
                 try LibboxNewStandaloneCommandClient()!.serviceClose()
@@ -964,7 +982,13 @@ public class ExtensionProfile: ObservableObject {
         } catch {
             logger.debug("serviceClose error: \(error.localizedDescription)")
         }
-        manager.connection.stopVPNTunnel()
+        #endif
+        // On iOS stopTunnel owns the service, socket, TUN and monitors. A
+        // separate command-client close would stop the same service twice.
+        try await VPNStopObservation.wait(object: target, status: { target.status },
+                                          request: { target.stopVPNTunnel() })
+        status = target.status
+        connectedDate = target.connectedDate
     }
 
     public func restart() async throws {
@@ -992,14 +1016,6 @@ public class ExtensionProfile: ObservableObject {
         options["diagnosticSessionID"] = NSString(string: DiagnosticsLog.session)
         defer { observationIDs = nil }
         try await stopImpl()
-        var waitSeconds = 0
-        while status != .disconnected {
-            try await Task.sleep(nanoseconds: NSEC_PER_SEC)
-            waitSeconds += 1
-            if waitSeconds >= 5 {
-                throw NSError(domain: "ExtensionProfile", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "Restart service timeout")])
-            }
-        }
         do {
             let issued = try await start(with: options)
             try await awaitConnected(operationID: operation, attemptID: attempt)

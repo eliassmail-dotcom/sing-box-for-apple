@@ -20,17 +20,14 @@ private struct LXWidgetControlRequest: Decodable {
 open class ExtensionProvider: NEPacketTunnelProvider {
     private static let logger = Logger(category: "ExtensionProvider")
 
-    private actor StartedSession {
-        var operation: String?
-        var attempt: String?
-
-        func set(_ op: String?, _ id: String?) { operation = op; attempt = id }
-        func ids() -> (String?, String?) { (operation, attempt) }
-    }
-    private let startedSession = StartedSession()
+    private let serviceQueue = VPNServiceQueue()
+    let paths = VPNPathMonitorOwner()
+    private var acceptingControls = false
+    private var activeOperation: String?
+    private var activeAttempt: String?
 
     public private(set) var commandServer: LibboxCommandServer?
-    private lazy var platformInterface = ExtensionPlatformInterface(self)
+    private var platformInterface: ExtensionPlatformInterface?
     public var tunnelOptions: [String: NSObject]?
     private var startOptionsURL: URL?
     private var lastGoodStartOptionsURL: URL?
@@ -212,11 +209,12 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     #endif
 
     override public init() {
+        VPNActivationTrace.mark("provider.init.begin")
         #if !os(iOS)
         Self.installCrashReporting()
         #endif
         super.init()
-        DiagnosticsLog.record("tunnel.init.ready")
+        DiagnosticsLog.record("tunnel.init.ready", details: VPNActivationTrace.identity)
     }
 
     override open func startTunnel(options startOptions: [String: NSObject]?) async throws {
@@ -225,12 +223,13 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         // group. The tunnel may be started by the app (with diagnostic
         // identifiers in the options) or externally (Control Center control,
         // On Demand) with snapshot-only options; both paths are visible.
+        paths.beginSession()
         let tunnelStartBegan = Date()
         let operationID = startOptions?["diagnosticOperationID"] as? String
         let attemptID = startOptions?["diagnosticAttemptID"] as? String ?? UUID().uuidString
+        VPNActivationTrace.mark("provider.start", operation: operationID, attempt: attemptID)
         DiagnosticsLog.record("tunnel.start.entered", operation: operationID, attempt: attemptID,
                             details: "origin=\(operationID != nil ? "app" : "external")")
-        await startedSession.set(nil, nil)
         DiagnosticsLog.configureSharedDirectory(FilePath.hasSharedContainer ? FilePath.sharedDirectory : nil)
         #if os(iOS)
         defer { DiagnosticsLog.shareEarlyTunnelEvents() }
@@ -250,8 +249,18 @@ open class ExtensionProvider: NEPacketTunnelProvider {
                               durationMs: Int((ProcessInfo.processInfo.systemUptime - crashStart) * 1000))
         #endif
         do {
-            try await startTunnelBody(startOptions, operationID: operationID, attemptID: attemptID)
-            await startedSession.set(operationID, attemptID)
+            try await serviceQueue.perform { [self] in
+                guard !acceptingControls else { throw ExtensionStartupError("VPN service already running") }
+                do {
+                    try startTunnelBody(startOptions, operationID: operationID, attemptID: attemptID)
+                    activeOperation = operationID
+                    activeAttempt = attemptID
+                    acceptingControls = true
+                } catch {
+                    releaseServiceResources()
+                    throw error
+                }
+            }
             DiagnosticsLog.record("tunnel.start.completed", result: .pass, operation: operationID,
                                 attempt: attemptID,
                                 durationMs: Int(Date().timeIntervalSince(tunnelStartBegan) * 1000))
@@ -264,7 +273,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func startTunnelBody(_ startOptions: [String: NSObject]?, operationID: String?, attemptID: String?) async throws {
+    private func startTunnelBody(_ startOptions: [String: NSObject]?, operationID: String?, attemptID: String?) throws {
         #if os(iOS)
             Self.logger.info("Packet Tunnel startTunnel entered")
             // The validated config is supplied by the containing app through
@@ -391,15 +400,18 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         LibboxDiscardPowerReportDraft()
 
         var error: NSError?
-        commandServer = LibboxNewCommandServer(platformInterface, platformInterface, &error)
-        if let error {
+        let platform = ExtensionPlatformInterface(self)
+        platformInterface = platform
+        commandServer = LibboxNewCommandServer(platform, platform, &error)
+        guard let commandServer, error == nil else {
+            let error = error ?? NSError(domain: "ExtensionProvider.CommandServer", code: 1)
             DiagnosticsLog.record("tunnel.command.create", result: .fail, operation: operationID, attempt: attemptID,
                                    errorDomain: error.domain, errorCode: error.code)
             throw ExtensionStartupError("(packet-tunnel): create command server error: \(error.localizedDescription)")
         }
         DiagnosticsLog.record("tunnel.command.create", result: .pass, operation: operationID, attempt: attemptID)
         do {
-            try commandServer!.start()
+            try commandServer.start()
             DiagnosticsLog.record("tunnel.command.start", result: .pass, operation: operationID, attempt: attemptID)
         } catch {
             let nsError = error as NSError
@@ -418,7 +430,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
 
         do {
             let serviceBegan = Date()
-            try await startService()
+            try startService()
             DiagnosticsLog.record("tunnel.service.start", result: .pass, operation: operationID, attempt: attemptID,
                                    durationMs: Int(Date().timeIntervalSince(serviceBegan) * 1000))
         } catch {
@@ -458,9 +470,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         }
         writeMessage("(packet-tunnel): Here I stand")
         #if os(iOS)
-            if let commandServer {
-                screenStateObserver = ScreenStateObserver(commandServer: commandServer)
-            }
+            screenStateObserver = ScreenStateObserver(commandServer: commandServer)
         #endif
         #if os(macOS)
             if Variant.useSystemExtension {
@@ -480,19 +490,20 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func startService() async throws {
+    private func startService() throws {
+        guard let commandServer else { throw ExtensionStartupError("VPN command server unavailable") }
         guard let configContent = tunnelOptions?["configContent"] as? String else {
             throw ExtensionStartupError("(packet-tunnel) error: missing configContent in tunnel options")
         }
 
         let options = LibboxOverrideOptions()
         do {
-            try commandServer!.startOrReloadService(configContent, options: options)
+            try commandServer.startOrReloadService(configContent, options: options)
         } catch {
             throw ExtensionStartupError("(packet-tunnel) error: start service: \(error.localizedDescription)")
         }
         #if os(macOS)
-            if !Variant.useSystemExtension, commandServer!.needWIFIState() {
+            if !Variant.useSystemExtension, commandServer.needWIFIState() {
                 locationManager = CLLocationManager()
                 locationDelegate = stubLocationDelegate()
                 locationManager!.delegate = locationDelegate
@@ -513,37 +524,54 @@ open class ExtensionProvider: NEPacketTunnelProvider {
 
     #endif
 
-    func stopService() {
+    func stopService() { serviceQueue.sync { stopServiceLocked() } }
+
+    private func stopServiceLocked() {
         do {
             try commandServer?.closeService()
         } catch {
             writeMessage("(packet-tunnel) stop service: \(error.localizedDescription)")
         }
-        platformInterface.reset()
+        platformInterface?.reset()
     }
 
     func reloadService() async throws {
+        try await serviceQueue.perform { [self] in try reloadServiceLocked() }
+    }
+
+    private func reloadServiceLocked() throws {
+        guard acceptingControls else { throw ExtensionStartupError("VPN service is stopped") }
         writeMessage("(packet-tunnel) reloading service")
         reasserting = true
         defer {
             reasserting = false
         }
-        try await startService()
+        try startService()
+    }
+
+    private func releaseServiceResources() {
+        acceptingControls = false
+        activeOperation = nil
+        activeAttempt = nil
+        #if os(iOS)
+        screenStateObserver?.cancel()
+        screenStateObserver = nil
+        #endif
+        stopServiceLocked()
+        commandServer?.close()
+        commandServer = nil
+        platformInterface = nil
+        tunnelOptions = nil
+        overridePreferences = nil
     }
 
     override open func stopTunnel(with reason: NEProviderStopReason) async {
-        await startedSession.set(nil, nil)
-        DiagnosticsLog.record("tunnel.stop", details: "reason=\(reason.rawValue)")
-        writeMessage("(packet-tunnel) stopping, reason: \(reason)")
-        #if os(iOS)
-            screenStateObserver?.cancel()
-            screenStateObserver = nil
-        #endif
-        stopService()
-        if let server = commandServer {
-            try? await Task.sleep(nanoseconds: 100 * NSEC_PER_MSEC)
-            server.close()
-            commandServer = nil
+        paths.closeMonitor(stoppingSession: true)
+        VPNActivationTrace.mark("provider.stop")
+        DiagnosticsLog.record("tunnel.stop", details: "reason=\(reason.rawValue) \(VPNActivationTrace.identity)")
+        _ = try? await serviceQueue.perform { [self] in
+            writeMessage("(packet-tunnel) stopping, reason: \(reason)")
+            releaseServiceResources()
         }
         #if os(macOS)
             if Variant.useSystemExtension {
@@ -634,13 +662,15 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     }
 
     override open func handleAppMessage(_ messageData: Data) async -> Data? {
+        VPNActivationTrace.mark("provider.message")
         #if os(iOS)
         let prefix = VPNStartReceipt.prefix
         if messageData.count == prefix.utf8.count + 36,
            let message = String(data: messageData, encoding: .utf8), message.hasPrefix(prefix),
            let id = UUID(uuidString: String(message.dropFirst(prefix.count))) {
             DiagnosticsLog.record("tunnel.receipt.request", operation: id.uuidString)
-            let (operation, attempt) = await startedSession.ids()
+            let ids = try? await serviceQueue.perform { [self] in (activeOperation, activeAttempt) }
+            let (operation, attempt) = ids ?? (nil, nil)
             let stages: [String]
             if FilePath.hasSharedContainer {
                 stages = []
@@ -661,9 +691,10 @@ open class ExtensionProvider: NEPacketTunnelProvider {
                 return Self.widgetControlReply(ok: false, error: "Неизвестная команда LX")
             }
             do {
-                let change = try await Task.detached(priority: .userInitiated) {
-                    try Self.changeActiveNode()
-                }.value
+                let change = try await serviceQueue.perform { [self] in
+                    guard acceptingControls else { throw ExtensionStartupError("VPN service is stopped") }
+                    return try Self.changeActiveNode()
+                }
                 Self.logger.info("LX next-node widget changed the active leaf")
                 return Self.widgetControlReply(
                     ok: true, previousNode: change.previousNode, selectedNode: change.selectedNode
@@ -673,47 +704,64 @@ open class ExtensionProvider: NEPacketTunnelProvider {
                 return Self.widgetControlReply(ok: false, error: error.localizedDescription)
             }
         }
+        let request = try? PropertyListDecoder().decode(VPNReloadIPC.Request.self, from: messageData)
+        if let request { DiagnosticsLog.record("tunnel.reload.request", operation: request.id.uuidString) }
         do {
-            let options = try ExtensionStartOptions.decode(messageData)
-            try validateStartOptions(options)
-            let previousOptions = try? loadLastGoodStartOptions()
-            try applyStartOptions(options)
-            do {
-                try await reloadService()
+            let options = try ExtensionStartOptions.decode(request?.payload ?? messageData)
+            try await serviceQueue.perform { [self] in
+                try applyConfiguration(options, request: request)
+            }
+            guard let request else { return nil }
+            DiagnosticsLog.record("tunnel.reload.applied", result: .pass, operation: request.id.uuidString)
+            return try JSONEncoder().encode(VPNReloadIPC.Reply(id: request.id, error: nil))
+        } catch {
+            guard let request else { return error.localizedDescription.data(using: .utf8) }
+            DiagnosticsLog.record("tunnel.reload.failed", result: .fail, operation: request.id.uuidString,
+                                  errorDomain: (error as NSError).domain, errorCode: (error as NSError).code)
+            return try? JSONEncoder().encode(VPNReloadIPC.Reply(id: request.id, error: error.localizedDescription))
+        }
+    }
+
+    private func applyConfiguration(_ options: [String: NSObject], request: VPNReloadIPC.Request?) throws {
+        guard acceptingControls, let previous = tunnelOptions, let startOptionsURL else {
+            throw ExtensionStartupError("VPN service is stopped")
+        }
+        try validateStartOptions(options)
+        let previousOptions = ExtensionStartOptions.persistable(previous)
+        // The host supplies its pre-edit revision when storage is shared.
+        // In isolated mode only this provider owns its local desired snapshot.
+        let revision = try request?.expectedRevision ?? ExtensionStartOptions.revision(at: startOptionsURL)
+        try applyStartOptions(options)
+        do {
+            try reloadServiceLocked()
+            try persistLastGoodStartOptions(options)
+            // Last fallible step: a rollback must never rewrite another writer's desired file.
+            if request != nil {
+                try ExtensionStartOptions.writeSnapshot(options, to: startOptionsURL, expectedRevision: revision)
+            } else {
                 try publishDesiredStartOptions(options, expected: previousOptions)
-                try persistLastGoodStartOptions(options)
-                return nil
-            } catch {
-                let applyError = error
-                if let previousOptions {
-                    do {
-                        try validateStartOptions(previousOptions)
-                        try applyStartOptions(previousOptions)
-                        try await reloadService()
-                        try publishDesiredStartOptions(previousOptions, expected: options)
-                        try persistLastGoodStartOptions(previousOptions)
-                    } catch {
-                        throw ExtensionStartupError(
-                            "Apply failed: \(applyError.localizedDescription); rollback failed: \(error.localizedDescription)"
-                        )
-                    }
-                }
-                throw applyError
             }
         } catch {
-            return error.localizedDescription.data(using: .utf8)
+            let applyError = error
+            do {
+                try applyStartOptions(previousOptions)
+                try reloadServiceLocked()
+            } catch {
+                let failure = ExtensionStartupError("Apply failed: \(applyError.localizedDescription); rollback failed: \(error.localizedDescription)")
+                acceptingControls = false
+                cancelTunnelWithError(failure)
+                throw failure
+            }
+            try persistLastGoodStartOptions(previousOptions)
+            throw applyError
         }
     }
 
     override open func sleep() async {
-        if let commandServer {
-            commandServer.pause()
-        }
+        _ = try? await serviceQueue.perform { [self] in commandServer?.pause() }
     }
 
     override open func wake() {
-        if let commandServer {
-            commandServer.wake()
-        }
+        serviceQueue.sync { commandServer?.wake() }
     }
 }

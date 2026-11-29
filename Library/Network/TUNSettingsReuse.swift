@@ -1,4 +1,5 @@
 #if os(iOS)
+import Darwin
 import Foundation
 import NetworkExtension
 
@@ -41,6 +42,8 @@ struct TUNNetworkSettingsKey: Equatable {
 // Cache only successfully installed NE settings within this provider lifetime.
 // A concurrent invalidation must never re-arm a stale successful application.
 final class TUNSettingsReuseState {
+    static func isOpen(_ fd: Int32) -> Bool { fd >= 0 && fcntl(fd, F_GETFD) != -1 }
+
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var applied: (key: TUNNetworkSettingsKey, fd: Int32)?
