@@ -7,16 +7,18 @@ public struct StartStopButton: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
     private let showsRuntimeDuration: Bool
     private let customLabel: ((NEVPNStatus, Bool) -> AnyView)?
+    private let onActivation: (() -> Void)?
 
-    public init(showsRuntimeDuration: Bool = false, customLabel: ((NEVPNStatus, Bool) -> AnyView)? = nil) {
+    public init(showsRuntimeDuration: Bool = false, customLabel: ((NEVPNStatus, Bool) -> AnyView)? = nil, onActivation: (() -> Void)? = nil) {
         self.showsRuntimeDuration = showsRuntimeDuration
         self.customLabel = customLabel
+        self.onActivation = onActivation
     }
 
     public var body: some View {
         Group {
             if let profile = environments.extensionProfile {
-                ToggleConnectionButton(showsRuntimeDuration: showsRuntimeDuration, customLabel: customLabel)
+                ToggleConnectionButton(showsRuntimeDuration: showsRuntimeDuration, customLabel: customLabel, onActivation: onActivation)
                     .environmentObject(profile)
             } else {
                 Button {} label: {
@@ -47,12 +49,14 @@ public struct StartStopButton: View {
         #endif
         let showsRuntimeDuration: Bool
         let customLabel: ((NEVPNStatus, Bool) -> AnyView)?
+        let onActivation: (() -> Void)?
 
         var body: some View {
             Button {
                 guard !isStarting, !profile.isTransitioning else { return }
                 let shouldStart = !profile.status.isConnected
                 isStarting = true
+                onActivation?()
                 Task { @MainActor in
                     await switchProfile(shouldStart)
                 }

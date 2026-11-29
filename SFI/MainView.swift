@@ -3,6 +3,7 @@ import Libbox
 import Library
 import NetworkExtension
 import SwiftUI
+import UIKit
 
 struct MainView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -728,6 +729,9 @@ struct MainView: View {
 @MainActor
 private struct XVTitleScreen: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var pulseDate: Date?
     let isVisible: Bool
     let onManage: () -> Void
 
@@ -741,9 +745,22 @@ private struct XVTitleScreen: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 20)
                 StartStopButton(customLabel: { status, busy in
-                    AnyView(XVTitleCard(status: status, busy: busy || environments.extensionProfileLoading, emptyProfiles: environments.emptyProfiles, isVisible: isVisible))
+                    AnyView(XVTitleCard(status: status, busy: busy || environments.extensionProfileLoading, emptyProfiles: environments.emptyProfiles, isVisible: isVisible, pulseDate: pulseDate))
+                }, onActivation: {
+                    // Only an accepted native button action produces a click.
+                    // A cancelled touch or an edge-navigation gesture cannot.
+                    UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+                    if !reduceMotion && isVisible && scenePhase == .active { pulseDate = Date() }
                 })
-                .buttonStyle(.plain)
+                .buttonStyle(XVMechanicalButtonStyle())
+                .task(id: pulseDate) {
+                    guard let date = pulseDate else { return }
+                    do { try await Task.sleep(nanoseconds: 650_000_000) } catch { return }
+                    if pulseDate == date { pulseDate = nil }
+                }
+                .onChangeCompat(of: isVisible) { visible in
+                    if !visible { pulseDate = nil }
+                }
                 .frame(height: min(geometry.size.height * 0.52, 420))
                 .disabled(environments.extensionProfileLoading || environments.remoteServer != nil)
                 if let profile = environments.extensionProfile {
@@ -783,6 +800,7 @@ private struct XVTitleCard: View {
     let busy: Bool
     let emptyProfiles: Bool
     let isVisible: Bool
+    let pulseDate: Date?
 
     private var connected: Bool { status == .connected }
     private var transitioning: Bool {
@@ -816,6 +834,11 @@ private struct XVTitleCard: View {
                                              .init(color: .clear, location: 0.93)],
                                      startPoint: .top, endPoint: .bottom))
                 .accessibilityHidden(true)
+            if let pulseDate, isVisible, !reduceMotion, scenePhase == .active {
+                XVTouchPulse(start: pulseDate)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 8) {
                 Text(headline)
                     .font(.system(size: 38, weight: .medium))
@@ -834,6 +857,56 @@ private struct XVTitleCard: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.8), value: connected)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.8), value: transitioning)
         .accessibilityElement(children: .combine)
+    }
+}
+
+// The resting surface stays pixel-identical; only the native pressed state
+// adds depth. ButtonStyle preserves the platform's own gesture cancellation.
+private struct XVMechanicalButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && isEnabled
+        let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
+        configuration.label
+            .overlay {
+                ZStack {
+                    shape.strokeBorder(.black.opacity(0.42), lineWidth: 7)
+                        .blur(radius: 5)
+                        .offset(y: 2)
+                    shape.strokeBorder(
+                        LinearGradient(colors: [.black.opacity(0.34), .clear, .white.opacity(0.30)],
+                                       startPoint: .top, endPoint: .bottom),
+                        lineWidth: 1.5)
+                }
+                .clipShape(shape)
+                .opacity(pressed ? 1 : 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+            .scaleEffect(pressed && !reduceMotion ? 0.974 : 1)
+            .offset(y: pressed && !reduceMotion ? 4 : 0)
+            .animation(reduceMotion ? nil : (pressed
+                ? .easeOut(duration: 0.09)
+                : .spring(response: 0.24, dampingFraction: 0.67)), value: pressed)
+    }
+}
+
+private struct XVTouchPulse: View {
+    let start: Date
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            Canvas { context, size in
+                let p = min(1, max(0, timeline.date.timeIntervalSince(start) / 0.65))
+                let radius = CGFloat(1 - pow(1 - p, 2)) * hypot(size.width, size.height) * 0.62
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                let rect = CGRect(x: center.x - radius, y: center.y - radius,
+                                  width: radius * 2, height: radius * 2)
+                context.stroke(Path(ellipseIn: rect), with: .color(.white.opacity(0.36 * (1 - p))), lineWidth: 1.4)
+            }
+        }
     }
 }
 
