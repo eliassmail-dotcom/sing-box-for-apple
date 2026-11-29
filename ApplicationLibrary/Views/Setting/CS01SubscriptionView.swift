@@ -839,14 +839,6 @@ struct CS01RulesView: View {
                 }
             }
             Section {
-                Button("Сохранить условия") {
-                    saving = true
-                    Task {
-                        if await session.apply(candidate) { onChange() }
-                        else { error = session.message }
-                        saving = false
-                    }
-                }.disabled(checking || error != nil || saving || !initialized || draft.contains { $0.value.trimmingCharacters(in: .whitespaces).isEmpty })
                 Button("Восстановить встроенные настройки") {
                     draft = category.map { CS01Store.defaults($0.rawValue, variables: variables) } ?? []
                     var copy = session.store
@@ -858,6 +850,22 @@ struct CS01RulesView: View {
         }
         .navigationTitle(labelName ?? category?.title ?? "Фильтрация")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Сохранить") {
+                    saving = true
+                    let snapshot = candidate
+                    Task {
+                        if await session.apply(snapshot) { onChange() }
+                        else { error = session.message }
+                        saving = false
+                    }
+                }
+                .fontWeight(.semibold)
+                .disabled(checking || error != nil || saving || session.busy || !initialized || draft.contains { $0.value.trimmingCharacters(in: .whitespaces).isEmpty })
+                .accessibilityIdentifier("cs01.rules.save")
+            }
+        }
         .onAppear {
             guard !initialized else { return }
             draft = labelName.map { session.store.criteria["label:" + $0] ?? [] } ?? (category.map { session.store.criteria[$0.rawValue] ?? CS01Store.defaults($0.rawValue, variables: variables) } ?? session.store.filters)
@@ -994,16 +1002,25 @@ struct CS01NodeView: View {
                         if let date = record.lastReappearedAt { LabeledContentBackport("Возвращение", value: date.formatted()) }
                     }
                 }
-                Section {
-                    Button("Сохранить") {
-                        var copy = session.store; copy.setManual(manual, for: row)
-                        Task { if await session.apply(copy) { onChange() } }
-                    }.disabled(session.busy)
-                    if let message = session.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                if let message = session.message {
+                    Section { Text(message).font(.caption).foregroundStyle(.secondary) }
                 }
             }
         }
         .navigationTitle("Подключение").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Сохранить") {
+                    guard let row else { return }
+                    var copy = session.store
+                    copy.setManual(manual, for: row)
+                    Task { if await session.apply(copy) { onChange() } }
+                }
+                .fontWeight(.semibold)
+                .disabled(session.busy || !loaded || row == nil)
+                .accessibilityIdentifier("cs01.node.save")
+            }
+        }
         .onAppear { if !loaded, let row { manual = session.store.record(row)?.manual ?? .init(); loaded = true } }
     }
     private func mode(_ key: WritableKeyPath<CS01Override, Bool?>) -> Binding<String> {
@@ -1076,13 +1093,20 @@ private struct CS01LogicalView: View {
                         Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no")
                     }
                 }
-                Button("Сохранить для всех вариантов") {
-                    var copy = session.store
-                    copy.setGroupManual(manual, for: logicalID)
-                    Task { if await session.apply(copy) { onChange() } }
-                }.disabled(session.busy)
             }
         }.navigationTitle("Логический узел").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Сохранить") {
+                        var copy = session.store
+                        copy.setGroupManual(manual, for: logicalID)
+                        Task { if await session.apply(copy) { onChange() } }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(session.busy || !loaded)
+                    .accessibilityIdentifier("cs01.logical.save")
+                }
+            }
             .onAppear { if !loaded { manual = session.store.groupManual(logicalID); loaded = true } }
     }
 }
