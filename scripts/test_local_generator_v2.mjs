@@ -338,6 +338,7 @@ console.log('CS011_EDITABLE_EXCLUSIONS_OK DEFAULT_JSON_PARITY EMPTY_CUSTOM_AND_M
 
 
 // CS-01.2: independent frozen B77, not a second invocation of this compiler.
+{
 const b77Swift=execFileSync('git',['show','d132411c5672838ac36a65a22a886f461badd359:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift'],{encoding:'utf8'});
 const b77Browser=vm.createContext({...common});
 vm.runInContext(b77Swift.split('###"""')[1].split('"""###')[0],b77Browser);
@@ -448,3 +449,5 @@ unknown2.outbounds[0].unknownTechnical={mode:'different',values:[1,2]};
 const rawUnknown=preview(JSON.stringify([unknown,unknown2]),env,{});
 assert.equal(new Set(rawUnknown.catalog.map(r=>r.fingerprint)).size,2);
 console.log('CS012_BASELINE_OK',foundationParity,'EXECUTABLE_HAPP_SUCCESSES',executableSuccess,'HAPP_GRAPH_SCOPES_OK PROFILE_METADATA_OK FAIL_CLOSED_OK UNKNOWN_FIELDS_OK');
+
+}
