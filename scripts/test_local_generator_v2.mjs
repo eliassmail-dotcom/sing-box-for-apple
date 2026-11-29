@@ -335,3 +335,116 @@ assert.equal(manualExclusions.ok,true);
 assert.ok(!JSON.parse(manualExclusions.json).outbounds.some(n=>n.server==='choice.example.net'));
 assert.equal(preview(exclusionRaw,env,{white:'true'},{criteria:{exclude:[{field:'name',match:'contains',value:'choice',exclusionScope:'invalid'}]}}).ok,false);
 console.log('CS011_EDITABLE_EXCLUSIONS_OK DEFAULT_JSON_PARITY EMPTY_CUSTOM_AND_MANUAL');
+
+
+// CS-01.2: independent frozen B77, not a second invocation of this compiler.
+const b77Swift=execFileSync('git',['show','d132411c5672838ac36a65a22a886f461badd359:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift'],{encoding:'utf8'});
+const b77Browser=vm.createContext({...common});
+vm.runInContext(b77Swift.split('###"""')[1].split('"""###')[0],b77Browser);
+const b77=(raw,query,policy={})=>JSON.parse(b77Browser.__localYcGenerator(JSON.stringify({raw,env,query,policy,mode:'generate'})));
+const execHappRaw=fs.readFileSync(new URL('../SFUnitTests/Fixtures/happ-executable.anonymized.json',import.meta.url),'utf8');
+const execHappDocs=JSON.parse(execHappRaw);
+// The original fixture retains TEST-NET IP literals; the production
+// parser rejects those. Derive a safe executable variant without changing
+// production validation, equality classes, ordering, roles or multiplicity.
+const transformed=structuredClone(happDocs);
+for(const doc of transformed)for(const o of doc.outbounds)for(const ep of o.settings?.vnext||[]){
+  if(/^192\.0\.2\.\d+$/.test(ep.address))ep.address='fixture-ip-'+ep.address.split('.')[3]+'.example.net';
+}
+assert.deepEqual(execHappDocs,transformed);
+let foundationParity=0, executableSuccess=0;
+for(const source of [happRaw,execHappRaw]){
+  for(let bits=0;bits<64;bits++){
+    const query=Object.fromEntries(['white','ruchain','gmode','fallback','dedup','no_xhttp'].map((flag,i)=>[flag,String(Boolean(bits&(1<<i)))]));
+    const before=b77(source,query), after=run(source,env,query);
+    assert.equal(after.ok,before.ok,JSON.stringify(query));
+    assert.equal(after.error,before.error,JSON.stringify(query));
+    assert.equal(after.json,before.json,'byte equality includes outbound/strategy order and multiplicity: '+JSON.stringify(query));
+    if(source===execHappRaw){assert.equal(after.ok,true,after.error);executableSuccess++;}
+    foundationParity++;
+  }
+}
+const fxQ={white:'true',ruchain:'true',gmode:'true',fallback:'true',dedup:'false',no_xhttp:'false'};
+const fx=preview(execHappRaw,env,fxQ);
+assert.equal(fx.profiles.length,61);
+assert.equal(fx.catalog.length,102);
+assert.equal(fx.catalog.filter(r=>r.supported).length,102);
+assert.equal(new Set(fx.catalog.map(r=>r.fingerprint)).size,66);
+assert.equal(fx.profiles.filter(p=>p.technical).length,4);
+assert.equal(fx.profiles.filter(p=>p.kind==='fallback').length,8);
+const regular=new Set(fx.catalog.filter(r=>!r.profileTechnical).map(r=>r.fingerprint));
+assert.equal(new Set(fx.catalog.filter(r=>r.profileTechnical&&!regular.has(r.fingerprint)).map(r=>r.fingerprint)).size,1);
+assert.equal(fx.profiles.flatMap(p=>p.memberIDs).length,102);
+for(const p of fx.profiles)for(const [position,id] of p.memberIDs.entries()){
+  const r=fx.catalog.find(r=>r.id===id);
+  assert.equal(r.profilePosition,position);
+  assert.equal(r.profileID,p.id);
+  assert.ok(r.occurrenceMatch);
+}
+const canonicalSix=fx.catalog.find(r=>!r.profileTechnical&&r.connectionName.includes('Белый список 6b'));
+const four=fx.catalog.filter(r=>r.fingerprint===canonicalSix.fingerprint);
+assert.equal(four.length,4);
+assert.ok(four.every(r=>r.connectionName===canonicalSix.connectionName&&r.userAllowed&&r.supported));
+assert.deepEqual(four.map(r=>Number(r.name.match(/ #(\d+)$/)?.[1])).sort(),[1,2,3,4]);
+assert.deepEqual(four.map(r=>r.sourceIdentifier).sort(),['free-4','free-4','free-4','proxy']);
+const privateProjection=JSON.parse(browser.__localYcGenerator(JSON.stringify({raw:execHappRaw,env,query:fxQ,mode:'preview',captureDocuments:true})));
+assert.equal(Object.keys(privateProjection.privateDocuments.connections).length,66);
+assert.equal(Object.keys(privateProjection.privateDocuments.profiles).length,61);
+for(const [fingerprint,doc] of Object.entries(privateProjection.privateDocuments.connections)){
+  assert.equal(createHash('sha256').update(doc.canonicalJSON).digest('hex'),fingerprint);
+}
+assert.ok(privateProjection.privateDocuments.connections[canonicalSix.fingerprint].canonicalJSON.includes('finalmask'));
+assert.equal(fx.privateDocuments,undefined);
+const checkRefs=json=>{
+  const graph=JSON.parse(json);
+  const tags=new Set([...graph.outbounds,...(graph.endpoints||[])].map(n=>n.tag));
+  for(const n of graph.outbounds){
+    if(n.outbounds)assert.ok(n.outbounds.every(t=>tags.has(t)),n.tag);
+    if(n.detour)assert.ok(tags.has(n.detour),n.tag);
+  }
+  for(const d of graph.dns.servers)if(d.detour)assert.ok(tags.has(d.detour),d.tag);
+};
+for(const dedup of ['false','true']){
+  const query={...fxQ,dedup};
+  const overrides=Object.fromEntries(four.map(r=>[r.id,{enabled:false}]));
+  const actual=run(execHappRaw,env,query,{overrides},'inspect');
+  assert.equal(actual.ok,true,actual.error);assert.ok(actual.json,actual.generationError);
+  assert.ok(actual.catalog.filter(r=>r.fingerprint===canonicalSix.fingerprint).every(r=>!r.userAllowed&&!r.included));
+  assert.ok(!JSON.parse(actual.json).outbounds.some(n=>n.server===canonicalSix.server&&n.server_port===canonicalSix.port&&n.tls?.server_name===canonicalSix.sni&&(n.transport?.type||'tcp')===canonicalSix.transport));
+  checkRefs(actual.json);
+}
+const one=preview(execHappRaw,env,fxQ,{overrides:{[four[0].id]:{enabled:false}}});
+assert.equal(one.catalog.filter(r=>r.fingerprint===canonicalSix.fingerprint&&r.userAllowed).length,3);
+const nameRule={filters:[{field:'connectionName',action:'exclude',match:'exact',value:canonicalSix.connectionName}]};
+assert.equal(preview(execHappRaw,env,fxQ,nameRule).catalog.filter(r=>r.fingerprint===canonicalSix.fingerprint&&r.userAllowed).length,0);
+const profileRule={filters:[{field:'profileName',action:'exclude',match:'exact',value:canonicalSix.providerProfileName}]};
+assert.equal(preview(execHappRaw,env,fxQ,profileRule).catalog.filter(r=>r.fingerprint===canonicalSix.fingerprint&&r.userAllowed).length,3);
+const editedDocs=structuredClone(execHappDocs);
+const infoDoc=editedDocs.find(p=>p.remarks.includes('Осталось трафика'));
+infoDoc.remarks=infoDoc.remarks.replace('100 GiB','17 GiB');
+infoDoc.routing.rules.push({type:'field',domain:['test.invalid'],outboundTag:'direct'});
+const edited=preview(JSON.stringify(editedDocs.reverse()),env,fxQ);
+const beforeInfo=fx.profiles.find(p=>p.kind==='information'),afterInfo=edited.profiles.find(p=>p.kind==='information');
+assert.equal(afterInfo.titleTemplate,beforeInfo.titleTemplate);
+assert.equal(afterInfo.memberSignature,beforeInfo.memberSignature);
+assert.deepEqual(edited.catalog.map(r=>r.fingerprint).sort(),fx.catalog.map(r=>r.fingerprint).sort());
+const wrRaw=JSON.stringify([...nodes,node('Россия белый','wr.example.net')]);
+const wr=preview(wrRaw,env,fxQ).catalog.find(r=>r.server==='wr.example.net');
+assert.equal(wr.white,true);assert.equal(wr.russia,true);
+assert.equal(run(wrRaw,env,fxQ).json,b77(wrRaw,fxQ).json);
+const noTransport=Object.fromEntries(fx.catalog.filter(r=>r.russia).map(r=>[r.id,{enabled:false}]));
+for(const query of [{...fxQ,ruchain:'true'},{...fxQ,ruchain:'false'}]){
+  const result=run(execHappRaw,env,query,{overrides:noTransport});
+  assert.equal(result.ok,false);
+  assert.match(result.error,/RUSSIA.*MISSING/);
+  assert.equal(result.json,undefined);
+}
+const noLeaves=run(execHappRaw,env,fxQ,{overrides:Object.fromEntries(fx.catalog.map(r=>[r.id,{enabled:false}]))});
+assert.equal(noLeaves.ok,false);assert.equal(noLeaves.json,undefined);
+// Lossy executable normalization is never an identity contract.
+const unknown=structuredClone(numberedDoc);
+const unknown2=structuredClone(unknown);
+unknown2.outbounds[0].unknownTechnical={mode:'different',values:[1,2]};
+const rawUnknown=preview(JSON.stringify([unknown,unknown2]),env,{});
+assert.equal(new Set(rawUnknown.catalog.map(r=>r.fingerprint)).size,2);
+console.log('CS012_BASELINE_OK',foundationParity,'EXECUTABLE_HAPP_SUCCESSES',executableSuccess,'HAPP_GRAPH_SCOPES_OK PROFILE_METADATA_OK FAIL_CLOSED_OK UNKNOWN_FIELDS_OK');
