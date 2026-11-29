@@ -6,23 +6,29 @@ import SwiftUI
 public struct StartStopButton: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
     private let showsRuntimeDuration: Bool
+    private let customLabel: ((NEVPNStatus, Bool) -> AnyView)?
 
-    public init(showsRuntimeDuration: Bool = false) {
+    public init(showsRuntimeDuration: Bool = false, customLabel: ((NEVPNStatus, Bool) -> AnyView)? = nil) {
         self.showsRuntimeDuration = showsRuntimeDuration
+        self.customLabel = customLabel
     }
 
     public var body: some View {
         Group {
             if let profile = environments.extensionProfile {
-                ToggleConnectionButton(showsRuntimeDuration: showsRuntimeDuration)
+                ToggleConnectionButton(showsRuntimeDuration: showsRuntimeDuration, customLabel: customLabel)
                     .environmentObject(profile)
             } else {
                 Button {} label: {
+                    if let customLabel {
+                        customLabel(.invalid, false)
+                    } else {
                     #if os(tvOS)
                         Image(systemName: "play.fill")
                     #else
                         Label("Start", systemImage: "play.fill")
                     #endif
+                    }
                 }
                 .labelStyle(.iconOnly)
                 .disabled(true)
@@ -40,6 +46,7 @@ public struct StartStopButton: View {
             @Environment(\.horizontalSizeClass) private var horizontalSizeClass
         #endif
         let showsRuntimeDuration: Bool
+        let customLabel: ((NEVPNStatus, Bool) -> AnyView)?
 
         var body: some View {
             Button {
@@ -50,6 +57,9 @@ public struct StartStopButton: View {
                     await switchProfile(shouldStart)
                 }
             } label: {
+                if let customLabel {
+                    customLabel(profile.status, isStarting)
+                } else {
                 #if os(iOS)
                     HStack(spacing: 8) {
                         if showsRuntimeDuration {
@@ -84,6 +94,7 @@ public struct StartStopButton: View {
                     }
                     .animation(.spring(response: 0.35, dampingFraction: 0.75), value: profile.status.isConnectedStrict)
                 #endif
+                }
             }
             .labelStyle(.iconOnly)
             #if os(iOS)

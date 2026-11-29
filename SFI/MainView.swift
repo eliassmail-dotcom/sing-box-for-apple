@@ -6,6 +6,8 @@ import SwiftUI
 
 struct MainView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("xv.showDashboard") private var showsDashboard = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var environments: ExtensionEnvironments
     @EnvironmentObject private var sendManager: TaildropSendManager
@@ -177,7 +179,36 @@ struct MainView: View {
         if Variant.screenshotMode {
             mainBody.preferredColorScheme(.dark)
         } else {
-            mainBody
+            mainBody.preferredColorScheme(showsTitleScreen ? .dark : nil)
+        }
+    }
+
+    private var supportsTitleScreen: Bool {
+        !Variant.screenshotMode && !SidebarLayout.isEnabled(horizontalSizeClass) && environments.remoteServer == nil
+    }
+
+    private var showsTitleScreen: Bool {
+        supportsTitleScreen && !showsDashboard
+    }
+
+    private func setDashboardVisible(_ visible: Bool) {
+        guard supportsTitleScreen else { return }
+        withAnimation(reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.88)) {
+            if visible { selection = .dashboard }
+            showsDashboard = visible
+        }
+    }
+
+    private var titleScreenContainer: some View {
+        ZStack {
+            rootContent
+                .allowsHitTesting(!showsTitleScreen)
+                .accessibilityHidden(showsTitleScreen)
+            if showsTitleScreen {
+                XVTitleScreen(onManage: { setDashboardVisible(true) })
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(1)
+            }
         }
     }
 
@@ -191,6 +222,21 @@ struct MainView: View {
             }
         let content = page.contentView
             .navigationTitle(page.title)
+            .toolbar {
+                if page == .dashboard, supportsTitleScreen {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { setDashboardVisible(false) } label: {
+                            Text("xv.").font(.system(size: 21, weight: .heavy)).tracking(-1.2)
+                        }
+                        .accessibilityLabel("Главный экран")
+                        .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
+                            if value.translation.height > 35, abs(value.translation.height) > abs(value.translation.width) {
+                                setDashboardVisible(false)
+                            }
+                        })
+                    }
+                }
+            }
             .onAppear {
                 if !initializedTabs.contains(page) {
                     DispatchQueue.main.async {
@@ -357,9 +403,9 @@ struct MainView: View {
     }
 
     private var mainBody: some View {
-        rootContent
+        titleScreenContainer
             .safeAreaInset(edge: .top, spacing: 0) {
-                if otaUpdates.showsBanner, let build = otaUpdates.availableBuild {
+                if !showsTitleScreen, otaUpdates.showsBanner, let build = otaUpdates.availableBuild {
                     HStack(spacing: 8) {
                         Button {
                             Task { await otaUpdates.install() }
@@ -445,6 +491,7 @@ struct MainView: View {
                 }
             }
             .onChangeCompat(of: selection) { newValue in
+                if newValue != .dashboard { showsDashboard = true }
                 if newValue == .logs {
                     environments.connect()
                 }
@@ -582,6 +629,7 @@ struct MainView: View {
     }
 
     private func openURL(url: URL) {
+        showsDashboard = true
         if url.schemeAction == "taildrop" {
             environments.pendingTaildropEndpointTag = url.schemeQueryValue("endpoint") ?? ""
             selection = .tools
@@ -601,6 +649,159 @@ struct MainView: View {
             }
         } else {
             alert = AlertState(errorMessage: String(localized: "Handled unknown URL \(url.absoluteString)"))
+        }
+    }
+}
+
+
+// The title surface is only a presentation layer. StartStopButton remains
+// the single connection action and still owns its error and in-flight handling.
+@MainActor
+private struct XVTitleScreen: View {
+    @EnvironmentObject private var environments: ExtensionEnvironments
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let onManage: () -> Void
+
+    var body: some View {
+        GeometryReader { geometry in
+            VStack(alignment: .leading, spacing: 0) {
+                Text("xv.")
+                    .font(.system(size: 48, weight: .heavy))
+                    .tracking(-3)
+                    .foregroundStyle(.white)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 20)
+                StartStopButton(customLabel: { status, busy in
+                    AnyView(XVTitleCard(status: status, busy: busy || environments.extensionProfileLoading, emptyProfiles: environments.emptyProfiles))
+                })
+                .buttonStyle(.plain)
+                .frame(height: min(geometry.size.height * 0.52, 420))
+                .disabled(environments.extensionProfileLoading || environments.remoteServer != nil)
+                if let profile = environments.extensionProfile {
+                    RuntimeDurationText(profile: profile)
+                        .padding(.top, 18)
+                }
+                Spacer(minLength: 18)
+                Divider().overlay(Color.white.opacity(0.14))
+                Button(action: onManage) {
+                    HStack {
+                        Text("Управление").font(.system(size: 16, weight: .medium))
+                        Spacer()
+                        Image(systemName: "chevron.up").font(.system(size: 16, weight: .medium))
+                    }
+                    .foregroundStyle(Color.white.opacity(0.8))
+                    .padding(.vertical, 18)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Открывает расширенный дашборд")
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .padding(.bottom, 4)
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(Color(red: 0.055, green: 0.06, blue: 0.055).ignoresSafeArea())
+        .simultaneousGesture(DragGesture(minimumDistance: 25).onEnded { value in
+            if value.translation.height < -55, abs(value.translation.height) > abs(value.translation.width) {
+                onManage()
+            }
+        })
+        .accessibilityAction(named: Text("Управление"), onManage)
+    }
+}
+
+private struct XVTitleCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    let status: NEVPNStatus
+    let busy: Bool
+    let emptyProfiles: Bool
+
+    private var connected: Bool { status == .connected }
+    private var transitioning: Bool {
+        busy || status == .connecting || status == .reasserting || status == .disconnecting
+    }
+    private var headline: String {
+        if emptyProfiles || status == .invalid { return "Не в сети." }
+        if status == .reasserting { return "Восстановление…" }
+        if status == .disconnecting || (busy && connected) { return "Отключение…" }
+        if status == .connecting || busy { return "Подключение…" }
+        return connected ? "В сети." : "Не в сети."
+    }
+    private var subtitle: String {
+        if emptyProfiles || status == .invalid { return "Настройте профиль в управлении" }
+        if transitioning { return "Пожалуйста, подождите" }
+        return connected ? "Нажмите для отключения" : "Нажмите для подключения"
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            LinearGradient(
+                colors: connected
+                    ? [Color(red: 0.90, green: 0.95, blue: 0.67), Color(red: 0.66, green: 0.76, blue: 0.37)]
+                    : [Color(red: 0.23, green: 0.24, blue: 0.25), Color(red: 0.13, green: 0.14, blue: 0.15)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+            XVWaveField(progress: connected ? 1 : transitioning ? 0.45 : 0,
+                        animated: !reduceMotion && scenePhase == .active && (connected || transitioning))
+                .mask(LinearGradient(stops: [.init(color: .white, location: 0),
+                                             .init(color: .white, location: 0.52),
+                                             .init(color: .clear, location: 0.93)],
+                                     startPoint: .top, endPoint: .bottom))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(headline)
+                    .font(.system(size: 38, weight: .medium))
+                    .tracking(-1.7)
+                    .minimumScaleFactor(0.55)
+                    .lineLimit(1)
+                Text(subtitle).font(.system(size: 14)).opacity(0.82)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundStyle(connected ? Color(red: 0.12, green: 0.15, blue: 0.07) : Color.white)
+            .padding(24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.8), value: connected)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.8), value: transitioning)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct XVWaveField: View, Animatable {
+    var progress: Double
+    let animated: Bool
+
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !animated)) { timeline in
+            let time = animated ? timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 120) : 0
+            Canvas { context, size in
+                for index in 0..<32 {
+                    let i = Double(index)
+                    var path = Path()
+                    for step in 0...64 {
+                        let x = Double(step) / 64
+                        let base = 0.10 + i * 0.022
+                        let scattered = base + sin(x * (3.2 + i * 0.14) + i * 1.71 + time * 0.14) * 0.16
+                        let aligned = 0.33 + sin(x * 5.2 + time * 0.34) * 0.13
+                            + (i - 15.5) * (0.012 + 0.009 * (1 + cos(x * 6.0 + time * 0.12)))
+                        let y = scattered * (1 - progress) + aligned * progress
+                        let point = CGPoint(x: x * size.width, y: y * size.height)
+                        if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
+                    }
+                    let alpha = 0.11 + progress * 0.39
+                    context.stroke(path, with: .color(.white.opacity(alpha)), lineWidth: 0.8)
+                }
+            }
         }
     }
 }
