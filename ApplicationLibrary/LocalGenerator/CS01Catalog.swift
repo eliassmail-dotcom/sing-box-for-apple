@@ -168,6 +168,18 @@ struct CS01GraphEvidence: Codable {
     }
 }
 
+// Full technical documents are written only inside the protected source
+// registry, never in graph evidence, UI passports, logs or policy payloads.
+struct CS01TechnicalDocument: Codable, Hashable {
+    let sourceJSON: String
+    let canonicalJSON: String
+    let normalizedJSON: String?
+}
+struct CS01PrivateDocuments: Codable {
+    let connections: [String:CS01TechnicalDocument]
+    let profiles: [String:String]
+}
+
 // Persistent identities are separate from the compiler's per-snapshot row keys.
 struct CS01StoredProfile: Codable, Identifiable, Hashable {
     var id = UUID()
@@ -178,6 +190,7 @@ struct CS01StoredProfile: Codable, Identifiable, Hashable {
     var titleTemplate: String?
     var memberSignature: String?
     var memberKeys: [String]? = nil
+    var sourceJSON: String? = nil
     var firstSeenAt: Date
     var lastSeenAt: Date
     var missingSince: Date?
@@ -191,6 +204,7 @@ struct CS01Connection: Codable, Identifiable, Hashable {
     var lastSeenAt: Date
     var missingSince: Date?
     var manual = CS01Override()
+    var document: CS01TechnicalDocument? = nil
 }
 struct CS01LogicalNode: Codable, Identifiable, Hashable {
     var id: UUID
@@ -382,7 +396,7 @@ struct CS01Store: Codable {
         return mapped
     }
 
-    mutating func reconcile(_ rows: [CS01Row], profiles: [CS01ProviderProfile] = [], snapshotDigest: String? = nil, at date: Date) -> CS01ChangeSummary {
+    mutating func reconcile(_ rows: [CS01Row], profiles: [CS01ProviderProfile] = [], snapshotDigest: String? = nil, documents: CS01PrivateDocuments? = nil, at date: Date) -> CS01ChangeSummary {
         identityDiagnostics = []
         seedLegacyConnections(at:date)
         let sameSnapshot = snapshotDigest != nil && snapshotDigest == lastSnapshotDigest
@@ -482,6 +496,20 @@ struct CS01Store: Codable {
         }
         logicalIndex = index
         reconcileConnections(at:date,oldRecords:oldRecords)
+        if let documents {
+            if var values = connections {
+                for i in values.indices where values[i].missingSince == nil {
+                    if let document = documents.connections[values[i].fingerprint] { values[i].document = document }
+                }
+                connections = values
+            }
+            if var values = providerProfiles {
+                for i in values.indices where values[i].missingSince == nil {
+                    if let document = documents.profiles[values[i].matchKey] { values[i].sourceJSON = document }
+                }
+                providerProfiles = values
+            }
+        }
         lastSuccessfulUpdate = max(lastSuccessfulUpdate ?? .distantPast, date)
         return result
     }
