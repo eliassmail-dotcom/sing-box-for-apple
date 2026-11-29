@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import Libbox
 import Library
 import SwiftUI
 
@@ -49,6 +50,13 @@ struct StudioTechnicalConfigView: View {
                         hint("Исходный профиль без локальных изменений LX. Он не обязательно совпадает с работающим VPN.")
                     } else {
                         hint("Получен из ядра запущенного туннеля через GetRunningConfig. Это не реконструкция по подписке.")
+                        NavigationLink {
+                            StudioRuleInspectorView()
+                        } label: {
+                            studioRow(icon: "chart.bar.xaxis", title: "Активность правил",
+                                      subtitle: "Срабатывания маршрутизации и DNS в работающем ядре", count: nil)
+                        }
+                        .buttonStyle(.plain)
                     }
                     StudioSemanticHomeView(document: document)
                 } else if let errorMessage {
@@ -578,4 +586,134 @@ struct StudioJSONView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 }
+
+struct StudioRuntimeRule: Identifiable, Sendable {
+    let index: Int
+    let isDNS: Bool
+    let action: String
+    let payload: String
+    let count: Int64
+
+    var id: String { "\(isDNS ? "dns" : "route"):\(index)" }
+}
+
+@MainActor
+private struct StudioRuleInspectorView: View {
+    @EnvironmentObject private var environments: ExtensionEnvironments
+    @State private var rules: [StudioRuntimeRule] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var refreshedAt: Date?
+    @State private var showDNS = false
+    @State private var showOnlyMatched = false
+
+    private var isConnected: Bool {
+        environments.extensionProfile?.status.isConnectedStrict == true && !CommandTarget.isRemote
+    }
+    private var visibleRules: [StudioRuntimeRule] {
+        rules.filter { $0.isDNS == showDNS && (!showOnlyMatched || $0.count > 0) }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Text("Счётчики относятся к текущему экземпляру ядра и сбрасываются при его перезапуске. Одно соединение или DNS-запрос может пройти несколько правил. Нулевое значение не означает ошибку.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Picker("Правила", selection: $showDNS) {
+                    Text("Маршрутизация").tag(false)
+                    Text("DNS").tag(true)
+                }
+                .pickerStyle(.segmented)
+                Toggle("Только сработавшие", isOn: $showOnlyMatched)
+                if let refreshedAt {
+                    Text("Снимок: \(refreshedAt.formatted(date: .omitted, time: .standard))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !isConnected {
+                Section { Text("Подключите локальный VPN для получения данных.").foregroundStyle(.secondary) }
+            } else if isLoading {
+                Section { ProgressView("Читаем ядро…") }
+            } else if let errorMessage {
+                Section { Label(errorMessage, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary) }
+            } else {
+                Section(showDNS ? "DNS-правила" : "Правила маршрутизации") {
+                    if visibleRules.isEmpty {
+                        Text("Нет правил для выбранного фильтра.").foregroundStyle(.secondary)
+                    }
+                    ForEach(visibleRules) { rule in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                Text("№\(rule.index + 1) · \(rule.action)")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text(rule.count.formatted())
+                                    .monospacedDigit()
+                                    .foregroundStyle(rule.count == 0 ? Color.secondary : Color.primary)
+                            }
+                            Text(rule.payload).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Активность правил")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { Task { await reload() } } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(isLoading || !isConnected)
+                .accessibilityLabel("Обновить счётчики")
+            }
+        }
+        .task(id: isConnected) {
+            rules = []
+            refreshedAt = nil
+            if isConnected { await reload() }
+        }
+        .refreshable { await reload() }
+    }
+
+    private func reload() async {
+        guard isConnected, !isLoading else { return }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+        do {
+            let snapshot: [StudioRuntimeRule] = try await BlockingIO.run {
+                let client = try CommandTarget.ownedStandaloneClient()
+                defer { try? client.disconnect() }
+                var before: Int64 = 0
+                var after: Int64 = 0
+                try client.getStartedAt(&before)
+                let iterator = try client.getRules()
+                var rows: [StudioRuntimeRule] = []
+                while iterator.hasNext() {
+                    guard let rule = iterator.next() else { break }
+                    rows.append(StudioRuntimeRule(index: Int(rule.index), isDNS: rule.isDNS,
+                                                  action: rule.action, payload: rule.payload,
+                                                  count: rule.matchCount))
+                }
+                try client.getStartedAt(&after)
+                guard before == after else {
+                    throw NSError(domain: "RuleInspector", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Ядро перезапустилось. Обновите снимок."])
+                }
+                return rows
+            }
+            guard !Task.isCancelled, isConnected else { return }
+            rules = snapshot
+            refreshedAt = Date()
+        } catch {
+            guard !Task.isCancelled, isConnected else { return }
+            rules = []
+            refreshedAt = nil
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
 #endif
