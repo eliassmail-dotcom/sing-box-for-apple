@@ -214,6 +214,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         Self.installCrashReporting()
         #endif
         super.init()
+        VPNActivationTrace.mark("provider.init.ready")
         DiagnosticsLog.record("tunnel.init.ready", details: VPNActivationTrace.identity)
     }
 
@@ -592,7 +593,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
                                   details: "reason=\(reason.rawValue) \(VPNActivationTrace.identity)")
         }
         paths.closeMonitor(stoppingSession: true)
-        VPNActivationTrace.mark("provider.stop")
+        VPNActivationTrace.mark("provider.stop.reason.\(reason.rawValue)")
         DiagnosticsLog.record("tunnel.stop", details: "reason=\(reason.rawValue) \(VPNActivationTrace.identity)")
         _ = try? await serviceQueue.perform { [self] in
             writeMessage("(packet-tunnel) stopping, reason: \(reason)")

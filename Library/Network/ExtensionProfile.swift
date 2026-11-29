@@ -478,7 +478,10 @@ public class ExtensionProfile: ObservableObject {
     private func connectWithOneSessionRecovery(_ options: [String: NSObject]) async throws -> String? {
         let operationID = options["diagnosticOperationID"] as? String
         let attemptID = options["diagnosticAttemptID"] as? String
+        let singleAttempt = VPNColdStartDiagnostics.disableRecovery
         var issued = false
+        DiagnosticsLog.record("vpn.diagnostic.mode", operation: operationID, attempt: attemptID,
+                              details: "singleAttempt=\(singleAttempt)")
         do {
             issued = try await start(with: options)
             try await awaitConnected(operationID: operationID, attemptID: attemptID)
@@ -489,7 +492,7 @@ public class ExtensionProfile: ObservableObject {
             DiagnosticsLog.record("vpn.attempt.failed", result: .fail, operation: operationID, attempt: attemptID,
                                   errorDomain: firstError.domain, errorCode: firstError.code)
             // Never reset a live or still-connecting tunnel.
-            let recoveryAllowed = manager != nil && VPNRecoveryDecision.allows(firstError, issued: issued, status: connection?.status)
+            let recoveryAllowed = manager != nil && VPNRecoveryDecision.allows(firstError, issued: issued, status: connection?.status, diagnosticSingleAttempt: singleAttempt)
             DiagnosticsLog.record("vpn.recovery.decision", result: .unknown,
                                    operation: operationID, attempt: attemptID,
                                    details: "first=\(firstError.domain)/\(firstError.code) status=\(connection?.status.rawValue ?? -1) allowed=\(recoveryAllowed)")
@@ -761,6 +764,29 @@ public class ExtensionProfile: ObservableObject {
                     throw NSError(domain: "ExtensionProfile.Start", code: 6,
                         userInfo: [NSLocalizedDescriptionKey: "VPN session is not ready for a new connection."])
                 }
+                // Sample the historical error only during the opt-in experiment:
+                // even an extra IPC round-trip can perturb the cold-start race.
+                if VPNColdStartDiagnostics.disableRecovery {
+                    if #available(iOS 16.0, macOS 13.0, tvOS 17.0, *) {
+                        var historical: NSError?
+                        do { try await connection.fetchLastDisconnectError() }
+                        catch { historical = error as NSError }
+                        DiagnosticsLog.record("vpn.diagnostic.preExistingError", operation: operationID, attempt: attemptID,
+                                              errorDomain: historical?.domain, errorCode: historical?.code,
+                                              details: "status=\(connection.status.rawValue)")
+                    }
+                    guard self.connection === connection else {
+                        throw NSError(domain: "ExtensionProfile.Start", code: 6,
+                                      userInfo: [NSLocalizedDescriptionKey: "Session changed during diagnostic query"])
+                    }
+                    if connection.status.isStarted { return false }
+                    guard connection.status == .disconnected else {
+                        throw NSError(domain: "ExtensionProfile.Start", code: 6,
+                                      userInfo: [NSLocalizedDescriptionKey: "Session not ready after diagnostic query"])
+                    }
+                }
+                DiagnosticsLog.record("vpn.diagnostic.managerIdentity", operation: operationID, attempt: attemptID,
+                                      details: "manager=\(ObjectIdentifier(manager)) connection=\(ObjectIdentifier(connection)) enabled=\(manager.isEnabled) onDemand=\(manager.isOnDemandEnabled)")
                 let configBytes = (options["configContent"] as? NSString)?.lengthOfBytes(using: String.Encoding.utf8.rawValue) ?? 0
                 DiagnosticsLog.record("vpn.start.request", operation: operationID, attempt: attemptID,
                                       details: "configUTF8Bytes=\(configBytes) keys=\(options.count) sessionGeneration=\(connectionGeneration)")

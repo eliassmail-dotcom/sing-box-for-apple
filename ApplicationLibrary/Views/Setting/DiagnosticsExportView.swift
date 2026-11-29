@@ -17,10 +17,12 @@ public struct DiagnosticsExportButton: View {
 
     @State private var shareItem: ShareItem?
     @State private var failureText: String?
+    @AppStorage(VPNColdStartDiagnostics.disableRecoveryKey) private var disableRecovery = false
 
     public init() {}
 
     public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
         Button {
             export()
         } label: {
@@ -42,6 +44,17 @@ public struct DiagnosticsExportButton: View {
                 ShareSheet(url: item.url)
             }
         #endif
+        #if os(iOS)
+        Toggle(isOn: $disableRecovery) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Диагностика: без повторного запуска")
+                Text("Только запуски из приложения. При ошибке VPN не подключится автоматически. Выключите после эксперимента.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        #endif
+        }
     }
 
     private func export() {

@@ -23,13 +23,22 @@ enum VPNActivationTrace {
 
     // This entry can precede super.init, bundle discovery and our JSONL queue.
     static func mark(_ stage: String, operation: String? = nil, attempt: String? = nil) {
-        log.notice("stage=\(stage, privacy: .public) pid=\(getpid()) uptime=\(ProcessInfo.processInfo.systemUptime) op=\(operation ?? "-", privacy: .public) at=\(attempt ?? "-", privacy: .public)")
+        log.notice("stage=\(stage, privacy: .public) pid=\(getpid(), privacy: .public) uptime=\(ProcessInfo.processInfo.systemUptime, privacy: .public) op=\(operation ?? "-", privacy: .public) at=\(attempt ?? "-", privacy: .public)")
+    }
+}
+
+/// Local diagnostic preference: intentionally off by default; affects starts
+/// initiated from this app only, not background/widget processes.
+public enum VPNColdStartDiagnostics {
+    public static let disableRecoveryKey = "yc.diagnostics.disableStartRecovery"
+    public static var disableRecovery: Bool {
+        UserDefaults.standard.bool(forKey: disableRecoveryKey)
     }
 }
 
 enum VPNRecoveryDecision {
-    static func allows(_ error: NSError, issued: Bool, status: NEVPNStatus?) -> Bool {
-        guard status == .disconnected else { return false }
+    static func allows(_ error: NSError, issued: Bool, status: NEVPNStatus?, diagnosticSingleAttempt: Bool = false) -> Bool {
+        guard !diagnosticSingleAttempt, status == .disconnected else { return false }
         if issued && error.domain == "ExtensionProfile.Start" {
             return error.code == 4 || error.code == 5
         }

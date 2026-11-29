@@ -35,6 +35,15 @@ final class VPNLifecycleStage2Tests: XCTestCase {
         } catch { XCTAssertEqual((error as NSError).domain, "ExtensionProfile.Stop") }
     }
 
+    func testDiagnosticSingleAttemptSuppressesRecovery() {
+        let error = NSError(domain: "ExtensionProfile.Start", code: 5)
+        XCTAssertTrue(VPNRecoveryDecision.allows(error, issued: true, status: .disconnected))
+        XCTAssertFalse(VPNRecoveryDecision.allows(error, issued: true, status: .disconnected, diagnosticSingleAttempt: true))
+        let stale = NSError(domain: NEVPNErrorDomain, code: NEVPNError.configurationStale.rawValue,
+                            userInfo: ["VPNStartStage": "startVPNTunnel"])
+        XCTAssertFalse(VPNRecoveryDecision.allows(stale, issued: false, status: .disconnected, diagnosticSingleAttempt: true))
+    }
+
     func testFieldFailureCanRecoverOnlyOwnedDisconnectedAttempt() {
         let field = NSError(domain: "ExtensionProfile.Start", code: 5)
         XCTAssertTrue(VPNRecoveryDecision.allows(field, issued: true, status: .disconnected))
