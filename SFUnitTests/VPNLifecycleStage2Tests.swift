@@ -129,6 +129,49 @@ final class VPNLifecycleStage2Tests: XCTestCase {
         XCTAssertEqual(object["selectedNode"] as? String, "new")
     }
 
+    #if os(iOS)
+    func testSharedReloadConsumesExactRequestOnceAndReturnsApplyResult() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let id = UUID()
+        let data = try VPNReloadIPC.request(["configContent": "{}" as NSString], id: id, expectedRevision: "abc")
+        try VPNSharedReload.stage(data, id: id, in: dir)
+        XCTAssertThrowsError(try VPNSharedReload.stage(data, id: id, in: dir))
+        var applied = 0
+        XCTAssertTrue(try VPNSharedReload.consume(in: dir) { options, request in
+            applied += 1
+            XCTAssertEqual(request.id, id)
+            XCTAssertEqual(request.expectedRevision, "abc")
+            XCTAssertEqual(options["configContent"] as? String, "{}")
+        })
+        XCTAssertFalse(try VPNSharedReload.consume(in: dir) { _, _ in XCTFail("duplicate apply") })
+        XCTAssertEqual(applied, 1)
+        XCTAssertNoThrow(try VPNReloadIPC.verify(VPNSharedReload.finish(id: id, in: dir), id: id))
+        XCTAssertNil(try VPNSharedReload.finish(id: id, in: dir))
+    }
+
+    func testSharedReloadFailureExpiryAndCancellationNeverClaimSuccess() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let now = Date()
+        for mode in 0..<3 {
+            let id = UUID()
+            let data = try VPNReloadIPC.request(["configContent": "{}" as NSString], id: id, expectedRevision: "abc")
+            try VPNSharedReload.stage(data, id: id, in: dir, now: now)
+            if mode == 0 {
+                XCTAssertTrue(try VPNSharedReload.consume(in: dir, now: now) { _, _ in throw CancellationError() })
+                XCTAssertThrowsError(try VPNReloadIPC.verify(VPNSharedReload.finish(id: id, in: dir), id: id))
+            } else if mode == 1 {
+                XCTAssertTrue(try VPNSharedReload.consume(in: dir, now: now.addingTimeInterval(31)) { _, _ in XCTFail("expired apply") })
+                XCTAssertThrowsError(try VPNReloadIPC.verify(VPNSharedReload.finish(id: id, in: dir), id: id))
+            } else {
+                XCTAssertNil(try VPNSharedReload.finish(id: id, in: dir))
+                XCTAssertFalse(try VPNSharedReload.consume(in: dir) { _, _ in XCTFail("cancelled apply") })
+            }
+        }
+    }
+    #endif
+
     func testConcurrentServiceMutationsCompleteInWholeTransactions() async throws {
         let queue = VPNServiceQueue()
         var sequence: [Int] = []

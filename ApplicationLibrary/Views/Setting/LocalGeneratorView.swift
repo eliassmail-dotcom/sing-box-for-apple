@@ -502,6 +502,7 @@ public struct LocalGeneratorView: View {
             environments.connect()
             environments.selectedProfileUpdate.send()
         } catch {
+            let originalActivationError = error
             await SharedPreferences.selectedProfileID.set(previous)
             // Restore bytes before reloading the previously selected profile,
             // including when previous == id (in-place refresh).
@@ -522,7 +523,9 @@ public struct LocalGeneratorView: View {
                     }
                 } catch {
                     environments.selectedProfileUpdate.send()
-                    throw LocalGeneratorEngine.GeneratorError.generation("VPN_START_AND_ROLLBACK_FAILED")
+                    throw NSError(domain: "LocalGenerator.VPNActivation", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "Не удалось применить конфигурацию и подтвердить восстановление предыдущей: \(originalActivationError.localizedDescription); откат: \(error.localizedDescription)"
+                    ])
                 }
             }
             environments.selectedProfileUpdate.send()

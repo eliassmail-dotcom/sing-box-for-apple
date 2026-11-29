@@ -536,7 +536,25 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     }
 
     func reloadService() async throws {
-        try await serviceQueue.perform { [self] in try reloadServiceLocked() }
+        try await serviceQueue.perform { [self] in
+            #if os(iOS)
+            if FilePath.hasSharedContainer {
+                let directory = VPNSharedReload.directory(in: FilePath.sharedDirectory)
+                if try VPNSharedReload.consume(in: directory, apply: { options, request in
+                    DiagnosticsLog.record("tunnel.reload.request", operation: request.id.uuidString, details: "shared-libbox")
+                    do {
+                        try applyConfiguration(options, request: request)
+                        DiagnosticsLog.record("tunnel.reload.applied", result: .pass, operation: request.id.uuidString)
+                    } catch {
+                        DiagnosticsLog.record("tunnel.reload.failed", result: .fail, operation: request.id.uuidString,
+                                              errorDomain: (error as NSError).domain, errorCode: (error as NSError).code)
+                        throw error
+                    }
+                }) { return }
+            }
+            #endif
+            try reloadServiceLocked()
+        }
     }
 
     private func reloadServiceLocked() throws {
@@ -666,6 +684,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
 
     private func processAppMessage(_ messageData: Data) async -> Data? {
         VPNActivationTrace.mark("provider.message")
+        DiagnosticsLog.record("tunnel.message.entered", details: "bytes=\(messageData.count)")
         return await VPNProviderMessageRouter.handle(messageData, readReceipt: { [self] id in
             #if os(iOS)
             let ids = try? await serviceQueue.perform { [self] in (activeOperation, activeAttempt) }

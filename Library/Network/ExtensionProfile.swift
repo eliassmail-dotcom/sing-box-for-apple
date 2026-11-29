@@ -864,15 +864,31 @@ public class ExtensionProfile: ObservableObject {
             ])
         }
         DiagnosticsLog.record("vpn.reload.request", operation: request.uuidString)
-        let response = try await withCheckedThrowingContinuation { continuation in
-            do {
-                try session.sendProviderMessage(data) { response in
-                    continuation.resume(returning: response)
-                }
-            } catch {
-                continuation.resume(throwing: error)
+        let response: Data?
+        #if os(iOS)
+        if FilePath.hasSharedContainer {
+            let directory = VPNSharedReload.directory(in: FilePath.sharedDirectory)
+            DiagnosticsLog.record("vpn.reload.transport", operation: request.uuidString, details: "shared-libbox")
+            response = try await BlockingIO.run {
+                try VPNSharedReload.stage(data, id: request, in: directory)
+                var rpcError: Error?
+                do {
+                    guard let client = LibboxNewStandaloneCommandClient() else {
+                        throw NSError(domain: "VPNSharedReload", code: 4, userInfo: [NSLocalizedDescriptionKey: "Local command server unavailable"])
+                    }
+                    defer { try? client.disconnect() }
+                    try client.serviceReload()
+                } catch { rpcError = error }
+                let reply = try VPNSharedReload.finish(id: request, in: directory)
+                if reply == nil, let rpcError { throw rpcError }
+                return reply
             }
+        } else {
+            response = try await sendReloadMessage(data, session: session)
         }
+        #else
+        response = try await sendReloadMessage(data, session: session)
+        #endif
         do {
             try VPNReloadIPC.verify(response, id: request)
             DiagnosticsLog.record("vpn.reload.confirmed", result: .pass, operation: request.uuidString)
@@ -885,6 +901,18 @@ public class ExtensionProfile: ObservableObject {
         // The Packet Tunnel provider atomically commits the desired snapshot
         // before acknowledging this message. Do not perform a second, unlocked
         // host-side write that could overwrite a newer concurrent update.
+    }
+
+    private func sendReloadMessage(_ data: Data, session: NETunnelProviderSession) async throws -> Data? {
+        try await withCheckedThrowingContinuation { continuation in
+            do {
+                try session.sendProviderMessage(data) { response in
+                    continuation.resume(returning: response)
+                }
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
     }
 
     private func prepareStartOptions() async throws -> [String: NSObject] {

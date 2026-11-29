@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import NetworkExtension
@@ -205,3 +206,129 @@ final class VPNPathMonitorOwner {
         previous?.0.cancel()
     }
 }
+
+
+#if os(iOS)
+/// The local Libbox managed-service RPC wakes the running provider. The
+/// request lives in the verified shared container, never in the live desired
+/// snapshot. Both sides serialize the short-lived transaction using the same
+/// cross-process lock; a provider only acknowledges after apply/rollback.
+enum VPNSharedReload {
+    private struct Pending: Codable {
+        let id: UUID
+        let deadline: Date
+        let bytes: Data
+    }
+
+    private static let lock = NSLock()
+
+    private static func withLock<T>(_ directory: URL, _ body: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fd = Darwin.open(directory.appendingPathComponent("transaction.lock").path, O_CREAT | O_RDWR, mode_t(0o600))
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { _ = Darwin.close(fd) }
+        var fileLock = Darwin.flock()
+        fileLock.l_type = Int16(F_WRLCK)
+        fileLock.l_whence = Int16(SEEK_SET)
+        guard Darwin.fcntl(fd, F_SETLKW, &fileLock) != -1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer {
+            fileLock.l_type = Int16(F_UNLCK)
+            _ = Darwin.fcntl(fd, F_SETLK, &fileLock)
+        }
+        return try body()
+    }
+
+    private static func pendingURL(_ directory: URL) -> URL {
+        directory.appendingPathComponent("pending.plist")
+    }
+
+    private static func replyURL(_ directory: URL, _ id: UUID) -> URL {
+        directory.appendingPathComponent("reply-\(id.uuidString).json")
+    }
+
+    private static func readPending(_ directory: URL) throws -> Pending? {
+        do {
+            return try PropertyListDecoder().decode(Pending.self, from: Data(contentsOf: pendingURL(directory)))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        }
+    }
+
+    static func directory(in shared: URL) -> URL {
+        shared.appendingPathComponent("vpn-reload-ipc", isDirectory: true)
+    }
+
+    static func stage(_ bytes: Data, id: UUID, in directory: URL, now: Date = Date()) throws {
+        let request = try PropertyListDecoder().decode(VPNReloadIPC.Request.self, from: bytes)
+        guard request.id == id, request.expectedRevision != nil else {
+            throw NSError(domain: "VPNSharedReload", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid shared reload request"])
+        }
+        try withLock(directory) {
+            if let pending = try readPending(directory), pending.deadline > now {
+                throw NSError(domain: "VPNSharedReload", code: 2, userInfo: [NSLocalizedDescriptionKey: "Another VPN configuration is being applied"])
+            }
+            // Remove only expired reply files from abandoned host transactions.
+            for url in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
+                if url.lastPathComponent.hasPrefix("reply-"),
+                   let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                   now.timeIntervalSince(date) > 300 {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            let pending = Pending(id: id, deadline: now.addingTimeInterval(30), bytes: bytes)
+            try PropertyListEncoder().encode(pending).write(to: pendingURL(directory), options: .atomic)
+        }
+    }
+
+    /// Called only on the provider's serialized service queue. A nil pending
+    /// request means the legacy managed reload RPC was used. A staged request
+    /// is consumed once, even when its application fails.
+    static func consume(in directory: URL, now: Date = Date(),
+                        apply: ([String: NSObject], VPNReloadIPC.Request) throws -> Void) throws -> Bool {
+        try withLock(directory) {
+            guard let pending = try readPending(directory) else { return false }
+            defer { try? FileManager.default.removeItem(at: pendingURL(directory)) }
+            let error: String?
+            do {
+                guard pending.deadline > now else {
+                    throw NSError(domain: "VPNSharedReload", code: 3, userInfo: [NSLocalizedDescriptionKey: "VPN reload request expired"])
+                }
+                let request = try PropertyListDecoder().decode(VPNReloadIPC.Request.self, from: pending.bytes)
+                guard request.id == pending.id, request.expectedRevision != nil else {
+                    throw NSError(domain: "VPNSharedReload", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid shared reload request"])
+                }
+                try apply(ExtensionStartOptions.decode(request.payload), request)
+                error = nil
+            } catch let failure {
+                error = failure.localizedDescription
+            }
+            try JSONEncoder().encode(VPNReloadIPC.Reply(id: pending.id, error: error))
+                .write(to: replyURL(directory, pending.id), options: .atomic)
+            return true
+        }
+    }
+
+    /// If the RPC fails before dispatch, cancel our pending request. If the
+    /// provider has begun applying it, wait for its locked transaction and
+    /// consume its exact reply before the caller decides whether to rollback.
+    static func finish(id: UUID, in directory: URL) throws -> Data? {
+        try withLock(directory) {
+            if let pending = try readPending(directory), pending.id == id {
+                try FileManager.default.removeItem(at: pendingURL(directory))
+            }
+            let url = replyURL(directory, id)
+            do {
+                let bytes = try Data(contentsOf: url)
+                try FileManager.default.removeItem(at: url)
+                return bytes
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                return nil
+            }
+        }
+    }
+}
+#endif
