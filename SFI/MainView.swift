@@ -206,7 +206,7 @@ struct MainView: View {
                 .accessibilityHidden(showsTitleScreen)
             if showsTitleScreen {
                 XVTitleScreen(onManage: { setDashboardVisible(true) })
-                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     .zIndex(1)
             }
         }
@@ -659,7 +659,6 @@ struct MainView: View {
 @MainActor
 private struct XVTitleScreen: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let onManage: () -> Void
 
     var body: some View {
@@ -708,7 +707,7 @@ private struct XVTitleScreen: View {
                 onManage()
             }
         })
-        .accessibilityAction(named: Text("Управление"), onManage)
+        .accessibilityAction(named: Text("Управление")) { onManage() }
     }
 }
 
@@ -783,7 +782,7 @@ private struct XVWaveField: View, Animatable {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !animated)) { timeline in
-            let time = animated ? timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 120) : 0
+            let time = timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, size in
                 for index in 0..<32 {
                     let i = Double(index)
