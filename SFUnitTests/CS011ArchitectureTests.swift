@@ -116,6 +116,53 @@ final class CS011ArchitectureTests: XCTestCase {
         XCTAssertFalse(try String(contentsOf:LocalGeneratorEngine.privateStorageURL("graph-\(id.uuidString).json"),encoding:.utf8).contains("11111111-1111-4111-8111-111111111111"))
     }
 
+    func testRemoveSubscriptionPreservesOtherSourcesAndSharedCache() throws {
+        var settings = CS01Settings()
+        let first = settings.sourceID
+        let second = UUID()
+        let third = UUID()
+        let url = "https://example.invalid/" + UUID().uuidString
+        settings.subscriptionURL = url
+        settings.variables["SUBSCRIPTION_HAPP_USER_AGENT"] = "Fixture"
+        let fetch = settings.active.fetch
+        settings.otherSources = [
+            .init(id: second,url:url,pasted:"",fetch:fetch),
+            .init(id: third,url:"https://example.invalid/other",pasted:"",fetch:[:])
+        ]
+        let cache = try LocalGeneratorEngine.cacheKey(url,variables:fetch)
+        let files = try [first,second,third].flatMap { id in
+            try ["cs01-","snapshot-","graph-"].map { try LocalGeneratorEngine.privateStorageURL($0 + id.uuidString + ".json") }
+        }
+        let shared = try LocalGeneratorEngine.privateStorageURL("source-\(cache).json")
+        defer { for file in files + [shared] { try? FileManager.default.removeItem(at:file) } }
+        for file in files + [shared] { try Data("fixture".utf8).write(to:file) }
+        let originalQuery = settings.query
+        let removed = try XCTUnwrap(settings.removeSource(first))
+        XCTAssertEqual(settings.sourceID,second)
+        XCTAssertEqual(settings.active.fetch,fetch)
+        XCTAssertEqual(settings.otherSources.map(\.id),[third])
+        XCTAssertEqual(settings.query,originalQuery)
+        try settings.purgeRemovedSource(removed)
+        XCTAssertTrue(files.prefix(3).allSatisfy { !FileManager.default.fileExists(atPath:$0.path) })
+        XCTAssertTrue(files.dropFirst(3).allSatisfy { FileManager.default.fileExists(atPath:$0.path) })
+        XCTAssertTrue(FileManager.default.fileExists(atPath:shared.path))
+        let inactive = try XCTUnwrap(settings.removeSource(third))
+        try settings.purgeRemovedSource(inactive)
+        XCTAssertEqual(settings.sourceID,second)
+        XCTAssertTrue(settings.otherSources.isEmpty)
+        XCTAssertNil(settings.removeSource(first))
+        XCTAssertTrue(files.suffix(3).allSatisfy { !FileManager.default.fileExists(atPath:$0.path) })
+        let last = try XCTUnwrap(settings.removeSource(second))
+        try settings.purgeRemovedSource(last)
+        XCTAssertNotEqual(settings.sourceID,second)
+        XCTAssertTrue(settings.subscriptionURL.isEmpty)
+        XCTAssertTrue((settings.pastedSubscription ?? "").isEmpty)
+        XCTAssertTrue(settings.active.fetch.isEmpty)
+        XCTAssertEqual(settings.query,originalQuery)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:shared.path))
+        XCTAssertTrue(files.allSatisfy { !FileManager.default.fileExists(atPath:$0.path) })
+    }
+
     func testInheritedGeminiNameCriteria() async throws {
         XCTAssertEqual(CS01Settings.geminiNameParts(nil),"Gemini")
         XCTAssertEqual(CS01Settings.geminiNameParts("1|#2|30a|Gemini"),"Gemini")
