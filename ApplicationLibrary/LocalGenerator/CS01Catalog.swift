@@ -37,6 +37,9 @@ struct CS01ProviderProfile: Codable, Identifiable, Hashable {
     let kind: String
     let technical: Bool
     let memberIDs: [String]
+    var providerIdentity: String? = nil
+    var titleTemplate: String? = nil
+    var memberSignature: String? = nil
     var purpose: String {
         switch kind {
         case "automatic": "Автоматический выбор провайдера"
@@ -52,6 +55,10 @@ struct CS01ProviderProfile: Codable, Identifiable, Hashable {
 struct CS01Row: Codable, Identifiable, Hashable {
     let profileID: String?
     let profileTechnical: Bool?
+    var profilePosition: Int? = nil
+    var occurrenceMatch: String? = nil
+    var connectionName: String? = nil
+    var providerProfileName: String? = nil
     let id: String
     let fingerprint: String
     let providerIdentity: String?
@@ -106,7 +113,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
     }
     enum CodingKeys: String, CodingKey {
         case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, displayName, sourceIdentifier, protocolName = "protocol"
-        case profileID, profileTechnical
+        case profileID, profileTechnical, profilePosition, occurrenceMatch, connectionName, providerProfileName
         case transport, security, server, port, sni, white, russia, gemini
         case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON, effectiveJSON
         case present, userAllowed, userReason, exclusionMatched, supported, supportReason, profileEligible, profileReason, included, logicalRelation, labels
@@ -142,6 +149,7 @@ struct CS01GraphEvidence: Codable {
         encoder.outputFormatting = [.sortedKeys]
         let data = try JSONSerialization.data(withJSONObject: [
             "source":raw, "env":env, "query":query,
+            "compiler":SHA256.hash(data:Data(try LocalGeneratorBundle.javascript().utf8)).map { String(format:"%02x",$0) }.joined(),
             "policy":try JSONSerialization.jsonObject(with:encoder.encode(policy))
         ],options:[.sortedKeys])
         return SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
@@ -159,6 +167,29 @@ struct CS01GraphEvidence: Codable {
     }
 }
 
+// Persistent identities are separate from the compiler's per-snapshot row keys.
+struct CS01StoredProfile: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var matchKey: String
+    var providerIdentity: String?
+    var kind: String
+    var title: String
+    var titleTemplate: String?
+    var memberSignature: String?
+    var firstSeenAt: Date
+    var lastSeenAt: Date
+    var missingSince: Date?
+}
+struct CS01Connection: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var fingerprint: String
+    var logicalID: UUID
+    var canonicalName: String
+    var firstSeenAt: Date
+    var lastSeenAt: Date
+    var missingSince: Date?
+    var manual = CS01Override()
+}
 struct CS01Record: Codable, Identifiable, Hashable {
     var id = UUID()
     var logicalID = UUID()
@@ -173,6 +204,10 @@ struct CS01Record: Codable, Identifiable, Hashable {
     var missingSince: Date?
     var manual = CS01Override()
     var lastSnapshot: CS01Row?
+    // CS-01.1 record UUID remains the Occurrence UUID. Never replace it
+    // merely because the ephemeral compiler key changes.
+    var connectionID: UUID? = nil
+    var providerProfileID: UUID? = nil
 }
 
 struct CS01ChangeSummary: Hashable {
@@ -193,6 +228,9 @@ struct CS01Store: Codable {
     var logicalIndex: [String: UUID]? = [:]
     var records: [CS01Record] = []
     var lastSuccessfulUpdate: Date?
+    var connections: [CS01Connection]? = nil
+    var providerProfiles: [CS01StoredProfile]? = nil
+    var identityDiagnostics: [String]? = nil
 
     @MainActor static func legacySourceKey(url: String, pasted: String, variables: [String: String]) throws -> String {
         if !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pasted" }
@@ -225,9 +263,64 @@ struct CS01Store: Codable {
         try JSONEncoder().encode(self).write(to: url, options: [.atomic, .completeFileProtection])
     }
 
-    // Only exact, unambiguous technical identities are carried between snapshots.
-    // Identical occurrences are scoped to the exact source body by the parser.
-    mutating func reconcile(_ rows: [CS01Row], at date: Date) -> CS01ChangeSummary {
+    // Profiles use unique evidence, never response order as a permanent ID.
+    // Exact keys are accepted only where composition agrees. A changed
+    // profile with a unique provider ID or a unique member set may retain
+    // its identity across a rename. Ambiguous candidates are kept archived.
+    mutating func reconcileProfiles(_ profiles: [CS01ProviderProfile], at date: Date) -> [String: UUID] {
+        var stored = providerProfiles ?? []
+        var mapped: [String: UUID] = [:]
+        var used = Set<UUID>()
+        func unique(_ indices: [Int], _ incoming: Int) -> Int? {
+            indices.count == 1 && incoming == 1 ? indices.first : nil
+        }
+        for profile in profiles {
+            let possible = stored.indices.filter { !used.contains(stored[$0].id) }
+            let stable = possible.filter { i in
+                profile.providerIdentity != nil && stored[i].providerIdentity == profile.providerIdentity && stored[i].kind == profile.kind
+            }
+            let sameProvider = profiles.filter { $0.providerIdentity != nil && $0.providerIdentity == profile.providerIdentity && $0.kind == profile.kind }.count
+            let exact = possible.filter { i in
+                stored[i].matchKey == profile.id && stored[i].memberSignature == profile.memberSignature
+            }
+            let composition = possible.filter { i in
+                profile.memberSignature != nil && stored[i].kind == profile.kind && stored[i].memberSignature == profile.memberSignature
+            }
+            let sameComposition = profiles.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature }.count
+            let template = possible.filter { i in
+                profile.titleTemplate != nil && stored[i].kind == profile.kind && stored[i].titleTemplate == profile.titleTemplate
+            }
+            let sameTemplate = profiles.filter { $0.kind == profile.kind && $0.titleTemplate == profile.titleTemplate }.count
+            let chosen = unique(stable,sameProvider) ?? unique(exact,profiles.filter { $0.id == profile.id }.count)
+                ?? unique(composition,sameComposition) ?? unique(template,sameTemplate)
+            if let i = chosen {
+                stored[i].matchKey = profile.id
+                stored[i].providerIdentity = profile.providerIdentity
+                stored[i].title = profile.title
+                stored[i].titleTemplate = profile.titleTemplate
+                stored[i].memberSignature = profile.memberSignature
+                stored[i].lastSeenAt = max(stored[i].lastSeenAt,date)
+                stored[i].missingSince = nil
+                mapped[profile.id] = stored[i].id
+                used.insert(stored[i].id)
+            } else {
+                if !stable.isEmpty || !composition.isEmpty || !template.isEmpty {
+                    identityDiagnostics?.append("Неоднозначный профиль: " + profile.title)
+                }
+                let item = CS01StoredProfile(matchKey:profile.id,providerIdentity:profile.providerIdentity,kind:profile.kind,title:profile.title,titleTemplate:profile.titleTemplate,memberSignature:profile.memberSignature,firstSeenAt:date,lastSeenAt:date)
+                stored.append(item)
+                mapped[profile.id] = item.id
+                used.insert(item.id)
+            }
+        }
+        for i in stored.indices where !used.contains(stored[i].id) && stored[i].missingSince == nil { stored[i].missingSince = date }
+        providerProfiles = stored
+        return mapped
+    }
+
+    mutating func reconcile(_ rows: [CS01Row], profiles: [CS01ProviderProfile] = [], at date: Date) -> CS01ChangeSummary {
+        identityDiagnostics = []
+        let profileMap = reconcileProfiles(profiles,at:date)
         var result = CS01ChangeSummary()
         var used = Set<UUID>()
         let oldRecords = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
@@ -236,7 +329,27 @@ struct CS01Store: Codable {
         let currentProvider = Dictionary(grouping: rows.compactMap(\.providerIdentity), by: { $0 })
         let previousProvider = Dictionary(grouping: records.compactMap(\.providerIdentity), by: { $0 })
         for row in rows {
-            var candidates = records.indices.filter { records[$0].sourceKey == row.id && !used.contains(records[$0].id) }
+            let profile = row.profileID.flatMap { profileMap[$0] }
+            let available = records.indices.filter { !used.contains(records[$0].id) }
+            // Exact occurrence key is safe for the same snapshot (including
+            // historical ambiguous repeats). A new snapshot must establish
+            // a unique profile+technical match before transferring policy.
+            var candidates = available.filter { records[$0].sourceKey == row.id && records[$0].fingerprint == row.fingerprint }
+            if candidates.isEmpty, let profile {
+                let peers = rows.filter { $0.profileID == row.profileID && $0.occurrenceMatch == row.occurrenceMatch }
+                let matching = available.filter { i in
+                    records[i].providerProfileID == profile &&
+                    records[i].fingerprint == row.fingerprint &&
+                    records[i].lastSnapshot?.occurrenceMatch == row.occurrenceMatch
+                }
+                if peers.count == 1 && matching.count == 1 { candidates = matching }
+                else if !matching.isEmpty { identityDiagnostics?.append("Неоднозначное вхождение: " + row.userFacingName) }
+                if candidates.isEmpty {
+                    let sameTechnical = available.filter { records[$0].providerProfileID == profile && records[$0].fingerprint == row.fingerprint && records[$0].lastSnapshot?.fallbackRole == row.fallbackRole }
+                    let incoming = rows.filter { $0.profileID == row.profileID && $0.fingerprint == row.fingerprint && $0.fallbackRole == row.fallbackRole }
+                    if sameTechnical.count == 1 && incoming.count == 1 { candidates = sameTechnical }
+                }
+            }
             if candidates.isEmpty, currentCounts[row.fingerprint]?.count == 1,
                previousCounts[row.fingerprint]?.count == 1 {
                 candidates = records.indices.filter { records[$0].fingerprint == row.fingerprint && !used.contains(records[$0].id) }
@@ -254,12 +367,14 @@ struct CS01Store: Codable {
                 records[i].fingerprint = row.fingerprint
                 records[i].providerIdentity = row.providerIdentity
                 records[i].lastSnapshot = row
+                records[i].providerProfileID = profile ?? records[i].providerProfileID
                 records[i].sourceKey = row.id
                 records[i].name = row.name
                 records[i].lastSeenAt = max(records[i].lastSeenAt, date)
                 used.insert(records[i].id)
             } else {
-                let new = CS01Record(sourceKey: row.id, fingerprint: row.fingerprint, providerIdentity: row.providerIdentity, name: row.name, firstSeenAt: date, lastSeenAt: date, lastSnapshot: row)
+                var new = CS01Record(sourceKey: row.id, fingerprint: row.fingerprint, providerIdentity: row.providerIdentity, name: row.name, firstSeenAt: date, lastSeenAt: date, lastSnapshot: row)
+                new.providerProfileID = profile
                 records.append(new)
                 used.insert(new.id)
                 result.added += 1
@@ -293,10 +408,74 @@ struct CS01Store: Codable {
             for i in indices { records[i].logicalID = logical }
         }
         logicalIndex = index
+        reconcileConnections(at:date)
         lastSuccessfulUpdate = max(lastSuccessfulUpdate ?? .distantPast, date)
         return result
     }
 
+    // One Connection per full raw fingerprint. Preserve old Occurrence UUIDs
+    // and assignments; migration does not guess a Connection-wide override.
+    private mutating func reconcileConnections(at date: Date) {
+        var stored = connections ?? []
+        var used = Set<UUID>()
+        let active = records.indices.filter { records[$0].missingSince == nil }
+        let groups = Dictionary(grouping: active, by: { records[$0].fingerprint })
+        for (fingerprint,indices) in groups.sorted(by: { $0.key < $1.key }) {
+            let ordinary = indices.filter { records[$0].lastSnapshot?.profileTechnical != true }
+            let representative = (ordinary.isEmpty ? indices : ordinary)[0]
+            let row = records[representative].lastSnapshot
+            let name = row?.connectionName ?? row?.userFacingName ?? records[representative].name
+            let exact = stored.indices.filter { stored[$0].fingerprint == fingerprint && !used.contains(stored[$0].id) }
+            // A migrated occurrence carries its old connection link only
+            // after unique provider/technical matching in reconcile().
+            let prior = Set(indices.compactMap { records[$0].connectionID })
+            let carried = stored.indices.filter { prior.contains(stored[$0].id) && !used.contains(stored[$0].id) && groups[stored[$0].fingerprint] == nil }
+            let chosen = exact.count == 1 ? exact.first : carried.count == 1 && prior.count == 1 ? carried.first : nil
+            let id: UUID
+            if let i = chosen {
+                stored[i].fingerprint = fingerprint
+                stored[i].canonicalName = name
+                stored[i].lastSeenAt = max(stored[i].lastSeenAt,date)
+                stored[i].missingSince = nil
+                // Keep established LogicalNode UUID unless an existing
+                // provider family has already been confirmed by reconciliation.
+                id = stored[i].id
+            } else {
+                let first = indices.map { records[$0].firstSeenAt }.min() ?? date
+                let item = CS01Connection(fingerprint:fingerprint,logicalID:records[representative].logicalID,canonicalName:name,firstSeenAt:first,lastSeenAt:date)
+                stored.append(item)
+                id = item.id
+            }
+            let logical = stored.first { $0.id == id }!.logicalID
+            for i in indices {
+                let previous = records[i].logicalID
+                // Preserve legacy assignments at their old occurrence scope
+                // when an old inferred group disagrees with the canonical one.
+                if previous != logical {
+                    let inherited = groupManual(previous)
+                    if !inherited.isEmpty {
+                        records[i].manual = Self.mergeManual(inherited,records[i].manual)
+                        identityDiagnostics?.append("Сохранены прежние назначения вхождения: " + records[i].name)
+                    }
+                    records[i].logicalID = logical
+                }
+                records[i].connectionID = id
+            }
+            used.insert(id)
+        }
+        for i in stored.indices where !used.contains(stored[i].id) && stored[i].missingSince == nil { stored[i].missingSince = date }
+        connections = stored
+    }
+    func connection(_ row: CS01Row) -> CS01Connection? {
+        guard let id = record(row)?.connectionID else { return nil }
+        return connections?.first { $0.id == id }
+    }
+    mutating func setConnectionManual(_ value: CS01Override, for row: CS01Row) {
+        guard let id = record(row)?.connectionID, var values = connections,
+              let i = values.firstIndex(where: { $0.id == id }) else { return }
+        values[i].manual = value
+        connections = values
+    }
     mutating func updatePassports(_ rows: [CS01Row]) {
         let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id,$0) })
         for i in records.indices where records[i].missingSince == nil {
@@ -315,9 +494,20 @@ struct CS01Store: Codable {
         policies[id.uuidString] = value.isEmpty ? nil : value
         logicalPolicies = policies
     }
+    // Availability is a hard veto at every ancestor. Classification and
+    // labels are inherited independently; the closest explicit value wins.
+    private static func mergeManual(_ parent: CS01Override, _ child: CS01Override) -> CS01Override {
+        let denied = Set(child.excludedLabels ?? [])
+        let added = Set(child.labels).subtracting(denied)
+        let labels = Set(parent.labels).subtracting(denied).union(added)
+        let exclusions = Set(parent.excludedLabels ?? []).subtracting(added).union(denied)
+        return CS01Override(enabled: parent.enabled == false || child.enabled == false ? false : child.enabled ?? parent.enabled,
+            white:child.white ?? parent.white,russia:child.russia ?? parent.russia,gemini:child.gemini ?? parent.gemini,
+            labels:Array(labels).sorted(),excludedLabels:Array(exclusions).sorted(),priority:child.priority ?? parent.priority)
+    }
     func effectiveManual(_ record: CS01Record) -> CS01Override {
-        let group = groupManual(record.logicalID), own = record.manual
-        return CS01Override(enabled: group.enabled == false ? false : own.enabled ?? group.enabled, white: own.white ?? group.white, russia: own.russia ?? group.russia, gemini: own.gemini ?? group.gemini, labels: Array(Set(group.labels + own.labels)).sorted(), excludedLabels: Array(Set((group.excludedLabels ?? []) + (own.excludedLabels ?? []))).sorted(), priority: own.priority ?? group.priority)
+        let connection = connections?.first { $0.id == record.connectionID }?.manual ?? .init()
+        return Self.mergeManual(Self.mergeManual(groupManual(record.logicalID),connection),record.manual)
     }
     var policy: CS01Policy {
         var mapped: [String: CS01Override] = [:]
@@ -330,6 +520,7 @@ struct CS01Store: Codable {
     var policySignature: String {
         var manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
         for (key, value) in logicalPolicies ?? [:] where !value.isEmpty { manual["logical:" + key] = value }
+        for connection in connections ?? [] where !connection.manual.isEmpty { manual["connection:" + connection.id.uuidString] = connection.manual }
         let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(p).base64EncodedString()) ?? ""
@@ -351,6 +542,10 @@ struct CS01Store: Codable {
         exclusionRulesVersion = 1
         criteria = [:]; filters = []; categoryPriority = [:]; logicalPolicies = [:]
         for i in records.indices { records[i].manual = CS01Override() }
+        if var values = connections {
+            for i in values.indices { values[i].manual = CS01Override() }
+            connections = values
+        }
     }
     static func defaults(_ key: String, variables: [String: String]) -> [CS01Rule] {
         let mapping: [String: (String, String)] = [
