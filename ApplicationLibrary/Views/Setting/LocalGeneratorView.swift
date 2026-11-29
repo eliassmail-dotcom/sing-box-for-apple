@@ -87,7 +87,22 @@ public struct LocalGeneratorView: View {
                 get: { variables["CORP_DNS_DYNAMIC"] == "true" },
                 set: { variables["CORP_DNS_DYNAMIC"] = String($0) }
             ))
-            flag("tail", "Tailscale")
+            Picker("Tailscale", selection: Binding<String>(
+                get: {
+                    guard query["tail"] == "true" else { return "off" }
+                    return query["tail_vpn"] == "true" ? "vpn" : "direct"
+                },
+                set: { mode in
+                    var next = query
+                    next["tail"] = String(mode != "off")
+                    next["tail_vpn"] = mode == "vpn" ? "true" : nil
+                    query = next
+                }
+            )) {
+                Text("Выключен").tag("off")
+                Text("Tailscale напрямую").tag("direct")
+                Text("Tailscale VPN").tag("vpn")
+            }
             flag("localdev", "LocalDevVPN (iOS)")
                 .disabled(windows)
             Toggle("Торренты напрямую", isOn: Binding(

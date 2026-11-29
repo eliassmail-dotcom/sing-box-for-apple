@@ -1,13 +1,15 @@
 # Local generator v2 — stage 1
 
-Pinned cloud source: yfvlconf `660b917f48d7b96cd029699e8d73a2091574a333`, version **2.0.0-alpha.61**.
-The deterministic compiler and option validator are copied from the pinned source; cloud authentication, cloud storage, profile HTTP handlers and server-side caches are not embedded. The deterministic source SHA-256 (trimmed trailing whitespace) is `df75f657a2c70c1a2834f0cac080c28b81e31f96b98f9a8381a94dd94d8ba21e`.
+Pinned cloud source: yfvlconf `297088d1c124ecb0188ad60f70b0f39d486a5601`, version **2.0.0-alpha.62**. The alpha.61 baseline remains pinned for regression comparison; the exact alpha.62 deterministic delta is checked by the parity script.
+The deterministic compiler and option validator are copied from the pinned source; cloud authentication, cloud storage, profile HTTP handlers and server-side caches are not embedded. The historical alpha.61 deterministic source SHA-256 (trimmed trailing whitespace) is `df75f657a2c70c1a2834f0cac080c28b81e31f96b98f9a8381a94dd94d8ba21e`.
 
 ## Scope
 
 Settings → Local Generator is the isolated reserve for the cloud JSON generation endpoint. It does not use or rewrite Config Studio settings, or alter existing remote subscriptions. Input is the provider's HTTPS URL or pasted subscription/JSON node list. Native URLSession uses the alpha.61 Happ request first, falls back to sing-box-LX, and strips HWID on cross-origin redirects. The last successful exact-source subscription can be reused for up to 30 minutes. Settings and cached nodes are stored in private, protected, backup-excluded app storage. No server tokens or credentials are embedded.
 
-All applicable alpha.61 query flags and source environment inputs are exposed. `core=lx` is fixed; Windows is export-only. Supply the same provider URL, filtering variables and GEMINI_NODES as the cloud deployment for equivalent output. Cloud-only authentication and archive/storage settings are not client settings.
+All applicable alpha.62 query flags and source environment inputs are exposed. `core=lx` is fixed; Windows is export-only. Supply the same provider URL, filtering variables and GEMINI_NODES as the cloud deployment for equivalent output. Cloud-only authentication and archive/storage settings are not client settings.
+
+Tailscale mode in generator: Off (tail=false), Direct (tail=true, no detour), VPN (tail=true&tail_vpn=true, detour Стратегия). Existing profiles default to Direct when enabled. State directory and MagicDNS/tailnet routes remain unchanged. Physical-device validation is required for LTE connectivity.
 
 The compiler runs in an isolated network-disabled WebKit context. The output uses the same DNS, routes, SRS URLs, selectors, groups, chains, corporate OpenConnect, Tailscale and LocalDev opt-ins as the pinned source. It is independent of Yandex Cloud Functions, not independent of all Internet services: the provider and any remote SRS still need connectivity or usable existing caches. Local archive management and configurable node pools belong to later Config Studio stages.
 

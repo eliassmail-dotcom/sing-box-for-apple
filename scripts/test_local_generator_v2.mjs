@@ -1,4 +1,4 @@
-// Offline parity of the pinned alpha.61 compiler and the WebKit bridge.
+// Offline parity of the pinned alpha.62 compiler and the WebKit bridge.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -12,18 +12,56 @@ const baselineSwift = execFileSync('git',['show','80c14f32f006762d46794bcc583fc4
 const baselineScript = baselineSwift.split('###"""')[1].split('"""###')[0];
 const pure = baselineScript.slice(baselineScript.indexOf('const VERSION ='), baselineScript.indexOf('function optionsFor(query)')).trimEnd();
 assert.equal(createHash('sha256').update(pure).digest('hex'), 'df75f657a2c70c1a2834f0cac080c28b81e31f96b98f9a8381a94dd94d8ba21e');
+// Exact canonical alpha.61 -> alpha.62 delta (no local policy code in the reference).
+const canonicalPatches = [
+  [
+    "const VERSION = '2.0.0-alpha.61';",
+    "const VERSION = '2.0.0-alpha.62';",
+    1
+  ],
+  [
+    "function tailscaleEndpoint() {",
+    "function tailscaleEndpoint(tailVpn = false) {",
+    1
+  ],
+  [
+    "    tag: 'tailscale',\n    state_directory: 'tailscale',",
+    "    tag: 'tailscale',\n    state_directory: 'tailscale',\n    ...(tailVpn ? { detour: 'Стратегия' } : {}),",
+    1
+  ],
+  [
+    "  const tailEnabled = options.tail === true;\n  const localdevEnabled",
+    "  const tailEnabled = options.tail === true;\n  const tailVpn = options.tailVpn === true;\n  if (tailVpn && !tailEnabled) throw new Error('TAIL_VPN_REQUIRES_TAIL');\n  const localdevEnabled",
+    1
+  ],
+  [
+    "[tailscaleEndpoint()]",
+    "[tailscaleEndpoint(options.tailVpn === true)]",
+    2
+  ],
+  [
+    "windows, tail: tailEnabled, localdev: localdevEnabled,",
+    "windows, tail: tailEnabled, tailVpn, localdev: localdevEnabled,",
+    1
+  ]
+];
+let currentPure = pure;
+for (const [before, after, count] of canonicalPatches) {
+  assert.equal(currentPure.split(before).length, count + 1);
+  currentPure = currentPure.split(before).join(after);
+}
 if (process.argv[2]) {
   const cloud = fs.readFileSync(process.argv[2], 'utf8');
   const expected = cloud.slice(cloud.indexOf('const VERSION ='), cloud.indexOf('function archiveSource(')) +
     cloud.slice(cloud.indexOf('function parseNameParts('), cloud.indexOf('function safeSubscriptionHeader('));
-  assert.equal(pure, expected.trimEnd(), 'pinned cloud source drift');
+  assert.equal(currentPure, expected.trimEnd(), 'pinned cloud source drift');
 }
 const silent = { warn(){}, info(){}, error(){} };
 const common = { URL, URLSearchParams, TextEncoder, TextDecoder, structuredClone, atob, console: silent };
 const browser = vm.createContext({...common});
 vm.runInContext(script.replace(/\}\)\(\);\s*$/, 'globalThis.__localTest={sha256,isIP};})();'), browser);
 const ref = vm.createContext({...common, Buffer, createHash, isIP, process:{env:{}}});
-vm.runInContext(pure + '\nglobalThis.__reference = { buildProfile };', ref);
+vm.runInContext(currentPure + '\nglobalThis.__reference = { buildProfile };', ref);
 const run = (raw, env, query, policy={}, mode='generate') => JSON.parse(browser.__localYcGenerator(JSON.stringify({ raw, env, query, policy, mode })));
 const preview = (raw, env, query, policy={}) => run(raw,env,query,policy,'preview');
 for(const value of ['', 'abc', 'Россия 🇷🇺', 'a'.repeat(100000)]) {
@@ -39,7 +77,7 @@ const nodes=[node('Gemini Base','base.example.net'),node('Gemini second','second
 const flags = {white:'white',ruchain:'ruchain',corp:'corp',corp_demo:'corpDemo',diag_log:'diagLog',diag_uk_ips:'diagUkIps',ip_race:'ipRace',direct_frag:'directFrag',hybrid_check:'hybridCheck',sniff_guard:'sniffGuard',dedup:'dedup',fallback:'fallback',no_xhttp:'noXhttp',gmode:'gmode',gemini_dns:'geminiDns',int:'interrupt',tail:'tail',localdev:'localdev'};
 const options = query => ({
   ...Object.fromEntries(Object.entries(flags).map(([q,k])=>[k,q==='white'?query.white!=='false':query[q]==='true'])),
-  platform:query.platform,diagTimeout:query.diag_timeout==='6'?6:2,tolerance:query.tol===undefined?undefined:Number(query.tol),
+  tailVpn:query.tail_vpn==='true',platform:query.platform,diagTimeout:query.diag_timeout==='6'?6:2,tolerance:query.tol===undefined?undefined:Number(query.tol),
   finalMask:query.finalmask==='true',finalMaskExtended:query.finalmask==='extended',torrentDirect:query.torrent==='direct',
 });
 let count=0;
@@ -51,6 +89,13 @@ function parity(raw, e, query) {
 }
 const cases=[{}, {white:'false'},...Object.keys(flags).filter(k=>!['white','gemini_dns'].includes(k)).map(k=>({[k]:'true'})),{gmode:'true',gemini_dns:'true'},{finalmask:'true'},{finalmask:'extended'},{torrent:'direct'},{tol:'300'},{diag_timeout:'6'},{platform:'windows'},{gmode:'true',ruchain:'true',corp:'true',corp_demo:'true',tail:'true',localdev:'true',ip_race:'true',sniff_guard:'true',int:'true',tol:'175'},{gmode:'true',ruchain:'true',corp:'true',corp_demo:'true',tail:'true',platform:'windows'}];
 for(const q of cases) parity(JSON.stringify(nodes),env,q);
+for(const q of [{tail:'true',tail_vpn:'false'},{tail:'true',tail_vpn:'true'},{tail:'true',tail_vpn:'true',corp:'true',corp_demo:'true',ruchain:'true',gmode:'true'},{tail:'true',tail_vpn:'true',platform:'windows'}]) parity(JSON.stringify(nodes),env,q);
+const directTail=JSON.parse(run(JSON.stringify(nodes),env,{tail:'true'}).json);
+const vpnTail=JSON.parse(run(JSON.stringify(nodes),env,{tail:'true',tail_vpn:'true'}).json);
+assert.equal(vpnTail.endpoints[0].detour,'Стратегия');
+assert.equal(directTail.endpoints[0].detour,undefined);
+delete vpnTail.endpoints[0].detour;
+assert.deepEqual(vpnTail,directTail);
 const links = nodes.slice(0,5).map(n=>'vless://'+uuid+'@'+n.server+':443?security=tls&sni='+n.server+'#'+encodeURIComponent(n.tag)).join('\n');
 for(const raw of [links,Buffer.from(links).toString('base64'),Buffer.from(links).toString('base64url')]) {
   parity(raw,env,{});
@@ -68,7 +113,7 @@ const primary=structuredClone(docs[0].outbounds[0]);primary.settings.vnext[0].ad
 const backup=structuredClone(primary);backup.tag='fb_';backup.settings.vnext[0].address='backup.example.net';delete backup.streamSettings.finalmask;
 docs.push({remarks:'Country',outbounds:[primary,backup,{protocol:'freedom',tag:'direct'}],routing:{balancers:[{tag:'main_balancer',selector:['proxy'],fallbackTag:'fb_',strategy:{type:'leastLoad',settings:{maxRTT:'2s',expected:1,baselines:['1s']}}}],rules:[{type:'field',network:'tcp,udp',balancerTag:'main_balancer'}]}});
 for(const q of [{},{dedup:'true'},{finalmask:'extended'},{fallback:'true',dedup:'true',finalmask:'extended',gmode:'true',ruchain:'true',ip_race:'true',int:'true'}]) parity(JSON.stringify(docs),env,q);
-const rejected=[{localdev:'true',platform:'windows'},{gemini_dns:'true'},{tol:'0'},{finalmask:'x'},{white:'1'},{unknown:'true'},{core:'upstream'}];
+const rejected=[{tail_vpn:'true'},{tail:'true',tail_vpn:'yes'},{localdev:'true',platform:'windows'},{gemini_dns:'true'},{tol:'0'},{finalmask:'x'},{white:'1'},{unknown:'true'},{core:'upstream'}];
 for(const q of rejected) assert.equal(run(JSON.stringify(nodes),env,q).ok,false);
 assert.equal(run('not a subscription',env,{}).ok,false);
 console.log('LOCAL_GENERATOR_PARITY_OK',count,'INVALID_REJECTED',rejected.length+1,'SHA256_AND_IP_OK');

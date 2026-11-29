@@ -69,16 +69,27 @@ final class VPNLifecycleStage2Tests: XCTestCase {
         let id = UUID()
         let message = Data((VPNStartReceipt.prefix + id.uuidString).utf8)
         let base: NETunnelProvider = provider
-        let receipt: Data? = await withCheckedContinuation { continuation in
-            base.handleAppMessage(message) { continuation.resume(returning: $0) }
+        let receiptReturned = expectation(description: "NetworkExtension receipt callback")
+        receiptReturned.assertForOverFulfill = true
+        base.handleAppMessage(message) { receipt in
+            defer { receiptReturned.fulfill() }
+            do { XCTAssertNil(try VPNStartReceipt.decodeReply(receipt).attempt) }
+            catch { XCTFail("Invalid receipt: \(error)") }
         }
-        XCTAssertNil(try VPNStartReceipt.decodeReply(receipt).attempt)
+        await fulfillment(of: [receiptReturned], timeout: 10)
         let data = try VPNReloadIPC.request(["configContent": "{}" as NSString], id: id)
-        let answer = await provider.handleAppMessage(data)
-        guard let answer else { return XCTFail("Provider lost versioned reply") }
-        let rejected = try JSONDecoder().decode(VPNReloadIPC.Reply.self, from: answer)
-        XCTAssertEqual(rejected.id, id)
-        XCTAssertNotNil(rejected.error)
+        let reloadReturned = expectation(description: "NetworkExtension reload callback")
+        reloadReturned.assertForOverFulfill = true
+        base.handleAppMessage(data) { answer in
+            defer { reloadReturned.fulfill() }
+            guard let answer else { return XCTFail("Provider lost versioned reply") }
+            do {
+                let rejected = try JSONDecoder().decode(VPNReloadIPC.Reply.self, from: answer)
+                XCTAssertEqual(rejected.id, id)
+                XCTAssertNotNil(rejected.error)
+            } catch { XCTFail("Invalid reload reply: \(error)") }
+        }
+        await fulfillment(of: [reloadReturned], timeout: 10)
     }
 
     func testConcurrentServiceMutationsCompleteInWholeTransactions() async throws {

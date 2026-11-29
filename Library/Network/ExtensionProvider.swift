@@ -668,7 +668,17 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         return (previousNode, selectedNode)
     }
 
-    override open func handleAppMessage(_ messageData: Data) async -> Data? {
+    // NetworkExtension calls the Objective-C completion-handler selector.
+    // Override that selector explicitly rather than relying on an imported
+    // async overload to be dynamically dispatched through NETunnelProvider.
+    override open func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)? = nil) {
+        Task { [self] in
+            let answer = await processAppMessage(messageData)
+            completionHandler?(answer)
+        }
+    }
+
+    private func processAppMessage(_ messageData: Data) async -> Data? {
         VPNActivationTrace.mark("provider.message")
         #if os(iOS)
         let prefix = VPNStartReceipt.prefix

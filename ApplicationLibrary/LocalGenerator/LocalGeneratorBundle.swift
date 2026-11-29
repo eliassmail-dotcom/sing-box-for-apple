@@ -1,9 +1,9 @@
 import Foundation
 
-/// Immutable local profile compiler: yfvlconf 660b917f48d7b96cd029699e8d73a2091574a333 (alpha.61).
+/// Immutable local profile compiler: yfvlconf 297088d1c124ecb0188ad60f70b0f39d486a5601 (alpha.62).
 /// Server authentication, network fetches and Yandex storage are excluded.
 /// CS-01 adds a local catalog and policy boundary to the pinned compiler.
-/// DNS, routing, and existing graph construction remain derived from alpha.61.
+/// DNS, routing, and existing graph construction remain derived from alpha.62.
 public enum LocalGeneratorBundle {
     public static func javascript() throws -> String { source }
     private static let source = ###"""
@@ -66,7 +66,7 @@ function sha256(message){
 }
 function createHash(algorithm){if(algorithm!=='sha256')throw new Error('UNSUPPORTED_HASH');let text='';return{update(s){text+=String(s);return this},digest(format){if(format!=='hex')throw new Error('UNSUPPORTED_HASH_FORMAT');return sha256(text)}}}
 function response(status,value){return {status,value}}
-const VERSION = '2.0.0-alpha.61';
+const VERSION = '2.0.0-alpha.62';
 const LOCALDEV_PEER = '10.7.0.1';
 const LOCALDEV_CIDR = LOCALDEV_PEER + '/32';
 const MAX_SUBSCRIPTION_BYTES = 2 * 1024 * 1024;
@@ -217,13 +217,14 @@ const CORPORATE_VPN = Object.freeze({
   ]),
 });
 
-function tailscaleEndpoint() {
+function tailscaleEndpoint(tailVpn = false) {
   // No auth key is embedded in the subscription. Each client stores its own
   // identity locally and completes sign-in through the Tailscale UI.
   return {
     type: 'tailscale',
     tag: 'tailscale',
     state_directory: 'tailscale',
+    ...(tailVpn ? { detour: 'Стратегия' } : {}),
     ephemeral: false,
     accept_routes: false,
     advertise_routes: [],
@@ -1963,6 +1964,8 @@ function buildProfile(subscription, env = process.env, options = {}) {
   const includeDemo = options.corpDemo === true;
   const windows = options.platform === 'windows';
   const tailEnabled = options.tail === true;
+  const tailVpn = options.tailVpn === true;
+  if (tailVpn && !tailEnabled) throw new Error('TAIL_VPN_REQUIRES_TAIL');
   const localdevEnabled = options.localdev === true;
   if (windows && localdevEnabled) throw new Error('LOCALDEV_IOS_ONLY');
   const corpDnsDynamic = includeCorp &&
@@ -2284,7 +2287,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
       endpoints: [
         ...(includeCorp ? [corporateEndpoint()] : []),
         ...(includeDemo ? [corporateEndpoint(true)] : []),
-        ...(tailEnabled ? [tailscaleEndpoint()] : []),
+        ...(tailEnabled ? [tailscaleEndpoint(options.tailVpn === true)] : []),
       ],
     } : {}),
     dns: buildDnsConfiguration(bootstrapDomains, chainOutbounds.length > 0, includeCorp, includeDemo, corpDnsDynamic, tailEnabled),
@@ -2311,7 +2314,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
 
   validateGeneratedProfile(profile, chainSourceByTag, {
     diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, interrupt, tolerance,
-    corp: includeCorp, corpDemo: includeDemo, corpDnsDynamic, windows, tail: tailEnabled, localdev: localdevEnabled,
+    corp: includeCorp, corpDemo: includeDemo, corpDnsDynamic, windows, tail: tailEnabled, tailVpn, localdev: localdevEnabled,
   });
   if (options.gmode === true) {
     // Stage 1 remains the original base-profile validator. Stage 2 validates
@@ -2681,7 +2684,7 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
   const expectedEndpoints = [
     ...(includeCorp ? [corporateEndpoint()] : []),
     ...(includeDemo ? [corporateEndpoint(true)] : []),
-    ...(tailEnabled ? [tailscaleEndpoint()] : []),
+    ...(tailEnabled ? [tailscaleEndpoint(options.tailVpn === true)] : []),
   ];
   if (JSON.stringify(endpoints) !== JSON.stringify(expectedEndpoints)) {
     throw new Error(tailEnabled ? 'TAILSCALE_ENDPOINT_MISMATCH' : 'CORPORATE_ENDPOINT_MISMATCH');
@@ -3101,7 +3104,7 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
 
 function optionsFor(query) {
  const head=false;
-  if (Object.keys(query).some((key) => !['key', 'core', 'white', 'ruchain', 'corp', 'corp_demo', 'platform', 'diag_timeout', 'diag_log', 'diag_uk_ips', 'ip_race', 'direct_frag', 'hybrid_check', 'sniff_guard', 'finalmask', 'dedup', 'fallback', 'no_xhttp', 'gmode', 'gemini_dns', 'torrent', 'int', 'tol', 'tail', 'localdev'].includes(key))) {
+  if (Object.keys(query).some((key) => !['key', 'core', 'white', 'ruchain', 'corp', 'corp_demo', 'platform', 'diag_timeout', 'diag_log', 'diag_uk_ips', 'ip_race', 'direct_frag', 'hybrid_check', 'sniff_guard', 'finalmask', 'dedup', 'fallback', 'no_xhttp', 'gmode', 'gemini_dns', 'torrent', 'int', 'tol', 'tail', 'tail_vpn', 'localdev'].includes(key))) {
     return response(400, { error: 'Unsupported query parameter' }, head);
   }
   if (query.core !== undefined && query.core !== 'lx') {
@@ -3133,6 +3136,9 @@ function optionsFor(query) {
   const geminiDns = parseBooleanFlag(query.gemini_dns, false);
   const interrupt = parseBooleanFlag(query.int, false);
   const tail = parseBooleanFlag(query.tail, false);
+  const tailVpn = parseBooleanFlag(query.tail_vpn, false);
+  if (tailVpn === null) return response(400, { error: 'tail_vpn must be true or false' }, head);
+  if (tailVpn && tail !== true) return response(400, { error: 'tail_vpn=true requires tail=true' }, head);
   const localdev = parseBooleanFlag(query.localdev, false);
   if (localdev === null) return response(400, { error: 'localdev must be true or false' }, head);
   if (localdev && query.platform === 'windows') return response(400, { error: 'localdev=true is supported only for iOS' }, head);
@@ -3153,7 +3159,7 @@ function optionsFor(query) {
     }
   }
 
- return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, torrentDirect, interrupt, tolerance, tail, localdev }};
+ return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, torrentDirect, interrupt, tolerance, tail, tailVpn, localdev }};
 }
 globalThis.__localYcGenerator=function(payload){
  try {

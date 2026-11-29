@@ -55,7 +55,7 @@ final class LocalGeneratorEngineTests: XCTestCase {
 
     func testCurrentBundledCompiler() throws {
         let script = try LocalGeneratorBundle.javascript()
-        XCTAssertTrue(script.contains("2.0.0-alpha.61"))
+        XCTAssertTrue(script.contains("2.0.0-alpha.62"))
         XCTAssertTrue(script.contains("__localYcGenerator"))
         XCTAssertFalse(script.contains("storage.yandexcloud.net"))
         XCTAssertFalse(script.contains("process.env.PERSONAL_TOKEN"))
@@ -90,15 +90,20 @@ final class LocalGeneratorEngineTests: XCTestCase {
         let route = try XCTUnwrap(root["route"] as? [String: Any])
         XCTAssertEqual(route["final"] as? String, "Стратегия")
         XCTAssertNil(root["endpoints"])
+        let direct = try await engine.generate(variables: env, subscription: offlineNodes, query: ["tail":"true"])
+        let directRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(direct.json).utf8)) as? [String: Any])
+        let directEndpoints = try XCTUnwrap(directRoot["endpoints"] as? [[String: Any]])
+        XCTAssertNil(directEndpoints.first?["detour"])
         let combined = try await engine.generate(variables: env, subscription: offlineNodes, query: [
             "white":"false", "gmode":"true", "gemini_dns":"true", "ruchain":"true",
-            "corp":"true", "corp_demo":"true", "tail":"true", "localdev":"true",
+            "corp":"true", "corp_demo":"true", "tail":"true", "tail_vpn":"true", "localdev":"true",
             "ip_race":"true", "sniff_guard":"true", "int":"true", "tol":"300",
         ])
         let combinedJSON = try XCTUnwrap(combined.json)
         let full = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(combinedJSON.utf8)) as? [String: Any])
         let endpoints = try XCTUnwrap(full["endpoints"] as? [[String: Any]])
         XCTAssertEqual(endpoints.compactMap { $0["tag"] as? String }, ["corporate-vpn", "cd-vpn", "tailscale"])
+        XCTAssertEqual(endpoints.last?["detour"] as? String, "Стратегия")
         let outbounds = try XCTUnwrap(full["outbounds"] as? [[String: Any]])
         XCTAssertTrue(outbounds.contains { ($0["tag"] as? String) == "Gemini" })
         XCTAssertTrue(outbounds.contains { ($0["tag"] as? String) == "Ru 🔗 Авто" })
@@ -122,6 +127,7 @@ final class LocalGeneratorEngineTests: XCTestCase {
         for query in [
             ["localdev":"true","platform":"windows"], ["gemini_dns":"true"],
             ["tol":"0"], ["white":"yes"], ["core":"upstream"], ["unknown":"true"],
+            ["tail_vpn":"true"], ["tail":"true","tail_vpn":"yes"],
         ] {
             do {
                 _ = try await engine.generate(variables: env, subscription: offlineNodes, query: query)
