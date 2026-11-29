@@ -210,7 +210,10 @@ struct CS01Store: Codable {
         let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
         guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
         var store = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-        store.migrateExclusionRules()
+        if store.exclusionRulesVersion == nil {
+            store.migrateExclusionRules()
+            try store.save(key)
+        }
         return store
     }
     @MainActor static func exists(_ key: String) -> Bool {
