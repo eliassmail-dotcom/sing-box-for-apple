@@ -65,31 +65,68 @@ final class VPNLifecycleStage2Tests: XCTestCase {
     }
 
     func testProviderRoutesReceiptAndExplicitlyRejectsReloadAfterStop() async throws {
-        let provider = ExtensionProvider()
+        // NEProvider cannot be instantiated from the host's XCTest process.
+        // Use exactly the production callback adapter and protocol router.
         let id = UUID()
         let message = Data((VPNStartReceipt.prefix + id.uuidString).utf8)
-        let base: NETunnelProvider = provider
-        let receiptReturned = expectation(description: "NetworkExtension receipt callback")
+        let receiptReturned = expectation(description: "receipt callback")
         receiptReturned.assertForOverFulfill = true
-        base.handleAppMessage(message) { receipt in
+        VPNProviderMessageRouter.respond(to: message, completion: { receipt in
             defer { receiptReturned.fulfill() }
-            do { XCTAssertNil(try VPNStartReceipt.decodeReply(receipt).attempt) }
-            catch { XCTFail("Invalid receipt: \(error)") }
-        }
+            do {
+                let result = try VPNStartReceipt.decodeReply(receipt)
+                XCTAssertNil(result.attempt)
+                XCTAssertEqual(result.group, "fixture")
+            } catch { XCTFail("Invalid receipt: \(error)") }
+        }, handler: { bytes in
+            await VPNProviderMessageRouter.handle(bytes, readReceipt: { actualID in
+                XCTAssertEqual(actualID, id)
+                return VPNStartReceipt(operation: nil, attempt: nil, group: "fixture", stages: [])
+            }, changeNode: {
+                XCTFail("Receipt must not change node")
+                throw CancellationError()
+            }, apply: { _, _ in XCTFail("Receipt must not reload") })
+        })
         await fulfillment(of: [receiptReturned], timeout: 10)
+
         let data = try VPNReloadIPC.request(["configContent": "{}" as NSString], id: id)
-        let reloadReturned = expectation(description: "NetworkExtension reload callback")
+        let reloadReturned = expectation(description: "versioned reload rejection callback")
         reloadReturned.assertForOverFulfill = true
-        base.handleAppMessage(data) { answer in
+        VPNProviderMessageRouter.respond(to: data, completion: { answer in
             defer { reloadReturned.fulfill() }
             guard let answer else { return XCTFail("Provider lost versioned reply") }
             do {
                 let rejected = try JSONDecoder().decode(VPNReloadIPC.Reply.self, from: answer)
                 XCTAssertEqual(rejected.id, id)
-                XCTAssertNotNil(rejected.error)
+                XCTAssertEqual(rejected.error, "VPN service is stopped")
             } catch { XCTFail("Invalid reload reply: \(error)") }
-        }
+        }, handler: { bytes in
+            await VPNProviderMessageRouter.handle(bytes, readReceipt: { _ in
+                XCTFail("Reload must not be decoded as receipt")
+                return VPNStartReceipt(operation: nil, attempt: nil, group: "", stages: [])
+            }, changeNode: {
+                XCTFail("Reload must not change node")
+                throw CancellationError()
+            }, apply: { options, request in
+                XCTAssertEqual(options["configContent"] as? String, "{}")
+                XCTAssertEqual(request?.id, id)
+                throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "VPN service is stopped"])
+            })
+        })
         await fulfillment(of: [reloadReturned], timeout: 10)
+    }
+
+    func testProviderMessageRouterDoesNotReloadForWidgetControl() async throws {
+        let data = Data("{\"lxControl\":\"changeNode\",\"version\":1}".utf8)
+        let reply = await VPNProviderMessageRouter.handle(data, readReceipt: { _ in
+            XCTFail("Unexpected receipt")
+            return VPNStartReceipt(operation: nil, attempt: nil, group: "", stages: [])
+        }, changeNode: {
+            (previousNode: "old", selectedNode: "new")
+        }, apply: { _, _ in XCTFail("Widget control must not reload VPN") })
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(reply)) as? [String: Any])
+        XCTAssertEqual(object["ok"] as? Bool, true)
+        XCTAssertEqual(object["selectedNode"] as? String, "new")
     }
 
     func testConcurrentServiceMutationsCompleteInWholeTransactions() async throws {
