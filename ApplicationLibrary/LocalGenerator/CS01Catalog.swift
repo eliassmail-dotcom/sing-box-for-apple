@@ -223,6 +223,38 @@ struct CS01Record: Codable, Identifiable, Hashable {
     var legacyInherited: CS01Override? = nil
 }
 
+// Counts always use Connection (technical fingerprint) as the unit, while
+// permission status is the distribution across its current Occurrences.
+struct CS01ConnectionAvailability: Hashable {
+    let allowed: Int
+    let total: Int
+    init(_ rows: [CS01Row]) {
+        allowed = rows.filter(\.allowed).count
+        total = rows.count
+    }
+    var fullyAllowed: Bool { total > 0 && allowed == total }
+    var partial: Bool { allowed > 0 && allowed < total }
+    var excluded: Bool { allowed == 0 }
+    var title: String {
+        if partial { return "Частично (\(allowed)/\(total))" }
+        return fullyAllowed ? "Разрешён" : "Исключён"
+    }
+}
+struct CS01CatalogSummary: Hashable {
+    let total: Int
+    let allowed: Int
+    let partial: Int
+    let excluded: Int
+    let occurrences: Int
+    init(rows: [CS01Row]) {
+        let states = Dictionary(grouping:rows,by:\.fingerprint).values.map { CS01ConnectionAvailability($0) }
+        total = states.count
+        allowed = states.filter(\.fullyAllowed).count
+        partial = states.filter(\.partial).count
+        excluded = states.filter(\.excluded).count
+        occurrences = rows.count
+    }
+}
 struct CS01ChangeSummary: Hashable {
     var added = 0
     var unchanged = 0
