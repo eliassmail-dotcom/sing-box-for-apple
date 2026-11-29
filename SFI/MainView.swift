@@ -10,6 +10,9 @@ struct MainView: View {
     @AppStorage("xv.showDashboard") private var showsDashboard = false
     @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.4, dampingFraction: 0.86))) private var titleDrag: CGFloat = 0
     @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.4, dampingFraction: 0.86))) private var dashboardDrag: CGFloat = 0
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.4, dampingFraction: 0.86))) private var edgeDrag: CGFloat = 0
+    @State private var horizontalReturn = false
+    @State private var dashboardRootVisible = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var environments: ExtensionEnvironments
     @EnvironmentObject private var sendManager: TaildropSendManager
@@ -193,8 +196,15 @@ struct MainView: View {
         supportsTitleScreen && !showsDashboard
     }
 
-    private func setDashboardVisible(_ visible: Bool) {
+    private func setDashboardVisible(_ visible: Bool, fromLeftEdge: Bool = false) {
         guard supportsTitleScreen else { return }
+        // When the card is hidden, changing its offscreen edge must not animate
+        // it diagonally across the dashboard before the actual reveal.
+        if horizontalReturn != fromLeftEdge {
+            withTransaction(Transaction(animation: nil)) {
+                horizontalReturn = fromLeftEdge
+            }
+        }
         withAnimation(reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.88)) {
             if visible { selection = .dashboard }
             showsDashboard = visible
@@ -211,22 +221,25 @@ struct MainView: View {
                         let top = geometry.safeAreaInsets.top
                         let bottom = geometry.safeAreaInsets.bottom
                         let travel = max(1, geometry.size.height + top + bottom)
+                        let width = max(1, geometry.size.width)
+                        let horizontal = !showsTitleScreen && dashboardDrag == 0 && (horizontalReturn || edgeDrag > 0)
                         let lift = showsTitleScreen
                             ? min(travel, titleDrag)
-                            : max(0, travel - dashboardDrag)
-                        let progress = min(1, lift / travel)
+                            : horizontal ? 0 : max(0, travel - dashboardDrag)
+                        let shift = horizontal ? max(0, width - edgeDrag) : 0
+                        let progress = min(1, horizontal ? shift / width : lift / travel)
                         // Keep a single live surface throughout the gesture. Its
                         // offset is driven directly by the finger, not a transition
                         // triggered after release. The real dashboard is underneath.
-                        XVTitleScreen(isVisible: showsTitleScreen || dashboardDrag > 0,
+                        XVTitleScreen(isVisible: showsTitleScreen || dashboardDrag > 0 || edgeDrag > 0,
                                       onManage: { setDashboardVisible(true) })
                             .frame(width: geometry.size.width, height: geometry.size.height)
                             .padding(.top, top)
                             .padding(.bottom, bottom)
                             .background(Color(red: 0.055, green: 0.06, blue: 0.055))
                             .clipShape(RoundedRectangle(cornerRadius: reduceMotion ? 0 : min(30, progress * 120), style: .continuous))
-                            .shadow(color: .black.opacity(reduceMotion ? 0 : (lift > 0 && lift < travel ? 0.25 : 0)), radius: 18, y: 8)
-                            .offset(y: -top - lift)
+                            .shadow(color: .black.opacity(reduceMotion ? 0 : (progress > 0 && progress < 1 ? 0.25 : 0)), radius: 18, y: 8)
+                            .offset(x: -shift, y: -top - lift)
                             .contentShape(Rectangle())
                             .simultaneousGesture(titleSwipe(travel: travel))
                     }
@@ -272,12 +285,42 @@ struct MainView: View {
                 }
                 state = y
             }
+            .onChanged { value in
+                guard !showsTitleScreen, value.translation.height > abs(value.translation.width), horizontalReturn else { return }
+                withTransaction(Transaction(animation: nil)) { horizontalReturn = false }
+            }
             .onEnded { value in
                 let y = value.translation.height
                 guard !showsTitleScreen, y > 0, y > abs(value.translation.width) else { return }
                 if y >= 120 || (y >= 32 && value.predictedEndTranslation.height >= 200) {
                     setDashboardVisible(false)
                 }
+            }
+    }
+
+    private var canReturnFromDashboardEdge: Bool {
+        supportsTitleScreen && !showsTitleScreen && selection == .dashboard && dashboardRootVisible
+    }
+
+    private var dashboardEdgeSwipe: some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .updating($edgeDrag) { value, state, transaction in
+                transaction.animation = nil
+                guard canReturnFromDashboardEdge else { state = 0; return }
+                state = XVEdgeSwipePolicy.distance(startX: value.startLocation.x, translation: value.translation)
+            }
+            .onChanged { value in
+                guard canReturnFromDashboardEdge,
+                      XVEdgeSwipePolicy.distance(startX: value.startLocation.x, translation: value.translation) > 0,
+                      !horizontalReturn else { return }
+                withTransaction(Transaction(animation: nil)) { horizontalReturn = true }
+            }
+            .onEnded { value in
+                guard canReturnFromDashboardEdge,
+                      XVEdgeSwipePolicy.shouldReturn(startX: value.startLocation.x,
+                                                     translation: value.translation,
+                                                     projectedX: value.predictedEndTranslation.width) else { return }
+                setDashboardVisible(false, fromLeftEdge: true)
             }
     }
 
@@ -302,7 +345,12 @@ struct MainView: View {
                     }
                 }
             }
+            .simultaneousGesture(dashboardEdgeSwipe, including: page == .dashboard ? .all : .none)
+            .onDisappear {
+                if page == .dashboard { dashboardRootVisible = false }
+            }
             .onAppear {
+                if page == .dashboard { dashboardRootVisible = true }
                 if !initializedTabs.contains(page) {
                     DispatchQueue.main.async {
                         initializedTabs.insert(page)
