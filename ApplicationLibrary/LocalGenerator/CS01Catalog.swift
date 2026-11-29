@@ -371,8 +371,12 @@ struct CS01Store: Codable {
             let title = first.providerProfileName ?? (meta?["remarks"] as? String) ?? first.userFacingName
             let kind = Self.profileKind(title,rows:rows)
             let keys = rows.map { $0.fingerprint + ":" + $0.fallbackRole }
-            let pairs = rows.map { [$0.fingerprint,$0.fallbackRole] }.sorted {
-                $0[0] == $1[0] ? $0[1] < $1[1] : $0[0] < $1[0]
+            var pairs: [[String]] = rows.map { row -> [String] in
+                [row.fingerprint, row.fallbackRole]
+            }
+            pairs.sort { lhs, rhs in
+                if lhs[0] == rhs[0] { return lhs[1] < rhs[1] }
+                return lhs[0] < rhs[0]
             }
             let signature = (try? JSONSerialization.data(withJSONObject:pairs)).map {
                 SHA256.hash(data:$0).map { String(format:"%02x",$0) }.joined()
