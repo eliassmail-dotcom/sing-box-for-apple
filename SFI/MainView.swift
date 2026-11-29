@@ -8,6 +8,8 @@ struct MainView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("xv.showDashboard") private var showsDashboard = false
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.4, dampingFraction: 0.86))) private var titleDrag: CGFloat = 0
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.4, dampingFraction: 0.86))) private var dashboardDrag: CGFloat = 0
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var environments: ExtensionEnvironments
     @EnvironmentObject private var sendManager: TaildropSendManager
@@ -200,16 +202,83 @@ struct MainView: View {
     }
 
     private var titleScreenContainer: some View {
-        ZStack {
-            rootContent
-                .allowsHitTesting(!showsTitleScreen)
-                .accessibilityHidden(showsTitleScreen)
-            if showsTitleScreen {
-                XVTitleScreen(onManage: { setDashboardVisible(true) })
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                    .zIndex(1)
+        dashboardWithUpdateBanner
+            .allowsHitTesting(!showsTitleScreen)
+            .accessibilityHidden(showsTitleScreen)
+            .overlay {
+                if supportsTitleScreen {
+                    GeometryReader { geometry in
+                        let top = geometry.safeAreaInsets.top
+                        let bottom = geometry.safeAreaInsets.bottom
+                        let travel = max(1, geometry.size.height + top + bottom)
+                        let lift = showsTitleScreen
+                            ? min(travel, titleDrag)
+                            : max(0, travel - dashboardDrag)
+                        let progress = min(1, lift / travel)
+                        // Keep a single live surface throughout the gesture. Its
+                        // offset is driven directly by the finger, not a transition
+                        // triggered after release. The real dashboard is underneath.
+                        XVTitleScreen(isVisible: showsTitleScreen || dashboardDrag > 0,
+                                      onManage: { setDashboardVisible(true) })
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .padding(.top, top)
+                            .padding(.bottom, bottom)
+                            .background(Color(red: 0.055, green: 0.06, blue: 0.055))
+                            .clipShape(RoundedRectangle(cornerRadius: reduceMotion ? 0 : min(30, progress * 120), style: .continuous))
+                            .shadow(color: .black.opacity(reduceMotion ? 0 : (lift > 0 && lift < travel ? 0.25 : 0)), radius: 18, y: 8)
+                            .offset(y: -top - lift)
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(titleSwipe(travel: travel))
+                    }
+                    .allowsHitTesting(showsTitleScreen)
+                    .accessibilityHidden(!showsTitleScreen)
+                    .transaction { transaction in
+                        if reduceMotion { transaction.animation = nil }
+                    }
+                }
             }
-        }
+    }
+
+    private func titleSwipe(travel: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+            .updating($titleDrag) { value, state, transaction in
+                transaction.animation = nil
+                let y = value.translation.height
+                guard showsTitleScreen, y < 0, abs(y) > abs(value.translation.width) else {
+                    state = 0
+                    return
+                }
+                state = min(travel, -y)
+            }
+            .onEnded { value in
+                let y = -value.translation.height
+                guard showsTitleScreen, y > 0, y > abs(value.translation.width) else { return }
+                let projected = -value.predictedEndTranslation.height
+                if y >= travel * 0.24 || (y >= 36 && projected >= travel * 0.30) {
+                    setDashboardVisible(true)
+                }
+                // Otherwise GestureState resets with a spring to the original position.
+            }
+    }
+
+    private var dashboardReturnSwipe: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+            .updating($dashboardDrag) { value, state, transaction in
+                transaction.animation = nil
+                let y = value.translation.height
+                guard !showsTitleScreen, y > 0, y > abs(value.translation.width) else {
+                    state = 0
+                    return
+                }
+                state = y
+            }
+            .onEnded { value in
+                let y = value.translation.height
+                guard !showsTitleScreen, y > 0, y > abs(value.translation.width) else { return }
+                if y >= 120 || (y >= 32 && value.predictedEndTranslation.height >= 200) {
+                    setDashboardVisible(false)
+                }
+            }
     }
 
     @ViewBuilder
@@ -229,11 +298,7 @@ struct MainView: View {
                             Text("xv.").font(.system(size: 21, weight: .heavy)).tracking(-1.2)
                         }
                         .accessibilityLabel("Главный экран")
-                        .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
-                            if value.translation.height > 35, abs(value.translation.height) > abs(value.translation.width) {
-                                setDashboardVisible(false)
-                            }
-                        })
+                        .simultaneousGesture(dashboardReturnSwipe)
                     }
                 }
             }
@@ -402,10 +467,10 @@ struct MainView: View {
         }
     }
 
-    private var mainBody: some View {
-        titleScreenContainer
+    private var dashboardWithUpdateBanner: some View {
+        rootContent
             .safeAreaInset(edge: .top, spacing: 0) {
-                if !showsTitleScreen, otaUpdates.showsBanner, let build = otaUpdates.availableBuild {
+                if otaUpdates.showsBanner, let build = otaUpdates.availableBuild {
                     HStack(spacing: 8) {
                         Button {
                             Task { await otaUpdates.install() }
@@ -427,6 +492,10 @@ struct MainView: View {
                     .background(.regularMaterial)
                 }
             }
+    }
+
+    private var mainBody: some View {
+        titleScreenContainer
             .environmentObject(otaUpdates)
             .task { await otaUpdates.check() }
             .onAppear {
@@ -659,6 +728,7 @@ struct MainView: View {
 @MainActor
 private struct XVTitleScreen: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
+    let isVisible: Bool
     let onManage: () -> Void
 
     var body: some View {
@@ -671,7 +741,7 @@ private struct XVTitleScreen: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 20)
                 StartStopButton(customLabel: { status, busy in
-                    AnyView(XVTitleCard(status: status, busy: busy || environments.extensionProfileLoading, emptyProfiles: environments.emptyProfiles))
+                    AnyView(XVTitleCard(status: status, busy: busy || environments.extensionProfileLoading, emptyProfiles: environments.emptyProfiles, isVisible: isVisible))
                 })
                 .buttonStyle(.plain)
                 .frame(height: min(geometry.size.height * 0.52, 420))
@@ -702,11 +772,6 @@ private struct XVTitleScreen: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(Color(red: 0.055, green: 0.06, blue: 0.055).ignoresSafeArea())
-        .simultaneousGesture(DragGesture(minimumDistance: 25).onEnded { value in
-            if value.translation.height < -55, abs(value.translation.height) > abs(value.translation.width) {
-                onManage()
-            }
-        })
         .accessibilityAction(named: Text("Управление")) { onManage() }
     }
 }
@@ -717,6 +782,7 @@ private struct XVTitleCard: View {
     let status: NEVPNStatus
     let busy: Bool
     let emptyProfiles: Bool
+    let isVisible: Bool
 
     private var connected: Bool { status == .connected }
     private var transitioning: Bool {
@@ -744,7 +810,7 @@ private struct XVTitleCard: View {
                 startPoint: .topLeading, endPoint: .bottomTrailing
             )
             XVWaveField(progress: connected ? 1 : transitioning ? 0.45 : 0,
-                        animated: !reduceMotion && scenePhase == .active && (connected || transitioning))
+                        animated: isVisible && !reduceMotion && scenePhase == .active && (connected || transitioning))
                 .mask(LinearGradient(stops: [.init(color: .white, location: 0),
                                              .init(color: .white, location: 0.52),
                                              .init(color: .clear, location: 0.93)],
