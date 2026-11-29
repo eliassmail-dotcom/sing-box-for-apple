@@ -25,7 +25,9 @@ final class CS01Session: ObservableObject {
         }
     }
     func occurrences(_ row: CS01Row) -> [CS01Row] { rows.filter { $0.fingerprint == row.fingerprint } }
-    func connectionAllowed(_ row: CS01Row) -> Bool { occurrences(row).contains(where: \.allowed) }
+    func connectionAvailability(_ row: CS01Row) -> CS01ConnectionAvailability { .init(occurrences(row)) }
+    func connectionAllowed(_ row: CS01Row) -> Bool { !connectionAvailability(row).excluded }
+    func technicalOnly(_ row: CS01Row) -> Bool { occurrences(row).allSatisfy { $0.profileTechnical == true } }
     func connectionEligible(_ row: CS01Row) -> Bool { occurrences(row).contains { $0.allowed && $0.eligible } }
     func connectionSupported(_ row: CS01Row) -> Bool { occurrences(row).contains(where: \.technicallySupported) }
     func uniqueCount(where matches: (CS01Row) -> Bool) -> Int {
@@ -234,6 +236,7 @@ struct CS01WorkspaceView: View {
     @State private var confirmReset = false
     @State private var deletingSource: CS01SourceDescriptor?
     @State private var confirmDelete = false
+    @State private var catalogFilter: String?
     @State private var error: String?
     private var configured: Bool {
         guard let settings else { return false }
@@ -273,8 +276,13 @@ struct CS01WorkspaceView: View {
                             }.disabled(!configured && session.store.records.isEmpty)
                         } label: { Image(systemName: "ellipsis.circle") }.disabled(session.busy)
                     }
-                    CS01Counts(rows: session.uniqueRows, allowedCount: session.uniqueCount(where: { $0.allowed }))
-                    Text("\(session.rows.count) вхождений · \(session.technicalProfiles.count) технических профилей").font(.caption).foregroundStyle(.secondary)
+                    CS01Counts(summary:CS01CatalogSummary(rows:session.rows), onFilter:{ catalogFilter = $0 })
+                    Text("\(session.profiles.count) профилей · \(session.rows.count) вхождений · \(session.technicalProfiles.count) T").font(.caption).foregroundStyle(.secondary)
+                    if let diagnostics = session.store.identityDiagnostics, !diagnostics.isEmpty {
+                        DisclosureGroup("Сопоставление: \(diagnostics.count) замечаний") {
+                            ForEach(Array(diagnostics.enumerated()),id:\.offset) { _,message in Text(message).font(.caption).foregroundStyle(.secondary) }
+                        }.font(.caption)
+                    }
                     if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
                     if let date = session.store.lastSuccessfulUpdate {
                         LabeledContentBackport("Обновлено", value: date.formatted(date: .abbreviated, time: .shortened))
@@ -304,8 +312,10 @@ struct CS01WorkspaceView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(saved?.name ?? "Подписка")
                                     if let saved {
-                                        let current = saved.records.filter { $0.missingSince == nil }
-                                        Text("\(current.count) получено · \(current.filter { $0.lastSnapshot?.allowed == true }.count) разрешено · \(saved.lastSuccessfulUpdate?.formatted(date: .abbreviated, time: .shortened) ?? "Не обновлялась")").font(.caption).foregroundStyle(.secondary)
+                                        let current = saved.records.filter { $0.missingSince == nil }.compactMap(\.lastSnapshot)
+                                        let summary = CS01CatalogSummary(rows:current)
+                                        Text("\(summary.total) получено · \(summary.allowed) разрешено · \(summary.partial) частично · \(summary.excluded) исключено").font(.caption).foregroundStyle(.secondary)
+                                        Text(saved.lastSuccessfulUpdate?.formatted(date:.abbreviated,time:.shortened) ?? "Не обновлялась").font(.caption2).foregroundStyle(.secondary)
                                     }
                                 }
                             }.disabled(session.busy)
@@ -335,6 +345,13 @@ struct CS01WorkspaceView: View {
         }
         .navigationTitle("Config Studio")
         .navigationBarTitleDisplayMode(.inline)
+        .background {
+            NavigationLink(isActive:Binding(get:{ catalogFilter != nil },set:{ if !$0 { catalogFilter = nil } })) {
+                if let settings {
+                    CS01CatalogView(session:session,initialFilter:catalogFilter ?? "resources",onChange:{},onRefresh:{ await reload(refresh:true) },onEdit:{ editing = true },variables:settings.variables)
+                }
+            } label: { EmptyView() }.hidden().frame(width:0,height:0)
+        }
         .task { await restore() }
         .onAppear { Task { await restore() } }
         .sheet(isPresented: $editing) {
@@ -463,22 +480,26 @@ private struct LabeledContentBackport: View {
 }
 
 private struct CS01Counts: View {
-    let rows: [CS01Row]
-    var allowedCount: Int? = nil
+    let summary: CS01CatalogSummary
+    let onFilter: (String) -> Void
     var body: some View {
-        HStack {
-            metric("Получено", rows.count)
-            Spacer()
-            metric("Разрешено", allowedCount ?? rows.filter(\.allowed).count)
-            Spacer()
-            metric("Исключено", rows.count - (allowedCount ?? rows.filter(\.allowed).count))
-        }.padding(.vertical, 5)
+        HStack(spacing:8) {
+            metric("Получено",summary.total,"resources")
+            Spacer(minLength:0)
+            metric("Разрешено",summary.allowed,"available")
+            Spacer(minLength:0)
+            metric("Частично",summary.partial,"partial")
+            Spacer(minLength:0)
+            metric("Исключено",summary.excluded,"excluded")
+        }.padding(.vertical,5)
     }
-    private func metric(_ label: String, _ value: Int) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("\(value)").font(.title2.weight(.semibold)).monospacedDigit()
-            Text(label).font(.caption).foregroundStyle(.secondary)
-        }
+    private func metric(_ label: String, _ value: Int, _ filter: String) -> some View {
+        Button { onFilter(filter) } label: {
+            VStack(alignment:.leading,spacing:4) {
+                Text("\(value)").font(.title2.weight(.semibold)).monospacedDigit()
+                Text(label).font(.caption2).foregroundStyle(.secondary)
+            }
+        }.buttonStyle(.plain).accessibilityLabel("\(label): \(value)")
     }
 }
 
@@ -500,13 +521,21 @@ struct CS01CatalogView: View {
     @State private var sortNewest = false
 
     private var buckets: [(key: UUID, rows: [CS01Row])] {
-        let all = logicalGroups(session.uniqueRows)
-        let matched = all.filter { bucket in
-            bucket.rows.contains { row in
-                let status = filter == "all" || (filter == "available" && session.connectionAllowed(row)) || (filter == "excluded" && !session.connectionAllowed(row)) || (filter == "unsupported" && !session.connectionSupported(row)) || (filter == "unused" && session.connectionAllowed(row) && session.connectionSupported(row) && !session.connectionEligible(row))
-                return status && (search.isEmpty || [row.userFacingName, row.server, String(row.port), row.sni, row.transport, row.security, row.protocolName, (row.features ?? []).joined(separator: " "), (row.labels ?? []).joined(separator: " ")].joined(separator: " ").localizedCaseInsensitiveContains(search))
-            }
+        // Filter connections before grouping so counters and visible rows
+        // use the same unit. A T-only resource is hidden only in the default
+        // unfiltered list; it remains discoverable through search/status.
+        let items = session.uniqueRows.filter { row in
+            let state = session.connectionAvailability(row)
+            let status = filter == "resources" || (filter == "all" && (!session.technicalOnly(row) || !search.isEmpty)) ||
+                (filter == "available" && state.fullyAllowed) || (filter == "partial" && state.partial) ||
+                (filter == "excluded" && state.excluded) || (filter == "unsupported" && !session.connectionSupported(row)) ||
+                (filter == "unused" && !state.excluded && session.connectionSupported(row) && !session.connectionEligible(row))
+            let searchable = session.occurrences(row).map { peer in
+                [peer.userFacingName,peer.connectionName ?? "",peer.providerProfileName ?? "",peer.server,String(peer.port),peer.sni,peer.transport,peer.security,peer.protocolName,(peer.features ?? []).joined(separator:" "),(peer.labels ?? []).joined(separator:" ")].joined(separator:" ")
+            }.joined(separator:" ")
+            return status && (search.isEmpty || searchable.localizedCaseInsensitiveContains(search))
         }
+        let matched = logicalGroups(items)
         return sortNewest ? matched.sorted { a,b in
             (a.rows.compactMap { session.store.record($0)?.firstSeenAt }.max() ?? .distantPast) > (b.rows.compactMap { session.store.record($0)?.firstSeenAt }.max() ?? .distantPast)
         } : matched
@@ -554,7 +583,8 @@ struct CS01CatalogView: View {
         List {
             Section {
                 Picker("Состав", selection: $filter) {
-                    Text("Все").tag("all"); Text("Разрешённые").tag("available"); Text("Исключённые").tag("excluded")
+                    Text("Обычные").tag("all"); Text("Все подключения").tag("resources")
+                    Text("Разрешённые").tag("available"); Text("Частично").tag("partial"); Text("Исключённые").tag("excluded")
                     Text("Не поддерживаются").tag("unsupported"); Text("Не используются").tag("unused")
                     Text("Технические записи (\(session.technicalProfiles.count))").tag("technical")
                 }
@@ -600,7 +630,7 @@ struct CS01CatalogView: View {
                                             Spacer()
                                             ForEach(CS01Category.system.filter { c in bucket.rows.contains { c.matches($0) } }) { c in CS01Badge(category: c) }
                                         }
-                                        Text("\(bucket.rows.filter { session.connectionAllowed($0) }.count)/\(bucket.rows.count) разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
+                                        Text("\(bucket.rows.filter { session.connectionAvailability($0).fullyAllowed }.count)/\(bucket.rows.count) полностью разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             } else if let row = bucket.rows.first { nodeLink(row, variant: false) }
@@ -609,7 +639,7 @@ struct CS01CatalogView: View {
                 } header: {
                     HStack {
                         Button { sectionBinding(group.0).wrappedValue.toggle() } label: {
-                            HStack { Image(systemName: sectionBinding(group.0).wrappedValue ? "chevron.down" : "chevron.right"); Text(group.0); Text("\(group.1.flatMap(\.rows).filter { session.connectionAllowed($0) }.count)/\(group.1.flatMap(\.rows).count)") }
+                            HStack { Image(systemName: sectionBinding(group.0).wrappedValue ? "chevron.down" : "chevron.right"); Text(group.0); Text("\(group.1.flatMap(\.rows).filter { session.connectionAvailability($0).fullyAllowed }.count)/\(group.1.flatMap(\.rows).count)") }
                         }.buttonStyle(.plain)
                         Spacer()
                         if let onRefresh, grouping == "source" {
@@ -704,7 +734,7 @@ struct CS01CatalogView: View {
         } label: {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(variant ? "\(row.security.uppercased()) · \(row.transport.uppercased())" : (!occurrence && row.profileTechnical == true ? "\(row.protocolName.uppercased()) · \(row.server)" : row.userFacingName))
+                    Text(variant ? "\(row.security.uppercased()) · \(row.transport.uppercased())" : (!occurrence && session.technicalOnly(row) ? "\(row.protocolName.uppercased()) · \(row.server)" : (occurrence ? row.userFacingName : row.connectionName ?? row.userFacingName)))
                         .font(.subheadline.weight(.medium))
                     Text(variant ? "\(row.server):\(row.port)" : "\(row.protocolName.uppercased()) · \(row.security.uppercased()) · \(row.transport.uppercased())")
                         .font(.caption).foregroundStyle(.secondary)
@@ -714,7 +744,8 @@ struct CS01CatalogView: View {
                         if !row.sni.isEmpty { Text("SNI: \(row.sni)").font(.caption2).foregroundStyle(.secondary) }
                     }
                     if let labels = row.labels, !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
-                    if !occurrence && Set(session.occurrences(row).map(\.allowed)).count > 1 { Text("Разные разрешения в профилях").font(.caption2).foregroundStyle(.secondary) }
+                    if !occurrence && session.technicalOnly(row) { Text("Только в T-профилях").font(.caption2).foregroundStyle(.secondary) }
+                    if !occurrence && session.connectionAvailability(row).partial { Text(session.connectionAvailability(row).title).font(.caption2).foregroundStyle(.secondary) }
                     else if !row.allowed || !row.eligible || !row.technicallySupported { Text(row.statusText).font(.caption2).foregroundStyle(.secondary) }
                     else if let record = session.store.record(row), Date().timeIntervalSince(record.firstSeenAt) < 86400 { Text("Новый").font(.caption2).foregroundStyle(CS01Category.russia.color) }
                 }
@@ -807,35 +838,18 @@ struct CS01RulesView: View {
         return (matching.filter { $0.allowed } + matching.filter { !$0.allowed }).filter { seen.insert($0.fingerprint).inserted }
     }
     private var previewCounts: some View {
-        let allCount = Set(previewRows.map(\.fingerprint)).count
-        let allowedCount = Set(previewRows.filter(\.allowed).map(\.fingerprint)).count
-        return Group {
-            if category != nil && category != .exclude || labelName != nil {
-                HStack {
-                    metric("Назначено", selectedRows.count)
-                    Spacer()
-                    metric("Разрешено", selectedRows.filter(\.allowed).count)
-                    Spacer()
-                    metric("Исключено", selectedRows.filter { !$0.allowed }.count)
-                }
-            } else if category == .exclude {
-                HStack {
-                    metric("Совпало", selectedRows.count)
-                    Spacer()
-                    metric("Исключено", selectedRows.filter { !$0.allowed }.count)
-                    Spacer()
-                    metric("Разрешено", selectedRows.filter(\.allowed).count)
-                }
-            } else {
-                HStack {
-                    metric("Получено", allCount)
-                    Spacer()
-                    metric("Разрешено", allowedCount)
-                    Spacer()
-                    metric("Исключено", allCount - allowedCount)
-                }
-            }
-        }.padding(.vertical, 5)
+        let fingerprints = Set(selectedRows.map(\.fingerprint))
+        let scoped = category != nil || labelName != nil ? previewRows.filter { fingerprints.contains($0.fingerprint) } : previewRows
+        let summary = CS01CatalogSummary(rows:scoped)
+        return HStack(spacing:8) {
+            metric(category == .exclude ? "Совпало" : category != nil || labelName != nil ? "Назначено" : "Получено",summary.total)
+            Spacer(minLength:0)
+            metric("Разрешено",summary.allowed)
+            Spacer(minLength:0)
+            metric("Частично",summary.partial)
+            Spacer(minLength:0)
+            metric("Исключено",summary.excluded)
+        }.padding(.vertical,5)
     }
     private func metric(_ label: String, _ value: Int) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -860,7 +874,7 @@ struct CS01RulesView: View {
                         }
                         Group {
                             Picker("Параметр", selection: $rule.field) {
-                                ForEach([("name","Название"),("protocol","Протокол"),("transport","Транспорт"),("security","Защита"),("server","Сервер"),("sni","SNI"),("port","Порт")], id: \.0) { item in Text(item.1).tag(item.0) }
+                                ForEach([("connectionName","Название подключения"),("profileName","Имя профиля"),("name","Тег вхождения (прежнее правило)"),("protocol","Протокол"),("transport","Транспорт"),("security","Защита"),("server","Сервер"),("sni","SNI"),("port","Порт")], id: \.0) { item in Text(item.1).tag(item.0) }
                             }.onChange(of: rule.field) { field in rule.match = field == "port" ? "range" : "contains" }
                         }
                         Picker("Совпадение", selection: $rule.match) {
@@ -879,7 +893,7 @@ struct CS01RulesView: View {
                         }
                     }.padding(.vertical, 4)
                 }.onDelete { draft.remove(atOffsets: $0) }
-                Button { draft.append(CS01Rule()) } label: { Label("Добавить условие", systemImage: "plus.circle") }
+                Button { draft.append(CS01Rule(field:"connectionName")) } label: { Label("Добавить условие", systemImage: "plus.circle") }
                 if !draft.isEmpty { Button("Удалить все условия", role: .destructive) { draft.removeAll() } }
             } footer: {
                 Text(category == .exclude ? "Все встроенные исключения можно изменить или удалить. Пустой список отключает эти правила. Ручные назначения и технические ограничения остаются в силе." : category == nil && labelName == nil ? "Включающие условия одного поля объединяются через ИЛИ, разные поля — через И. Исключение по любому условию убирает узел." : "Достаточно совпадения с одним критерием. Ручное назначение имеет приоритет.")
@@ -891,7 +905,7 @@ struct CS01RulesView: View {
                 ForEach(selectedRows) { row in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(row.userFacingName).font(.subheadline)
-                        Text(row.allowed ? "\(row.server):\(row.port)" : row.statusText).font(.caption).foregroundStyle(.secondary)
+                        Text(CS01ConnectionAvailability(previewRows.filter { $0.fingerprint == row.fingerprint }).title + " · \(row.server):\(row.port)").font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -950,6 +964,8 @@ struct CS01NodeView: View {
     @ObservedObject var session: CS01Session
     let rowID: String
     let onChange: () -> Void
+    var occurrenceOnly = false
+    @State private var clearLegacy = false
     @State private var manual = CS01Override()
     @State private var loaded = false
     @State private var detailLayer = "source"
@@ -962,14 +978,15 @@ struct CS01NodeView: View {
         List {
             if let row {
                 Section {
-                    Text(row.userFacingName).font(.headline)
+                    Text(occurrenceOnly ? row.userFacingName : row.connectionName ?? row.userFacingName).font(.headline)
+                    if occurrenceOnly { LabeledContentBackport("Исходный профиль",value:row.providerProfileName ?? row.userFacingName) }
                     LabeledContentBackport("Подключение", value: "\(row.security.uppercased()) · \(row.transport.uppercased())")
                     LabeledContentBackport("Сервер", value: "\(row.server):\(row.port)")
                     if let record = session.store.record(row) {
                         LabeledContentBackport("В подписке с", value: record.firstSeenAt.formatted(date: .abbreviated, time: .omitted))
                     }
                     LabeledContentBackport("В подписке", value: "Да")
-                    LabeledContentBackport("Политика", value: row.allowed ? "Разрешён" : CS01Row.describe(row.userReason ?? row.reason))
+                    LabeledContentBackport("Политика", value: occurrenceOnly ? (row.allowed ? "Разрешён" : CS01Row.describe(row.userReason ?? row.reason)) : session.connectionAvailability(row).title)
                     LabeledContentBackport("Поддержка парсером", value: row.technicallySupported ? "Поддерживается" : "Не поддерживается")
                     LabeledContentBackport("Текущий профиль", value: row.eligible ? "Пригоден" : CS01Row.describe(row.profileReason ?? row.reason))
                     LabeledContentBackport("В итоговом JSON", value: row.included.map { $0 ? "Да" : "Нет" } ?? "Не рассчитано")
@@ -982,7 +999,10 @@ struct CS01NodeView: View {
                     if let record = session.store.record(row), session.store.groupManual(record.logicalID).enabled == false {
                         Text("Логический узел отключён целиком.").font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Отключение не удаляет запись из каталога. Принудительное включение не обходит неподдерживаемый протокол или выключенный пул.")
+                    if occurrenceOnly, session.store.connection(row)?.manual.enabled == false {
+                        Text("Подключение отключено целиком.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(occurrenceOnly ? "Настройка действует только на это вхождение. Запрет родительского объекта имеет приоритет." : "Настройка действует на все текущие и будущие однозначно сопоставленные вхождения. Запрет логического узла имеет приоритет.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Классификация") {
@@ -1007,27 +1027,29 @@ struct CS01NodeView: View {
                     }
                     if let labels = row.labels, !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
                 }
-                Section("Вхождения в профили") {
-                    ForEach(session.rows.filter { $0.fingerprint == row.fingerprint }) { occurrence in
-                        let profile = session.profiles.first { $0.id == occurrence.profileID }
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(profile?.title ?? occurrence.userFacingName)
-                                Text("\(occurrence.sourceIdentifier) · \(occurrence.statusText)").font(.caption).foregroundStyle(.secondary)
+                if !occurrenceOnly {
+                    Section("Вхождения в профилях") {
+                        ForEach(session.occurrences(row)) { occurrence in
+                            let profile = session.profiles.first { $0.id == occurrence.profileID }
+                            NavigationLink {
+                                CS01NodeView(session:session,rowID:occurrence.id,onChange:onChange,occurrenceOnly:true)
+                            } label: {
+                                HStack {
+                                    VStack(alignment:.leading) {
+                                        Text(profile?.title ?? occurrence.providerProfileName ?? occurrence.userFacingName)
+                                        Text("\(occurrence.sourceIdentifier) · \(occurrence.statusText)").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if profile?.technical == true { Text("T").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
+                                }
                             }
-                            Spacer()
-                            if profile?.technical == true { Text("T").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
                         }
+                        Text("Точечные назначения редактируются внутри конкретного вхождения; обычная карточка управляет всем подключением.").font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Политика этой карточки относится к выбранному вхождению. Остальные вхождения сохранены.").font(.caption).foregroundStyle(.secondary)
-                    if session.rows.filter({ $0.fingerprint == row.fingerprint }).count > 1 {
-                        Button("Применить ручные назначения ко всем вхождениям") {
-                            var copy = session.store
-                            for occurrence in session.rows where occurrence.fingerprint == row.fingerprint {
-                                copy.setManual(manual, for: occurrence)
-                            }
-                            Task { if await session.apply(copy) { onChange() } }
-                        }.disabled(session.busy)
+                } else if let record = session.store.record(row), record.legacyInherited != nil {
+                    Section("Миграция политики") {
+                        Text("Сохранено наследование прежней группы.").font(.caption).foregroundStyle(.secondary)
+                        Toggle("Сбросить прежнее наследование",isOn:$clearLegacy)
                     }
                 }
                 Section("Технический паспорт") {
@@ -1050,7 +1072,9 @@ struct CS01NodeView: View {
                 }
                 if let record = session.store.record(row) {
                     Section("История") {
-                        LabeledContentBackport("Node ID", value: record.id.uuidString)
+                        if let id = record.connectionID { LabeledContentBackport("Connection ID",value:id.uuidString) }
+                        LabeledContentBackport("Occurrence ID", value: record.id.uuidString)
+                        if let id = record.providerProfileID { LabeledContentBackport("ProviderProfile ID",value:id.uuidString) }
                         LabeledContentBackport("Logical Node ID", value: record.logicalID.uuidString)
                         LabeledContentBackport("Fingerprint", value: row.fingerprint)
                         LabeledContentBackport("Первое обнаружение", value: record.firstSeenAt.formatted())
@@ -1064,13 +1088,16 @@ struct CS01NodeView: View {
                 }
             }
         }
-        .navigationTitle("Подключение").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(occurrenceOnly ? "Вхождение" : "Подключение").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button("Сохранить") {
                     guard let row else { return }
                     var copy = session.store
-                    copy.setManual(manual, for: row)
+                    if occurrenceOnly {
+                        copy.setManual(manual,for:row)
+                        if clearLegacy { copy.clearLegacyInheritance(for:row) }
+                    } else { copy.setConnectionManual(manual,for:row) }
                     Task { if await session.apply(copy) { onChange() } }
                 }
                 .font(.body.weight(.semibold))
@@ -1078,7 +1105,12 @@ struct CS01NodeView: View {
                 .accessibilityIdentifier("cs01.node.save")
             }
         }
-        .onAppear { if !loaded, let row { manual = session.store.record(row)?.manual ?? .init(); loaded = true } }
+        .onAppear {
+            if !loaded, let row {
+                manual = (occurrenceOnly ? session.store.record(row)?.manual : session.store.connection(row)?.manual) ?? .init()
+                loaded = true
+            }
+        }
     }
     private func mode(_ key: WritableKeyPath<CS01Override, Bool?>) -> Binding<String> {
         Binding(get: { manual[keyPath: key].map { $0 ? "yes" : "no" } ?? "auto" }, set: { manual[keyPath: key] = $0 == "auto" ? nil : $0 == "yes" })
