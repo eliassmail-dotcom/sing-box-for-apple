@@ -79,7 +79,7 @@ final class CS01Session: ObservableObject {
             }
             guard !Task.isCancelled, let catalog = base.catalog else { return }
             var candidate = store
-            let diff = candidate.reconcile(catalog, profiles: base.profiles ?? [], snapshotDigest: CS01Store.snapshotDigest(source), at: date)
+            let diff = candidate.reconcile(catalog, profiles: base.profiles ?? [], snapshotDigest: CS01Store.snapshotDigest(source), documents: base.privateDocuments, at: date)
             let result = candidate.policy.isEmpty ? base : try await engine.execute(variables: variables, subscription: source, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return }
             candidate.updatePassports(processed)
