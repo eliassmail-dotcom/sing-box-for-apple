@@ -116,7 +116,14 @@ final class CS01CatalogTests: XCTestCase {
             XCTFail("Invalid regex accepted")
         } catch let failure as LocalGeneratorEngine.GeneratorError {
             if case .generation(let code) = failure { XCTAssertEqual(code, "CS01_INVALID_REGEX") }
-            else { XCTFail("Unexpected error") }
+            else { XCTFail("Unexpected error: \(failure)") }
+        }
+        do {
+            _ = try await engine.execute(variables: env, subscription: source, query: query, policy: policy)
+            XCTFail("Invalid regex generated a profile")
+        } catch let failure as LocalGeneratorEngine.GeneratorError {
+            if case .generation(let code) = failure { XCTAssertEqual(code, "CS01_INVALID_REGEX") }
+            else { XCTFail("Unexpected error: \(failure)") }
         }
         let baseline = try await engine.execute(variables: env, subscription: source, query: query)
         XCTAssertTrue(baseline.ok)

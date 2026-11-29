@@ -125,19 +125,6 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         }
         let script = try LocalGeneratorBundle.javascript()
         try Task.checkCancellation()
-        // Reuse the same isolated page for sequential catalog previews and generation.
-        // A fresh page per keystroke creates unnecessary WebContent processes.
-        if !pageReady || webView == nil {
-            do {
-                try await preparePage()
-                pageReady = true
-            } catch {
-                discardPage()
-                if Task.isCancelled || error is CancellationError { throw CancellationError() }
-                throw GeneratorError.javascriptUnavailable
-            }
-        }
-        guard let webView else { throw GeneratorError.javascriptUnavailable }
         // Never embed untrusted input into executable JavaScript source.
         // The payload is UTF-8 JSON, then Base64-encoded and decoded in WebKit.
         let policyData = try JSONEncoder().encode(policy)
@@ -152,6 +139,37 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         }
         let inputData = try JSONSerialization.data(withJSONObject: input, options: [.sortedKeys])
         let encoded = inputData.base64EncodedString()
+        // A WebContent process can terminate between tests or previews. A pure
+        // compiler invocation has no external effects; recover once on a fresh
+        // isolated page. Policy rejections, cancellation and busy errors are
+        // never retried or converted to successful output.
+        for attempt in 0...1 {
+            try Task.checkCancellation()
+            do {
+                return try await evaluate(script: script, encoded: encoded, preview: preview, inspect: inspect)
+            } catch GeneratorError.javascriptUnavailable {
+                discardPage()
+                try Task.checkCancellation()
+                if attempt == 1 { throw GeneratorError.javascriptUnavailable }
+            }
+        }
+        throw GeneratorError.javascriptUnavailable
+    }
+
+    private func evaluate(script: String, encoded: String, preview: Bool, inspect: Bool) async throws -> Result {
+        // Reuse the same isolated page for sequential catalog previews and generation.
+        // A fresh page per keystroke creates unnecessary WebContent processes.
+        if !pageReady || webView == nil {
+            do {
+                try await preparePage()
+                pageReady = true
+            } catch {
+                discardPage()
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                throw GeneratorError.javascriptUnavailable
+            }
+        }
+        guard let webView else { throw GeneratorError.javascriptUnavailable }
         do {
             // The compiler IIFE is re-evaluated on each invocation; no policy
             // or subscription is retained in its closure between calls.
