@@ -145,12 +145,13 @@ struct CS01GraphEvidence: Codable {
     let generatedAt: Date
     let coreValidated: Bool?
     let rows: [CS01Row]
-    static func signature(raw: String, env: [String:String], query: [String:String], policy: CS01Policy) throws -> String {
+    static func signature(raw: String, env: [String:String], query: [String:String], policy: CS01Policy, compilerDigest: String? = nil) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try JSONSerialization.data(withJSONObject: [
             "source":raw, "env":env, "query":query,
-            "compiler":SHA256.hash(data:Data(try LocalGeneratorBundle.javascript().utf8)).map { String(format:"%02x",$0) }.joined(),
+            "compiler":try compilerDigest ?? CS01Store.snapshotDigest(LocalGeneratorBundle.javascript()),
+            "applicationBuild":Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "",
             "policy":try JSONSerialization.jsonObject(with:encoder.encode(policy))
         ],options:[.sortedKeys])
         return SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
