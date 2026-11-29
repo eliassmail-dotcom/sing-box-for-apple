@@ -50,6 +50,58 @@ struct CS01Settings: Codable {
         variables = variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }
         variables.merge(source.fetch) { _, new in new }
     }
+    // Removing an active source must not use select(), which archives the old source.
+    @MainActor mutating func removeSource(_ id: UUID) -> CS01SourceDescriptor? {
+        if sourceID != id {
+            guard let removed = otherSources.first(where: { $0.id == id }) else { return nil }
+            otherSources.removeAll { $0.id == id }
+            return removed
+        }
+        let removed = active
+        otherSources.removeAll { $0.id == id }
+        let replacement = otherSources.first ?? CS01SourceDescriptor(id: UUID(), url: "", pasted: "", fetch: [:])
+        otherSources.removeAll { $0.id == replacement.id }
+        sourceID = replacement.id
+        subscriptionURL = replacement.url
+        pastedSubscription = replacement.pasted
+        variables = variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }
+        variables.merge(replacement.fetch) { _, new in new }
+        return removed
+    }
+
+    // Call after the registry has been saved. Never touch VPN profiles or
+    // UUID-scoped files belonging to another source.
+    @MainActor func purgeRemovedSource(_ removed: CS01SourceDescriptor) throws {
+        let remaining = [active] + otherSources
+        guard !remaining.contains(where: { $0.id == removed.id }) else { return }
+        let fm = FileManager.default
+        func remove(_ filename: String) throws {
+            let file = try LocalGeneratorEngine.privateStorageURL(filename)
+            if fm.fileExists(atPath: file.path) { try fm.removeItem(at: file) }
+        }
+        // Legacy network caches may be shared by sources using identical URL/headers.
+        // Purge only a provably unshared current key; never guess at orphaned legacy files.
+        let url = removed.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !url.isEmpty {
+            let key = try LocalGeneratorEngine.cacheKey(url, variables: removed.fetch)
+            let remainingKeys = try remaining.filter { !$0.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.map {
+                try LocalGeneratorEngine.cacheKey($0.url.trimmingCharacters(in: .whitespacesAndNewlines), variables: $0.fetch)
+            }
+            if !remainingKeys.contains(key) {
+                try remove("source-\(key).json")
+                let file = try LocalGeneratorEngine.privateStorageURL("source.json")
+                if let data = try? Data(contentsOf: file),
+                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   object["key"] as? String == key {
+                    try remove("source.json")
+                }
+            }
+        }
+        for prefix in ["cs01-", "snapshot-", "graph-"] {
+            try remove(prefix + removed.id.uuidString + ".json")
+        }
+    }
+
     @MainActor mutating func newSource() { select(CS01SourceDescriptor(id: UUID(), url: "", pasted: "", fetch: [:])) }
     @MainActor static func load() throws -> Self {
         let file = try LocalGeneratorEngine.privateStorageURL("settings.json")
