@@ -566,6 +566,13 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     }
 
     override open func stopTunnel(with reason: NEProviderStopReason) async {
+        let began = ProcessInfo.processInfo.systemUptime
+        defer {
+            VPNActivationTrace.mark("provider.stop.completed")
+            DiagnosticsLog.record("tunnel.stop.completed", result: .pass,
+                                  durationMs: Int((ProcessInfo.processInfo.systemUptime - began) * 1000),
+                                  details: "reason=\(reason.rawValue) \(VPNActivationTrace.identity)")
+        }
         paths.closeMonitor(stoppingSession: true)
         VPNActivationTrace.mark("provider.stop")
         DiagnosticsLog.record("tunnel.stop", details: "reason=\(reason.rawValue) \(VPNActivationTrace.identity)")

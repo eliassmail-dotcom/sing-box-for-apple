@@ -185,11 +185,12 @@ final class VPNPathMonitorOwner {
         lock.unlock()
     }
 
-    func install(_ registration: VPNPathRegistration, monitor: NWPathMonitor) -> Bool {
+    func install(_ registration: VPNPathRegistration, monitor: NWPathMonitor, start: () -> Void = {}) -> Bool {
         lock.lock()
         guard !stopped else { lock.unlock(); registration.cancel(); return false }
         let previous = current
         current = (registration, monitor)
+        start()
         lock.unlock()
         previous?.0.cancel()
         return true

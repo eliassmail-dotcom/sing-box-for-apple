@@ -67,7 +67,11 @@ final class VPNLifecycleStage2Tests: XCTestCase {
     func testProviderRoutesReceiptAndExplicitlyRejectsReloadAfterStop() async throws {
         let provider = ExtensionProvider()
         let id = UUID()
-        let receipt = await provider.handleAppMessage(Data((VPNStartReceipt.prefix + id.uuidString).utf8))
+        let message = Data((VPNStartReceipt.prefix + id.uuidString).utf8)
+        let base: NETunnelProvider = provider
+        let receipt: Data? = await withCheckedContinuation { continuation in
+            base.handleAppMessage(message) { continuation.resume(returning: $0) }
+        }
         XCTAssertNil(try VPNStartReceipt.decodeReply(receipt).attempt)
         let data = try VPNReloadIPC.request(["configContent": "{}" as NSString], id: id)
         let answer = await provider.handleAppMessage(data)

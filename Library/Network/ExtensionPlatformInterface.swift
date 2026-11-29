@@ -328,8 +328,10 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
             }
             registration.delivered()
         }
-        guard tunnel.paths.install(registration, monitor: monitor) else { throw CancellationError() }
-        monitor.start(queue: DispatchQueue(label: "org.yc.vpn.path"))
+        let installed = tunnel.paths.install(registration, monitor: monitor) {
+            monitor.start(queue: DispatchQueue(label: "org.yc.vpn.path"))
+        }
+        guard installed else { throw CancellationError() }
         try registration.waitForFirstUpdate()
     }
 
