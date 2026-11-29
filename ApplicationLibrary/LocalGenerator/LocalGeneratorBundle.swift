@@ -1201,6 +1201,20 @@ function csSourceSnapshot(raw,options){
   let docs=[]; try { const value=JSON.parse(raw); docs=Array.isArray(value)?value:[value]; } catch (_) {}
   const profiles=[];
   const profileSequences=new Map();
+  // These are match descriptors, not persistent IDs. Swift owns UUIDs.
+  const profileTemplate=(title,kind)=>kind==='information'
+    ? title.replace(/\d+(?:[.,]\d+)?\s*(?:[KMGT]i?B|[КМГТ]Б|байт(?:а|ов)?|%)/giu,'<quota>').trim().toLocaleLowerCase('ru-RU')
+    : title.trim().toLocaleLowerCase('ru-RU');
+  const memberSignature=members=>sha256(JSON.stringify(members.map(r=>[r.fingerprint,r.fallbackRole||'']).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))));
+  const projectProfile=(profileID,title,kind,members,providerIdentity)=>{
+    const technical=!['ordinary','fallback'].includes(kind);
+    for(const [position,r] of members.entries()){
+      r.profileID=profileID;r.profileTechnical=technical;r.profilePosition=position;
+      r.occurrenceMatch=sha256(JSON.stringify([r.fingerprint,r.sourceTag||'',r.fallbackRole||'']));
+      r.providerProfileName=title;
+    }
+    profiles.push({id:profileID,title:csRedact(title),kind,technical,providerIdentity:providerIdentity||null,titleTemplate:profileTemplate(title,kind),memberSignature:memberSignature(members),memberIDs:members.map(r=>r.id)});
+  };
   for(const [index,doc] of docs.entries()){
     if(!Array.isArray(doc?.outbounds)||!doc.outbounds.some(o=>o?.protocol==='vless'||o?.protocol==='trojan')&&!doc.remarks)continue;
     const members=records.filter(r=>r.profileIndex===index);
@@ -1218,9 +1232,20 @@ function csSourceSnapshot(raw,options){
     const stable=sha256(JSON.stringify([csProviderID(doc)||title,kind]));
     const seq=(profileSequences.get(stable)||0)+1;profileSequences.set(stable,seq);
     const profileID=stable+':'+seq;
-    for(const r of members){r.profileID=profileID;r.profileTechnical=!['ordinary','fallback'].includes(kind);}
-    profiles.push({id:profileID,title:csRedact(title),kind,technical:!['ordinary','fallback'].includes(kind),memberIDs:members.map(r=>r.id)});
+    projectProfile(profileID,title,kind,members,csProviderID(doc));
   }
+  // Flat sing-box and URI subscriptions also have a source profile per leaf.
+  // Do not alter their original parser order or executable tags.
+  for(const r of records.filter(r=>!r.profileID)){
+    const n=r.normalized||r.node||{},title=String(r.displayName||n.tag||r.sourceTag||'Unknown');
+    projectProfile('leaf:'+r.id,title,'ordinary',[r],r.providerID||csProviderID(r.raw));
+  }
+  const connectionNames=new Map();
+  for(const r of [...records.filter(r=>!r.profileTechnical),...records.filter(r=>r.profileTechnical)]){
+    const name=String(r.displayName||r.normalized?.tag||r.node?.tag||r.sourceTag||'Unknown');
+    if(!connectionNames.has(r.fingerprint))connectionNames.set(r.fingerprint,name);
+  }
+  for(const r of records)r.connectionName=connectionNames.get(r.fingerprint);
   return {records,pairs,legacy,byNode,profiles};
 }
 function csProcess(snapshot,env,options,policy={}) {
@@ -1232,7 +1257,7 @@ function csProcess(snapshot,env,options,policy={}) {
   const autoR=parseNameParts(env.RUSSIA_CHAIN_NODE_NAME_PARTS,DEFAULT_RUSSIA_CHAIN_NODE_NAME_PARTS);
   const autoG=parseNameParts(env.GEMINI_NODES,'');
   const autoE=parseNameParts(env.EXCLUDED_NODE_NAME_PARTS,DEFAULT_EXCLUDED_NODE_NAME_PARTS);
-  const fieldsAllowed=['name','protocol','transport','security','server','sni','port'];
+  const fieldsAllowed=['name','connectionName','profileName','protocol','transport','security','server','sni','port'];
   const compile=(r,alias=false)=>{const field=r.field||'name';if(!fieldsAllowed.includes(field)||r.match==='range'&&field!=='port')throw Error('CS01_INVALID_RULE');return {field,test:csRule(r,alias&&field==='name')};};
   const category=(k,parts,alias)=>{if(!Object.hasOwn(criteria,k))return fields=>alias?nameMatches(fields.name,parts):nameMatchesLiteral(fields.name,parts);const rules=criteria[k];if(!Array.isArray(rules)||rules.length>128)throw Error('CS01_INVALID_RULE');const tests=rules.map(r=>compile(r,alias));return fields=>tests.some(t=>t.test(fields[t.field]));};
   const W=category('white',autoW,true), R=category('russia',autoR,false), G=category('gemini',autoG,false), E=category('exclude',autoE,true);
@@ -1254,7 +1279,7 @@ function csProcess(snapshot,env,options,policy={}) {
   for(const r of [...order,...records.filter(r=>!orderedSet.has(r))]){
     const n=r.normalized||r.node||{}, o=Object.hasOwn(overrides,r.id)?overrides[r.id]:{};
     const name=String(n.tag||r.sourceTag||'Unknown'), protocol=String(n.type||'unknown'), transport=n.transport?.type||'tcp', security=n.tls?.reality?.enabled?'reality':n.tls?.enabled?'tls':'none';
-    const fields={name,protocol,transport,security,server:n.server,sni:n.tls?.server_name,port:n.server_port};
+    const fields={name,connectionName:r.connectionName||name,profileName:r.providerProfileName||name,protocol,transport,security,server:n.server,sni:n.tls?.server_name,port:n.server_port};
     const auto={white:W(fields),russia:R(fields),gemini:G(fields)};
     const w=o.white??auto.white, ru=o.russia??auto.russia, g=o.gemini??auto.gemini;
     const actualRussia=options.ruchain===true&&ru;
@@ -1301,7 +1326,7 @@ function csProcess(snapshot,env,options,policy={}) {
     const manualLabels=Array.isArray(o.labels)?o.labels.filter(x=>typeof x==='string'&&x.trim()&&x.length<=64):[];
     const excludedLabels=Array.isArray(o.excludedLabels)?o.excludedLabels:[];
     const assignedLabels=[...new Set([...labels.filter(l=>l.test(fields)&&!excludedLabels.includes(l.name)).map(l=>l.name),...manualLabels])];
-    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:r.profileTechnical??false,providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':csLogicalFamily(r)?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
+    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:r.profileTechnical??false,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':csLogicalFamily(r)?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
   }
   for(const r of records)rows.push(rowMap.get(r));
   return {active,rows,profiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
