@@ -334,7 +334,7 @@ public struct LocalGeneratorView: View {
                     origin = "\(loaded.origin) · \(date.formatted(date: .abbreviated, time: .shortened))"
                 }
                 guard let rows = baseline.catalog else { throw LocalGeneratorEngine.GeneratorError.generation("CS01_CATALOG_MISSING") }
-                _ = store.reconcile(rows, profiles: baseline.profiles ?? [], at: date)
+                _ = store.reconcile(rows, profiles: baseline.profiles ?? [], snapshotDigest: CS01Store.snapshotDigest(raw), at: date)
                 try store.save(sourceKey)
                 evidenceSignature = try CS01GraphEvidence.signature(raw: raw, env: env, query: options, policy: store.policy)
                 generated = try await engine.execute(variables: env, subscription: raw, query: options, policy: store.policy)
