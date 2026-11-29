@@ -129,6 +129,29 @@ final class CS011ArchitectureTests: XCTestCase {
         XCTAssertEqual(result.catalog?.filter(\.gemini).map(\.userFacingName),["Austria (Gemini)"])
     }
 
+    func testEditableDefaultExclusions() async throws {
+        let rules = CS01Store.defaults("exclude", variables: ["EXCLUDED_NODE_NAME_PARTS":"Россия"])
+        XCTAssertEqual(Set(rules.map(\.value)), Set(["Россия","выбор","авто выбор","автовыбор","осталось","список","списки"]))
+        XCTAssertEqual(rules.first { $0.value == "список" }?.exclusionScope, "nonWhite")
+        var legacy = CS01Store()
+        legacy.exclusionRulesVersion = nil
+        legacy.criteria["exclude"] = [CS01Rule(value:"old-custom")]
+        legacy.migrateExclusionRules()
+        XCTAssertEqual(legacy.criteria["exclude"]?.count,7)
+        legacy.criteria["exclude"] = []
+        legacy.migrateExclusionRules()
+        XCTAssertEqual(legacy.criteria["exclude"]?.count,0)
+        let engine = LocalGeneratorEngine()
+        let payload = """
+        [{"type":"vless","tag":"Ordinary","server":"base.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111"},{"type":"vless","tag":"Авто выбор","server":"choice.example.net","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111"}]
+        """
+        let before = try await engine.execute(variables:env,subscription:payload,query:["white":"true"],preview:true)
+        let after = try await engine.execute(variables:env,subscription:payload,query:["white":"true"],policy:CS01Policy(criteria:["exclude":[]]),preview:true)
+        XCTAssertEqual(before.catalog?.first { $0.server == "choice.example.net" }?.allowed,false)
+        XCTAssertEqual(after.catalog?.first { $0.server == "choice.example.net" }?.allowed,true)
+        XCTAssertEqual(after.catalog?.first { $0.server == "choice.example.net" }?.exclusionMatched,false)
+    }
+
     func testTechnicalProfileProjection() async throws {
         let leaf: [String: Any] = ["tag":"proxy","protocol":"vless","settings":["vnext":[["address":"one.example.net","port":443,"users":[["id":"11111111-1111-4111-8111-111111111111","encryption":"none"]]]]],"streamSettings":["network":"tcp","security":"tls","tlsSettings":["serverName":"one.example.net"]]]
         var copy = leaf; copy["tag"] = "free"
