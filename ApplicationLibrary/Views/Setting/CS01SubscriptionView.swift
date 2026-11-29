@@ -275,20 +275,9 @@ struct CS01WorkspaceView: View {
                         Button("Загрузить каталог") { Task { await reload(refresh: true) } }.disabled(session.busy)
                     }
                     NavigationLink {
-                        CS01CatalogView(session: session, onChange: {}, onRefresh: { await reload(refresh: true) }, onEdit: { editing = true })
+                        CS01CatalogView(session: session, onChange: {}, onRefresh: { await reload(refresh: true) }, onEdit: { editing = true }, variables: settings.variables)
                     } label: { Label("Узлы подписки", systemImage: "list.bullet") }
-                    .disabled(!session.ready)
-                    NavigationLink {
-                        CS01ClassificationView(session: session, variables: settings.variables, onChange: {})
-                    } label: { Label("Классификация", systemImage: "tag") }.disabled(!session.ready)
-                    NavigationLink {
-                        CS01RulesView(session: session, category: nil, variables: settings.variables, onChange: {})
-                    } label: { Label("Фильтрация", systemImage: "line.3.horizontal.decrease.circle") }.disabled(!session.ready)
-                    NavigationLink {
-                        CS01ArchiveView(session: session)
-                    } label: {
-                        HStack { Label("Архив", systemImage: "archivebox"); Spacer(); Text("\(session.store.records.filter { $0.missingSince != nil }.count)").foregroundStyle(.secondary) }
-                    }
+                    .disabled(!session.ready && session.store.records.isEmpty)
                 } header: { Text("Подписка") }
                 if !settings.otherSources.isEmpty {
                     Section("Другие источники") {
@@ -443,6 +432,9 @@ struct CS01CatalogView: View {
     let onChange: () -> Void
     var onRefresh: (() async -> Void)? = nil
     var onEdit: (() -> Void)? = nil
+    var variables: [String: String] = [:]
+    private enum CatalogAction: Hashable { case rules, classification, archive }
+    @State private var action: CatalogAction?
     @State private var filter = "all"
     @State private var search = ""
     @AppStorage("cs01.catalog.grouping") private var grouping = "source"
@@ -566,11 +558,9 @@ struct CS01CatalogView: View {
                         if let onRefresh, grouping == "source" {
                             Button { Task { await onRefresh() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).disabled(session.busy)
                             Menu {
-                                Button("Обновить") { Task { await onRefresh() } }
-                                if let onEdit { Button("Настройки источника") { onEdit() } }
-                                Button("Свернуть все") { collapseAll(true) }
-                                Button("Развернуть все") { collapseAll(false) }
+                                catalogActions
                             } label: { Image(systemName: "ellipsis.circle") }
+                            .accessibilityLabel("Действия подписки")
                         }
                     }.textCase(nil)
                 }
@@ -583,13 +573,56 @@ struct CS01CatalogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
             Menu {
-                Button("Свернуть все") { collapseAll(true) }
-                Button("Развернуть все") { collapseAll(false) }
-                Toggle("Сначала новые", isOn: $sortNewest)
+                catalogActions
             } label: { Image(systemName: "ellipsis.circle") }
+            .accessibilityLabel("Действия подписки")
         } }
+        .background { actionLinks }
         .onAppear { if filter == "all" { filter = initialFilter }; if grouping == "logical" || grouping == "flat" { grouping = "source" } }
     }
+    // Display filters stay in the list. These actions edit the source policy.
+    @ViewBuilder private var catalogActions: some View {
+        if let onRefresh {
+            Button { Task { await onRefresh() } } label: {
+                Label("Обновить подписку", systemImage: "arrow.clockwise")
+            }.disabled(session.busy)
+        }
+        if let onEdit {
+            Button(action: onEdit) { Label("Настройки источника", systemImage: "gearshape") }
+                .disabled(session.busy)
+        }
+        Divider()
+        Button { action = .rules } label: {
+            Label("Фильтрация подписки", systemImage: "line.3.horizontal.decrease.circle")
+        }.disabled(!session.ready || session.busy)
+        Button { action = .classification } label: {
+            Label("Классификация", systemImage: "tag")
+        }.disabled(!session.ready || session.busy)
+        Divider()
+        Button { collapseAll(true) } label: { Label("Свернуть все", systemImage: "chevron.up") }
+        Button { collapseAll(false) } label: { Label("Развернуть все", systemImage: "chevron.down") }
+        Toggle("Сначала новые", isOn: $sortNewest)
+        Button { action = .archive } label: {
+            Label("Архив узлов (\(session.store.records.filter { $0.missingSince != nil }.count))", systemImage: "archivebox")
+        }
+    }
+
+    // A Menu button activates a link in the existing NavigationView.
+    // Direct NavigationLinks inside a Menu can fail to push on older iOS.
+    private var actionLinks: some View {
+        VStack(spacing: 0) {
+            NavigationLink(tag: CatalogAction.rules, selection: $action) {
+                CS01RulesView(session: session, category: nil, variables: variables, onChange: onChange)
+            } label: { EmptyView() }
+            NavigationLink(tag: CatalogAction.classification, selection: $action) {
+                CS01ClassificationView(session: session, variables: variables, onChange: onChange)
+            } label: { EmptyView() }
+            NavigationLink(tag: CatalogAction.archive, selection: $action) {
+                CS01ArchiveView(session: session)
+            } label: { EmptyView() }
+        }.hidden().frame(width: 0, height: 0).accessibilityHidden(true)
+    }
+
     private func collapseAll(_ value: Bool) {
         for group in groups { sectionBinding(group.0).wrappedValue = !value }
         var set = ids(expanded)
