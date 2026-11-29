@@ -258,3 +258,35 @@ for(const query of [{white:'true'},{white:'true',dedup:'true',fallback:'true'},{
   assert.deepEqual(after.catalog?.map(r=>[r.id,r.name,r.fingerprint]),before.catalog?.map(r=>[r.id,r.name,r.fingerprint]));
 }
 console.log('CS011_DISPLAY_NAMES_OK B62_JSON_AND_IDS_UNCHANGED');
+
+
+// An explicitly empty exclusion policy must disable all legacy name bans.
+const exclusionRaw=JSON.stringify([node('Ordinary','base-exclusion.example.net'),node('Авто выбор','choice.example.net'),node('Осталось трафика','remaining.example.net'),node('Список','list.example.net'),node('Белый список','white-exclusion.example.net'),node('Россия','ru-exclusion.example.net')]);
+const defaultExclusions=[{field:'name',match:'contains',value:'Россия',exclusionScope:'nonRussia'},...['выбор','авто выбор','автовыбор','осталось'].map(value=>({field:'name',match:'contains',value,exclusionScope:'all'})),...['список','списки'].map(value=>({field:'name',match:'contains',value,exclusionScope:'nonWhite'}))];
+const defaultsPolicy={criteria:{exclude:defaultExclusions}};
+for(const source of [exclusionRaw,happRaw])for(const query of [{white:'true'},{white:'false'},{white:'true',dedup:'true',fallback:'true'},{white:'true',gmode:'true',ruchain:'true'}]){
+  const before=run(source,env,query),saved=run(source,env,query,defaultsPolicy);
+  assert.equal(saved.ok,before.ok);
+  assert.equal(saved.json,before.json);
+  assert.equal(saved.error,before.error);
+}
+const exclusionBefore=preview(exclusionRaw,env,{white:'true'});
+const exclusionAfter=preview(exclusionRaw,env,{white:'true'},{criteria:{exclude:[]}});
+for(const host of ['choice.example.net','remaining.example.net','list.example.net']){
+  assert.equal(exclusionBefore.catalog.find(r=>r.server===host).userAllowed,false);
+  assert.equal(exclusionAfter.catalog.find(r=>r.server===host).userAllowed,true);
+  assert.equal(exclusionAfter.catalog.find(r=>r.server===host).exclusionMatched,false);
+}
+const emptyExclusions=run(exclusionRaw,env,{white:'true'},{criteria:{exclude:[]}});
+assert.equal(emptyExclusions.ok,true,emptyExclusions.error);
+for(const host of ['choice.example.net','remaining.example.net','list.example.net'])assert.ok(JSON.parse(emptyExclusions.json).outbounds.some(n=>n.server===host));
+const editedExclusions={criteria:{exclude:[{field:'server',match:'exact',value:'remaining.example.net'}]}};
+const edited=preview(exclusionRaw,env,{white:'true'},editedExclusions);
+assert.equal(edited.catalog.find(r=>r.server==='remaining.example.net').userAllowed,false);
+assert.equal(edited.catalog.find(r=>r.server==='choice.example.net').userAllowed,true);
+const manualID=exclusionAfter.catalog.find(r=>r.server==='choice.example.net').id;
+const manualExclusions=run(exclusionRaw,env,{white:'true'},{criteria:{exclude:[]},overrides:{[manualID]:{enabled:false}}});
+assert.equal(manualExclusions.ok,true);
+assert.ok(!JSON.parse(manualExclusions.json).outbounds.some(n=>n.server==='choice.example.net'));
+assert.equal(preview(exclusionRaw,env,{white:'true'},{criteria:{exclude:[{field:'name',match:'contains',value:'choice',exclusionScope:'invalid'}]}}).ok,false);
+console.log('CS011_EDITABLE_EXCLUSIONS_OK DEFAULT_JSON_PARITY EMPTY_CUSTOM_AND_MANUAL');
