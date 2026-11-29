@@ -861,7 +861,7 @@ struct CS01RulesView: View {
                         saving = false
                     }
                 }
-                .fontWeight(.semibold)
+                .font(.body.weight(.semibold))
                 .disabled(checking || error != nil || saving || session.busy || !initialized || draft.contains { $0.value.trimmingCharacters(in: .whitespaces).isEmpty })
                 .accessibilityIdentifier("cs01.rules.save")
             }
@@ -1016,7 +1016,7 @@ struct CS01NodeView: View {
                     copy.setManual(manual, for: row)
                     Task { if await session.apply(copy) { onChange() } }
                 }
-                .fontWeight(.semibold)
+                .font(.body.weight(.semibold))
                 .disabled(session.busy || !loaded || row == nil)
                 .accessibilityIdentifier("cs01.node.save")
             }
@@ -1102,7 +1102,7 @@ private struct CS01LogicalView: View {
                         copy.setGroupManual(manual, for: logicalID)
                         Task { if await session.apply(copy) { onChange() } }
                     }
-                    .fontWeight(.semibold)
+                    .font(.body.weight(.semibold))
                     .disabled(session.busy || !loaded)
                     .accessibilityIdentifier("cs01.logical.save")
                 }
