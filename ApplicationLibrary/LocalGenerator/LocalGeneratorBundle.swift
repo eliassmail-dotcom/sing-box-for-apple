@@ -1213,7 +1213,7 @@ function csSourceSnapshot(raw,options){
       r.occurrenceMatch=sha256(JSON.stringify([r.fingerprint,r.sourceTag||'',r.fallbackRole||'']));
       r.providerProfileName=title;
     }
-    profiles.push({id:profileID,title:csRedact(title),kind,technical,providerIdentity:providerIdentity||null,titleTemplate:profileTemplate(title,kind),memberSignature:memberSignature(members),memberIDs:members.map(r=>r.id)});
+    profiles.push({id:profileID,title:csRedact(title),kind,technical,providerIdentity:providerIdentity||null,titleTemplate:sha256(profileTemplate(title,kind)),memberSignature:memberSignature(members),memberKeys:members.map(r=>r.fingerprint+':'+(r.fallbackRole||'')),memberIDs:members.map(r=>r.id)});
   };
   for(const [index,doc] of docs.entries()){
     if(!Array.isArray(doc?.outbounds)||!doc.outbounds.some(o=>o?.protocol==='vless'||o?.protocol==='trojan')&&!doc.remarks)continue;
