@@ -40,6 +40,7 @@ struct CS01ProviderProfile: Codable, Identifiable, Hashable {
     var providerIdentity: String? = nil
     var titleTemplate: String? = nil
     var memberSignature: String? = nil
+    var memberKeys: [String]? = nil
     var purpose: String {
         switch kind {
         case "automatic": "Автоматический выбор провайдера"
@@ -176,6 +177,7 @@ struct CS01StoredProfile: Codable, Identifiable, Hashable {
     var title: String
     var titleTemplate: String?
     var memberSignature: String?
+    var memberKeys: [String]? = nil
     var firstSeenAt: Date
     var lastSeenAt: Date
     var missingSince: Date?
@@ -189,6 +191,13 @@ struct CS01Connection: Codable, Identifiable, Hashable {
     var lastSeenAt: Date
     var missingSince: Date?
     var manual = CS01Override()
+}
+struct CS01LogicalNode: Codable, Identifiable, Hashable {
+    var id: UUID
+    var connectionIDs: [UUID]
+    var firstSeenAt: Date
+    var lastSeenAt: Date
+    var missingSince: Date?
 }
 struct CS01Record: Codable, Identifiable, Hashable {
     var id = UUID()
@@ -208,6 +217,10 @@ struct CS01Record: Codable, Identifiable, Hashable {
     // merely because the ephemeral compiler key changes.
     var connectionID: UUID? = nil
     var providerProfileID: UUID? = nil
+    // Old inferred groups can disagree when occurrences are folded into a
+    // Connection. Preserve their inherited policy without overwriting the
+    // child's explicit value or granting it to unrelated occurrences.
+    var legacyInherited: CS01Override? = nil
 }
 
 struct CS01ChangeSummary: Hashable {
@@ -231,6 +244,12 @@ struct CS01Store: Codable {
     var connections: [CS01Connection]? = nil
     var providerProfiles: [CS01StoredProfile]? = nil
     var identityDiagnostics: [String]? = nil
+    var logicalNodes: [CS01LogicalNode]? = nil
+    var lastSnapshotDigest: String? = nil
+
+    static func snapshotDigest(_ raw: String) -> String {
+        SHA256.hash(data:Data(raw.utf8)).map { String(format:"%02x",$0) }.joined()
+    }
 
     @MainActor static func legacySourceKey(url: String, pasted: String, variables: [String: String]) throws -> String {
         if !pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pasted" }
@@ -267,13 +286,14 @@ struct CS01Store: Codable {
     // Exact keys are accepted only where composition agrees. A changed
     // profile with a unique provider ID or a unique member set may retain
     // its identity across a rename. Ambiguous candidates are kept archived.
-    mutating func reconcileProfiles(_ profiles: [CS01ProviderProfile], at date: Date) -> [String: UUID] {
+    mutating func reconcileProfiles(_ profiles: [CS01ProviderProfile], sameSnapshot: Bool, at date: Date) -> [String: UUID] {
         var stored = providerProfiles ?? []
         var mapped: [String: UUID] = [:]
         var used = Set<UUID>()
         func unique(_ indices: [Int], _ incoming: Int) -> Int? {
             indices.count == 1 && incoming == 1 ? indices.first : nil
         }
+        let old = stored
         for profile in profiles {
             let possible = stored.indices.filter { !used.contains(stored[$0].id) }
             let stable = possible.filter { i in
@@ -281,24 +301,36 @@ struct CS01Store: Codable {
             }
             let sameProvider = profiles.filter { $0.providerIdentity != nil && $0.providerIdentity == profile.providerIdentity && $0.kind == profile.kind }.count
             let exact = possible.filter { i in
-                stored[i].matchKey == profile.id && stored[i].memberSignature == profile.memberSignature
+                let previous = stored[i]
+                return previous.kind == profile.kind && previous.memberSignature == profile.memberSignature &&
+                    previous.titleTemplate == profile.titleTemplate
             }
+            let exactIncoming = profiles.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature && $0.titleTemplate == profile.titleTemplate }.count
+            let exactOld = old.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature && $0.titleTemplate == profile.titleTemplate }.count
+            let unchanged = sameSnapshot ? possible.filter { stored[$0].matchKey == profile.id && stored[$0].memberSignature == profile.memberSignature } : []
             let composition = possible.filter { i in
                 profile.memberSignature != nil && stored[i].kind == profile.kind && stored[i].memberSignature == profile.memberSignature
             }
             let sameComposition = profiles.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature }.count
             let template = possible.filter { i in
-                profile.titleTemplate != nil && stored[i].kind == profile.kind && stored[i].titleTemplate == profile.titleTemplate
+                profile.titleTemplate != nil && stored[i].kind == profile.kind && stored[i].titleTemplate == profile.titleTemplate &&
+                    !Set(stored[i].memberKeys ?? []).isDisjoint(with:Set(profile.memberKeys ?? []))
             }
             let sameTemplate = profiles.filter { $0.kind == profile.kind && $0.titleTemplate == profile.titleTemplate }.count
-            let chosen = unique(stable,sameProvider) ?? unique(exact,profiles.filter { $0.id == profile.id }.count)
-                ?? unique(composition,sameComposition) ?? unique(template,sameTemplate)
+            let stableOld = old.filter { $0.providerIdentity != nil && $0.providerIdentity == profile.providerIdentity && $0.kind == profile.kind }.count
+            let compositionOld = old.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature }.count
+            let templateOld = old.filter { $0.kind == profile.kind && $0.titleTemplate == profile.titleTemplate }.count
+            let chosen = unique(unchanged,1) ?? (stableOld == 1 ? unique(stable,sameProvider) : nil)
+                ?? (exactOld == 1 ? unique(exact,exactIncoming) : nil)
+                ?? (compositionOld == 1 ? unique(composition,sameComposition) : nil)
+                ?? (templateOld == 1 ? unique(template,sameTemplate) : nil)
             if let i = chosen {
                 stored[i].matchKey = profile.id
                 stored[i].providerIdentity = profile.providerIdentity
                 stored[i].title = profile.title
                 stored[i].titleTemplate = profile.titleTemplate
                 stored[i].memberSignature = profile.memberSignature
+                stored[i].memberKeys = profile.memberKeys
                 stored[i].lastSeenAt = max(stored[i].lastSeenAt,date)
                 stored[i].missingSince = nil
                 mapped[profile.id] = stored[i].id
@@ -307,7 +339,7 @@ struct CS01Store: Codable {
                 if !stable.isEmpty || !composition.isEmpty || !template.isEmpty {
                     identityDiagnostics?.append("Неоднозначный профиль: " + profile.title)
                 }
-                let item = CS01StoredProfile(matchKey:profile.id,providerIdentity:profile.providerIdentity,kind:profile.kind,title:profile.title,titleTemplate:profile.titleTemplate,memberSignature:profile.memberSignature,firstSeenAt:date,lastSeenAt:date)
+                let item = CS01StoredProfile(matchKey:profile.id,providerIdentity:profile.providerIdentity,kind:profile.kind,title:profile.title,titleTemplate:profile.titleTemplate,memberSignature:profile.memberSignature,memberKeys:profile.memberKeys,firstSeenAt:date,lastSeenAt:date)
                 stored.append(item)
                 mapped[profile.id] = item.id
                 used.insert(item.id)
@@ -318,9 +350,12 @@ struct CS01Store: Codable {
         return mapped
     }
 
-    mutating func reconcile(_ rows: [CS01Row], profiles: [CS01ProviderProfile] = [], at date: Date) -> CS01ChangeSummary {
+    mutating func reconcile(_ rows: [CS01Row], profiles: [CS01ProviderProfile] = [], snapshotDigest: String? = nil, at date: Date) -> CS01ChangeSummary {
         identityDiagnostics = []
-        let profileMap = reconcileProfiles(profiles,at:date)
+        seedLegacyConnections(at:date)
+        let sameSnapshot = snapshotDigest != nil && snapshotDigest == lastSnapshotDigest
+        let profileMap = reconcileProfiles(profiles,sameSnapshot:sameSnapshot,at:date)
+        lastSnapshotDigest = snapshotDigest
         var result = CS01ChangeSummary()
         var used = Set<UUID>()
         let oldRecords = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
@@ -334,7 +369,13 @@ struct CS01Store: Codable {
             // Exact occurrence key is safe for the same snapshot (including
             // historical ambiguous repeats). A new snapshot must establish
             // a unique profile+technical match before transferring policy.
-            var candidates = available.filter { records[$0].sourceKey == row.id && records[$0].fingerprint == row.fingerprint }
+            var candidates = available.filter {
+                let previous = records[$0]
+                return previous.sourceKey == row.id && previous.fingerprint == row.fingerprint &&
+                    (sameSnapshot || previous.providerProfileID == nil || profile == nil || previous.providerProfileID == profile ||
+                     (currentCounts[row.fingerprint]?.count == 1 && previousCounts[row.fingerprint]?.count == 1)) &&
+                    previous.lastSnapshot?.fallbackRole == row.fallbackRole
+            }
             if candidates.isEmpty, let profile {
                 let peers = rows.filter { $0.profileID == row.profileID && $0.occurrenceMatch == row.occurrenceMatch }
                 let matching = available.filter { i in
@@ -355,7 +396,7 @@ struct CS01Store: Codable {
                 candidates = records.indices.filter { records[$0].fingerprint == row.fingerprint && !used.contains(records[$0].id) }
             }
             if candidates.isEmpty, let provider = row.providerIdentity, currentProvider[provider]?.count == 1, previousProvider[provider]?.count == 1 {
-                candidates = records.indices.filter { records[$0].providerIdentity == provider && !used.contains(records[$0].id) }
+                candidates = records.indices.filter { records[$0].providerIdentity == provider && !used.contains(records[$0].id) && records[$0].lastSnapshot?.fallbackRole == row.fallbackRole }
             }
             if candidates.count == 1, let i = candidates.first {
                 if records[i].missingSince != nil {
@@ -408,14 +449,33 @@ struct CS01Store: Codable {
             for i in indices { records[i].logicalID = logical }
         }
         logicalIndex = index
-        reconcileConnections(at:date)
+        reconcileConnections(at:date,oldRecords:oldRecords)
         lastSuccessfulUpdate = max(lastSuccessfulUpdate ?? .distantPast, date)
         return result
     }
 
     // One Connection per full raw fingerprint. Preserve old Occurrence UUIDs
     // and assignments; migration does not guess a Connection-wide override.
-    private mutating func reconcileConnections(at date: Date) {
+    private mutating func seedLegacyConnections(at date: Date) {
+        guard connections == nil else { return }
+        var values: [CS01Connection] = []
+        let groups = Dictionary(grouping:records.indices,by:{ records[$0].fingerprint })
+        for (fingerprint,indices) in groups.sorted(by:{$0.key<$1.key}) {
+            let representative = indices.first { records[$0].missingSince == nil && records[$0].lastSnapshot?.profileTechnical != true }
+                ?? indices.first { records[$0].lastSnapshot?.profileTechnical != true } ?? indices[0]
+            let record = records[representative]
+            let first = indices.map { records[$0].firstSeenAt }.min() ?? date
+            let last = indices.map { records[$0].lastSeenAt }.max() ?? date
+            var connection = CS01Connection(fingerprint:fingerprint,logicalID:record.logicalID,canonicalName:record.lastSnapshot?.userFacingName ?? record.name,firstSeenAt:first,lastSeenAt:last)
+            if indices.allSatisfy({ records[$0].missingSince != nil }) {
+                connection.missingSince = indices.compactMap { records[$0].missingSince }.min()
+            }
+            for i in indices { records[i].connectionID = connection.id }
+            values.append(connection)
+        }
+        connections = values
+    }
+    private mutating func reconcileConnections(at date: Date,oldRecords:[UUID:CS01Record]) {
         var stored = connections ?? []
         var used = Set<UUID>()
         let active = records.indices.filter { records[$0].missingSince == nil }
@@ -429,7 +489,11 @@ struct CS01Store: Codable {
             // A migrated occurrence carries its old connection link only
             // after unique provider/technical matching in reconcile().
             let prior = Set(indices.compactMap { records[$0].connectionID })
-            let carried = stored.indices.filter { prior.contains(stored[$0].id) && !used.contains(stored[$0].id) && groups[stored[$0].fingerprint] == nil }
+            let carried = stored.indices.filter { i in
+                let item = stored[i]
+                return prior.contains(item.id) && !used.contains(item.id) && groups[item.fingerprint] == nil &&
+                    groups.values.filter { group in group.contains { records[$0].connectionID == item.id } }.count == 1
+            }
             let chosen = exact.count == 1 ? exact.first : carried.count == 1 && prior.count == 1 ? carried.first : nil
             let id: UUID
             if let i = chosen {
@@ -448,23 +512,39 @@ struct CS01Store: Codable {
             }
             let logical = stored.first { $0.id == id }!.logicalID
             for i in indices {
-                let previous = records[i].logicalID
-                // Preserve legacy assignments at their old occurrence scope
-                // when an old inferred group disagrees with the canonical one.
-                if previous != logical {
+                let previous = oldRecords[records[i].id]?.logicalID
+                // Preserve the old child's explicit values even if a previous
+                // inferred group had a hard veto. The migrated inheritance
+                // stays on that occurrence, not the entire connection.
+                if let previous, previous != logical, records[i].legacyInherited == nil {
                     let inherited = groupManual(previous)
                     if !inherited.isEmpty {
-                        records[i].manual = Self.mergeManual(inherited,records[i].manual)
+                        records[i].legacyInherited = inherited
                         identityDiagnostics?.append("Сохранены прежние назначения вхождения: " + records[i].name)
                     }
-                    records[i].logicalID = logical
                 }
+                records[i].logicalID = logical
                 records[i].connectionID = id
             }
             used.insert(id)
         }
         for i in stored.indices where !used.contains(stored[i].id) && stored[i].missingSince == nil { stored[i].missingSince = date }
         connections = stored
+        // LogicalNode is a persistent object, with a stable UUID inherited
+        // from CS-01.1, rather than a transient view of ProviderProfile.
+        var logical = logicalNodes ?? []
+        for (id,children) in Dictionary(grouping:stored,by:\.logicalID) {
+            let activeChildren = children.filter { $0.missingSince == nil }
+            let memberIDs = children.map(\.id).sorted { $0.uuidString < $1.uuidString }
+            if let i = logical.firstIndex(where:{$0.id==id}) {
+                logical[i].connectionIDs = memberIDs
+                if !activeChildren.isEmpty { logical[i].lastSeenAt = max(logical[i].lastSeenAt,date); logical[i].missingSince = nil }
+                else if logical[i].missingSince == nil { logical[i].missingSince = date }
+            } else {
+                logical.append(CS01LogicalNode(id:id,connectionIDs:memberIDs,firstSeenAt:children.map(\.firstSeenAt).min() ?? date,lastSeenAt:children.map(\.lastSeenAt).max() ?? date,missingSince:activeChildren.isEmpty ? date : nil))
+            }
+        }
+        logicalNodes = logical
     }
     func connection(_ row: CS01Row) -> CS01Connection? {
         guard let id = record(row)?.connectionID else { return nil }
@@ -488,6 +568,9 @@ struct CS01Store: Codable {
     mutating func setManual(_ value: CS01Override, for row: CS01Row) {
         if let i = records.firstIndex(where: { $0.sourceKey == row.id && $0.missingSince == nil }) { records[i].manual = value }
     }
+    mutating func clearLegacyInheritance(for row: CS01Row) {
+        if let i = records.firstIndex(where: { $0.sourceKey == row.id && $0.missingSince == nil }) { records[i].legacyInherited = nil }
+    }
     func groupManual(_ id: UUID) -> CS01Override { logicalPolicies?[id.uuidString] ?? .init() }
     mutating func setGroupManual(_ value: CS01Override, for id: UUID) {
         var policies = logicalPolicies ?? [:]
@@ -507,7 +590,7 @@ struct CS01Store: Codable {
     }
     func effectiveManual(_ record: CS01Record) -> CS01Override {
         let connection = connections?.first { $0.id == record.connectionID }?.manual ?? .init()
-        return Self.mergeManual(Self.mergeManual(groupManual(record.logicalID),connection),record.manual)
+        return Self.mergeManual(Self.mergeManual(Self.mergeManual(groupManual(record.logicalID),connection),record.legacyInherited ?? .init()),record.manual)
     }
     var policy: CS01Policy {
         var mapped: [String: CS01Override] = [:]
@@ -520,6 +603,9 @@ struct CS01Store: Codable {
     var policySignature: String {
         var manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
         for (key, value) in logicalPolicies ?? [:] where !value.isEmpty { manual["logical:" + key] = value }
+        for record in records {
+            if let legacy = record.legacyInherited, !legacy.isEmpty { manual["legacy:" + record.id.uuidString] = legacy }
+        }
         for connection in connections ?? [] where !connection.manual.isEmpty { manual["connection:" + connection.id.uuidString] = connection.manual }
         let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
@@ -541,7 +627,7 @@ struct CS01Store: Codable {
     mutating func reset() {
         exclusionRulesVersion = 1
         criteria = [:]; filters = []; categoryPriority = [:]; logicalPolicies = [:]
-        for i in records.indices { records[i].manual = CS01Override() }
+        for i in records.indices { records[i].manual = CS01Override(); records[i].legacyInherited = nil }
         if var values = connections {
             for i in values.indices { values[i].manual = CS01Override() }
             connections = values
