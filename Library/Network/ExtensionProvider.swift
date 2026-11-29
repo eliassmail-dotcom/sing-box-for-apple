@@ -600,18 +600,6 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         #endif
     }
 
-    private static func widgetControlReply(
-        ok: Bool, error: String? = nil, previousNode: String? = nil, selectedNode: String? = nil
-    ) -> Data {
-        var payload: [String: Any] = [
-            "ok": ok,
-            "error": error ?? "",
-        ]
-        if let previousNode { payload["previousNode"] = previousNode }
-        if let selectedNode { payload["selectedNode"] = selectedNode }
-        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
-    }
-
     /// Process the active Strategy group's *current* selected child. Both the
     /// Dashboard and the Control Center use the same LX command for URLTest,
     /// so Smart base/white preference and 30-second healthy-node hold are
@@ -668,24 +656,18 @@ open class ExtensionProvider: NEPacketTunnelProvider {
         return (previousNode, selectedNode)
     }
 
-    // NetworkExtension calls the Objective-C completion-handler selector.
-    // Override that selector explicitly rather than relying on an imported
-    // async overload to be dynamically dispatched through NETunnelProvider.
+    // The system owns the provider instance; the protocol router below can
+    // also be exercised without constructing an NEProvider in the host app.
     override open func handleAppMessage(_ messageData: Data, completionHandler: (@Sendable (Data?) -> Void)? = nil) {
-        Task { [self] in
-            let answer = await processAppMessage(messageData)
-            completionHandler?(answer)
+        VPNProviderMessageRouter.respond(to: messageData, completion: completionHandler) { [self] data in
+            await processAppMessage(data)
         }
     }
 
     private func processAppMessage(_ messageData: Data) async -> Data? {
         VPNActivationTrace.mark("provider.message")
-        #if os(iOS)
-        let prefix = VPNStartReceipt.prefix
-        if messageData.count == prefix.utf8.count + 36,
-           let message = String(data: messageData, encoding: .utf8), message.hasPrefix(prefix),
-           let id = UUID(uuidString: String(message.dropFirst(prefix.count))) {
-            DiagnosticsLog.record("tunnel.receipt.request", operation: id.uuidString)
+        return await VPNProviderMessageRouter.handle(messageData, readReceipt: { [self] id in
+            #if os(iOS)
             let ids = try? await serviceQueue.perform { [self] in (activeOperation, activeAttempt) }
             let (operation, attempt) = ids ?? (nil, nil)
             let stages: [String]
@@ -694,49 +676,20 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             } else {
                 stages = await Task.detached(priority: .utility) { DiagnosticsLog.startStages(operation: id.uuidString) }.value
             }
-            let reply = try? JSONEncoder().encode(VPNStartReceipt(operation: operation, attempt: attempt,
-                                                                  group: AppConfiguration.signingDiagnostics, stages: stages))
-            DiagnosticsLog.record("tunnel.receipt.reply", result: reply == nil ? .fail : .pass,
-                                  operation: id.uuidString, attempt: attempt, details: "bytes=\(reply?.count ?? 0)")
-            return reply
-        }
-        #endif
-        // The control command must be recognized BEFORE the legacy settings
-        // decoder. Otherwise a widget tap would trigger reloadService().
-        if let request = try? JSONDecoder().decode(LXWidgetControlRequest.self, from: messageData) {
-            guard request.version == 1, request.lxControl == "changeNode" else {
-                return Self.widgetControlReply(ok: false, error: "Неизвестная команда LX")
+            return VPNStartReceipt(operation: operation, attempt: attempt, group: AppConfiguration.signingDiagnostics, stages: stages)
+            #else
+            return VPNStartReceipt(operation: nil, attempt: nil, group: "", stages: [])
+            #endif
+        }, changeNode: { [self] in
+            try await serviceQueue.perform { [self] in
+                guard acceptingControls else { throw ExtensionStartupError("VPN service is stopped") }
+                return try Self.changeActiveNode()
             }
-            do {
-                let change = try await serviceQueue.perform { [self] in
-                    guard acceptingControls else { throw ExtensionStartupError("VPN service is stopped") }
-                    return try Self.changeActiveNode()
-                }
-                Self.logger.info("LX next-node widget changed the active leaf")
-                return Self.widgetControlReply(
-                    ok: true, previousNode: change.previousNode, selectedNode: change.selectedNode
-                )
-            } catch {
-                Self.logger.error("LX next-node widget command failed: \(error.localizedDescription)")
-                return Self.widgetControlReply(ok: false, error: error.localizedDescription)
-            }
-        }
-        let request = try? PropertyListDecoder().decode(VPNReloadIPC.Request.self, from: messageData)
-        if let request { DiagnosticsLog.record("tunnel.reload.request", operation: request.id.uuidString) }
-        do {
-            let options = try ExtensionStartOptions.decode(request?.payload ?? messageData)
+        }, apply: { [self] options, request in
             try await serviceQueue.perform { [self] in
                 try applyConfiguration(options, request: request)
             }
-            guard let request else { return nil }
-            DiagnosticsLog.record("tunnel.reload.applied", result: .pass, operation: request.id.uuidString)
-            return try JSONEncoder().encode(VPNReloadIPC.Reply(id: request.id, error: nil))
-        } catch {
-            guard let request else { return error.localizedDescription.data(using: .utf8) }
-            DiagnosticsLog.record("tunnel.reload.failed", result: .fail, operation: request.id.uuidString,
-                                  errorDomain: (error as NSError).domain, errorCode: (error as NSError).code)
-            return try? JSONEncoder().encode(VPNReloadIPC.Reply(id: request.id, error: error.localizedDescription))
-        }
+        })
     }
 
     private func applyConfiguration(_ options: [String: NSObject], request: VPNReloadIPC.Request?) throws {
@@ -780,5 +733,83 @@ open class ExtensionProvider: NEPacketTunnelProvider {
 
     override open func wake() {
         serviceQueue.sync { commandServer?.wake() }
+    }
+}
+
+/// Protocol and callback dispatch independent of Apple's extension-process
+/// construction. The provider supplies serialized live operations; unit tests
+/// supply deterministic operations and exercise the exact same routing.
+enum VPNProviderMessageRouter {
+    private static let logger = Logger(category: "ExtensionProvider")
+
+    static func respond(to data: Data, completion: (@Sendable (Data?) -> Void)?,
+                        handler: @escaping (Data) async -> Data?) {
+        Task {
+            let answer = await handler(data)
+            completion?(answer)
+        }
+    }
+
+    private static func widgetControlReply(
+        ok: Bool, error: String? = nil, previousNode: String? = nil, selectedNode: String? = nil
+    ) -> Data {
+        var payload: [String: Any] = [
+            "ok": ok,
+            "error": error ?? "",
+        ]
+        if let previousNode { payload["previousNode"] = previousNode }
+        if let selectedNode { payload["selectedNode"] = selectedNode }
+        return (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+    }
+
+    static func handle(_ messageData: Data,
+                       readReceipt: (UUID) async -> VPNStartReceipt,
+                       changeNode: () async throws -> (previousNode: String, selectedNode: String),
+                       apply: ([String: NSObject], VPNReloadIPC.Request?) async throws -> Void) async -> Data? {
+        #if os(iOS)
+        let prefix = VPNStartReceipt.prefix
+        if messageData.count == prefix.utf8.count + 36,
+           let message = String(data: messageData, encoding: .utf8), message.hasPrefix(prefix),
+           let id = UUID(uuidString: String(message.dropFirst(prefix.count))) {
+            DiagnosticsLog.record("tunnel.receipt.request", operation: id.uuidString)
+            let receipt = await readReceipt(id)
+            let attempt = receipt.attempt
+            let reply = try? JSONEncoder().encode(receipt)
+            DiagnosticsLog.record("tunnel.receipt.reply", result: reply == nil ? .fail : .pass,
+                                  operation: id.uuidString, attempt: attempt, details: "bytes=\(reply?.count ?? 0)")
+            return reply
+        }
+        #endif
+        // The control command must be recognized BEFORE the legacy settings
+        // decoder. Otherwise a widget tap would trigger reloadService().
+        if let request = try? JSONDecoder().decode(LXWidgetControlRequest.self, from: messageData) {
+            guard request.version == 1, request.lxControl == "changeNode" else {
+                return Self.widgetControlReply(ok: false, error: "Неизвестная команда LX")
+            }
+            do {
+                let change = try await changeNode()
+                logger.info("LX next-node widget changed the active leaf")
+                return Self.widgetControlReply(
+                    ok: true, previousNode: change.previousNode, selectedNode: change.selectedNode
+                )
+            } catch {
+                logger.error("LX next-node widget command failed: \(error.localizedDescription)")
+                return Self.widgetControlReply(ok: false, error: error.localizedDescription)
+            }
+        }
+        let request = try? PropertyListDecoder().decode(VPNReloadIPC.Request.self, from: messageData)
+        if let request { DiagnosticsLog.record("tunnel.reload.request", operation: request.id.uuidString) }
+        do {
+            let options = try ExtensionStartOptions.decode(request?.payload ?? messageData)
+            try await apply(options, request)
+            guard let request else { return nil }
+            DiagnosticsLog.record("tunnel.reload.applied", result: .pass, operation: request.id.uuidString)
+            return try JSONEncoder().encode(VPNReloadIPC.Reply(id: request.id, error: nil))
+        } catch {
+            guard let request else { return error.localizedDescription.data(using: .utf8) }
+            DiagnosticsLog.record("tunnel.reload.failed", result: .fail, operation: request.id.uuidString,
+                                  errorDomain: (error as NSError).domain, errorCode: (error as NSError).code)
+            return try? JSONEncoder().encode(VPNReloadIPC.Reply(id: request.id, error: error.localizedDescription))
+        }
     }
 }
