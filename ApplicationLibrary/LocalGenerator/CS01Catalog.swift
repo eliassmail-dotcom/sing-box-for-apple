@@ -205,6 +205,9 @@ struct CS01Connection: Codable, Identifiable, Hashable {
     var missingSince: Date?
     var manual = CS01Override()
     var document: CS01TechnicalDocument? = nil
+    var previousFingerprints: [String]? = nil
+    var lastModifiedAt: Date? = nil
+    var lastReappearedAt: Date? = nil
 }
 struct CS01LogicalNode: Codable, Identifiable, Hashable {
     var id: UUID
@@ -235,6 +238,7 @@ struct CS01Record: Codable, Identifiable, Hashable {
     // Connection. Preserve their inherited policy without overwriting the
     // child's explicit value or granting it to unrelated occurrences.
     var legacyInherited: CS01Override? = nil
+    var legacyLogicalID: UUID? = nil
 }
 
 // Counts always use Connection (technical fingerprint) as the unit, while
@@ -565,6 +569,7 @@ struct CS01Store: Codable {
     private mutating func seedLegacyConnections(at date: Date) {
         guard connections == nil else { return }
         var values: [CS01Connection] = []
+        let legacyGroups = Dictionary(grouping:records,by:\.logicalID)
         let groups = Dictionary(grouping:records.indices,by:{ records[$0].fingerprint })
         for (fingerprint,indices) in groups.sorted(by:{$0.key<$1.key}) {
             let representative = indices.first { records[$0].missingSince == nil && records[$0].lastSnapshot?.profileTechnical != true }
@@ -572,28 +577,55 @@ struct CS01Store: Codable {
             let record = records[representative]
             let first = indices.map { records[$0].firstSeenAt }.min() ?? date
             let last = indices.map { records[$0].lastSeenAt }.max() ?? date
-            var connection = CS01Connection(fingerprint:fingerprint,logicalID:record.logicalID,canonicalName:record.lastSnapshot?.userFacingName ?? record.name,firstSeenAt:first,lastSeenAt:last)
+            let previousIDs = Set(indices.map{records[$0].logicalID})
+            let policies = Set(previousIDs.map{groupManual($0)})
+            // A conflicting inherited policy must not expand its scope during
+            // migration. Keep each old UUID and old child value, and use a
+            // neutral parent for the merged resource until the user resolves it.
+            let logical = policies.count > 1 ? UUID() : record.logicalID
+            var connection = CS01Connection(fingerprint:fingerprint,logicalID:logical,canonicalName:record.lastSnapshot?.userFacingName ?? record.name,firstSeenAt:first,lastSeenAt:last)
             if indices.allSatisfy({ records[$0].missingSince != nil }) {
                 connection.missingSince = indices.compactMap { records[$0].missingSince }.min()
             }
-            for i in indices { records[i].connectionID = connection.id }
+            for i in indices {
+                let old = records[i].logicalID
+                if old != logical {
+                    records[i].legacyLogicalID = old
+                    let inherited = groupManual(old)
+                    if policies.count > 1 && !inherited.isEmpty { records[i].legacyInherited = inherited }
+                    records[i].logicalID = logical
+                }
+                records[i].connectionID = connection.id
+            }
+            if policies.count > 1 {
+                identityDiagnostics?.append("Конфликт прежних логических групп: " + connection.canonicalName + ". Назначения сохранены на вхождениях.")
+            }
             values.append(connection)
         }
         connections = values
+        // Even groups that lose every current member during safe migration
+        // retain their old UUID, policy and history as archived logical nodes.
+        logicalNodes = legacyGroups.map { id,children in
+            let linked = values.filter{$0.logicalID == id}
+            return CS01LogicalNode(id:id,connectionIDs:linked.map(\.id),firstSeenAt:children.map(\.firstSeenAt).min() ?? date,lastSeenAt:children.map(\.lastSeenAt).max() ?? date,missingSince:linked.contains(where:{$0.missingSince == nil}) ? nil : date)
+        }
     }
+
     private mutating func reconcileConnections(at date: Date,oldRecords:[UUID:CS01Record]) {
         var stored = connections ?? []
+        let established = Set(stored.map(\.id))
         var used = Set<UUID>()
         let active = records.indices.filter { records[$0].missingSince == nil }
-        let groups = Dictionary(grouping: active, by: { records[$0].fingerprint })
-        for (fingerprint,indices) in groups.sorted(by: { $0.key < $1.key }) {
+        let groups = Dictionary(grouping:active,by:{records[$0].fingerprint})
+        var assignments:[String:UUID] = [:], family:[UUID:String] = [:]
+        for (fingerprint,indices) in groups.sorted(by:{$0.key<$1.key}) {
             let ordinary = indices.filter { records[$0].lastSnapshot?.profileTechnical != true }
             let representative = (ordinary.isEmpty ? indices : ordinary)[0]
             let row = records[representative].lastSnapshot
             let name = row?.connectionName ?? row?.userFacingName ?? records[representative].name
             let exact = stored.indices.filter { stored[$0].fingerprint == fingerprint && !used.contains(stored[$0].id) }
-            // A migrated occurrence carries its old connection link only
-            // after unique provider/technical matching in reconcile().
+            // Only a uniquely reconciled old Occurrence can carry a changed
+            // Connection. Never choose an arbitrary side of a split.
             let prior = Set(indices.compactMap { records[$0].connectionID })
             let carried = stored.indices.filter { i in
                 let item = stored[i]
@@ -601,45 +633,69 @@ struct CS01Store: Codable {
                     groups.values.filter { group in group.contains { records[$0].connectionID == item.id } }.count == 1
             }
             let chosen = exact.count == 1 ? exact.first : carried.count == 1 && prior.count == 1 ? carried.first : nil
-            let id: UUID
+            let id:UUID
             if let i = chosen {
+                if stored[i].fingerprint != fingerprint {
+                    var history = stored[i].previousFingerprints ?? []
+                    if !history.contains(stored[i].fingerprint) { history.append(stored[i].fingerprint) }
+                    stored[i].previousFingerprints = history
+                    stored[i].lastModifiedAt = date
+                }
+                if stored[i].missingSince != nil { stored[i].lastReappearedAt = date }
                 stored[i].fingerprint = fingerprint
                 stored[i].canonicalName = name
                 stored[i].lastSeenAt = max(stored[i].lastSeenAt,date)
                 stored[i].missingSince = nil
-                // Keep established LogicalNode UUID unless an existing
-                // provider family has already been confirmed by reconciliation.
                 id = stored[i].id
             } else {
-                let first = indices.map { records[$0].firstSeenAt }.min() ?? date
-                let item = CS01Connection(fingerprint:fingerprint,logicalID:records[representative].logicalID,canonicalName:name,firstSeenAt:first,lastSeenAt:date)
+                if !prior.isEmpty { identityDiagnostics?.append("Неоднозначная смена параметров подключения: " + name) }
+                let item = CS01Connection(fingerprint:fingerprint,logicalID:records[representative].logicalID,canonicalName:name,firstSeenAt:indices.map{records[$0].firstSeenAt}.min() ?? date,lastSeenAt:date)
                 stored.append(item)
                 id = item.id
             }
-            let logical = stored.first { $0.id == id }!.logicalID
+            assignments[fingerprint] = id
+            if row?.logicalRelation == "provider", let profile = records[representative].providerProfileID {
+                family[id] = "provider:" + profile.uuidString
+            } else if let key = row?.logicalIdentity { family[id] = key }
+            used.insert(id)
+        }
+        // New variants may join exactly one established family. A family
+        // conflict cannot move policy from one established group to another.
+        var index = logicalIndex ?? [:]
+        for (key,ids) in Dictionary(grouping:family.keys,by:{family[$0]!}) {
+            let members = stored.indices.filter { ids.contains(stored[$0].id) }
+            let oldGroups = Set(members.filter{established.contains(stored[$0].id)}.map{stored[$0].logicalID})
+            if oldGroups.count > 1 {
+                identityDiagnostics?.append("Неоднозначный логический узел: " + (members.first.map{stored[$0].canonicalName} ?? ""))
+                for i in members where !established.contains(stored[i].id) { stored[i].logicalID = UUID() }
+                continue
+            }
+            let logical = oldGroups.first ?? index[key] ?? members.first.map { stored[$0].logicalID } ?? UUID()
+            index[key] = logical
+            for i in members where !established.contains(stored[i].id) { stored[i].logicalID = logical }
+        }
+        logicalIndex = index
+        for (fingerprint,indices) in groups {
+            guard let id = assignments[fingerprint], let connection = stored.first(where:{$0.id==id}) else { continue }
             for i in indices {
                 let previous = oldRecords[records[i].id]?.logicalID
-                // Preserve the old child's explicit values even if a previous
-                // inferred group had a hard veto. The migrated inheritance
-                // stays on that occurrence, not the entire connection.
-                if let previous, previous != logical, records[i].legacyInherited == nil {
+                if let previous, previous != connection.logicalID, records[i].legacyInherited == nil {
                     let inherited = groupManual(previous)
                     if !inherited.isEmpty {
+                        records[i].legacyLogicalID = previous
                         records[i].legacyInherited = inherited
                         identityDiagnostics?.append("Сохранены прежние назначения вхождения: " + records[i].name)
                     }
                 }
-                records[i].logicalID = logical
+                records[i].logicalID = connection.logicalID
                 records[i].connectionID = id
             }
-            used.insert(id)
         }
         for i in stored.indices where !used.contains(stored[i].id) && stored[i].missingSince == nil { stored[i].missingSince = date }
         connections = stored
-        // LogicalNode is a persistent object, with a stable UUID inherited
-        // from CS-01.1, rather than a transient view of ProviderProfile.
         var logical = logicalNodes ?? []
-        for (id,children) in Dictionary(grouping:stored,by:\.logicalID) {
+        let childrenByGroup = Dictionary(grouping:stored,by:\.logicalID)
+        for (id,children) in childrenByGroup {
             let activeChildren = children.filter { $0.missingSince == nil }
             let memberIDs = children.map(\.id).sorted { $0.uuidString < $1.uuidString }
             if let i = logical.firstIndex(where:{$0.id==id}) {
@@ -649,6 +705,10 @@ struct CS01Store: Codable {
             } else {
                 logical.append(CS01LogicalNode(id:id,connectionIDs:memberIDs,firstSeenAt:children.map(\.firstSeenAt).min() ?? date,lastSeenAt:children.map(\.lastSeenAt).max() ?? date,missingSince:activeChildren.isEmpty ? date : nil))
             }
+        }
+        for i in logical.indices where childrenByGroup[logical[i].id] == nil {
+            logical[i].connectionIDs = []
+            if logical[i].missingSince == nil { logical[i].missingSince = date }
         }
         logicalNodes = logical
     }
