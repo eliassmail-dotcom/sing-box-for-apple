@@ -332,57 +332,103 @@ struct CS01Store: Codable {
     // Exact keys are accepted only where composition agrees. A changed
     // profile with a unique provider ID or a unique member set may retain
     // its identity across a rename. Ambiguous candidates are kept archived.
-    mutating func reconcileProfiles(_ profiles: [CS01ProviderProfile], sameSnapshot: Bool, at date: Date) -> [String: UUID] {
-        var stored = providerProfiles ?? []
-        var mapped: [String: UUID] = [:]
-        var used = Set<UUID>()
-        func unique(_ indices: [Int], _ incoming: Int) -> Int? {
-            indices.count == 1 && incoming == 1 ? indices.first : nil
+    private static func profileTemplate(_ title:String,kind:String) -> String {
+        let normalized = kind == "information"
+            ? title.replacingOccurrences(of:#"\d+(?:[.,]\d+)?\s*(?:[KMGT]i?B|[КМГТ]Б|байт(?:а|ов)?|%)"#,with:"<quota>",options:[.regularExpression,.caseInsensitive])
+            : title
+        return snapshotDigest(normalized.trimmingCharacters(in:.whitespacesAndNewlines).lowercased(with:Locale(identifier:"ru_RU")))
+    }
+    private static func profileKind(_ title:String,rows:[CS01Row]) -> String {
+        if rows.contains(where:{ !$0.fallbackRole.isEmpty }) { return "fallback" }
+        if !rows.contains(where:{$0.profileTechnical == true}) { return "ordinary" }
+        let lower = title.lowercased()
+        if lower.contains("осталось трафика") || lower.contains("remaining traffic") { return "information" }
+        if lower.contains("белые списки ниже") || lower.contains("white list") && lower.contains("below") { return "separator" }
+        if lower.contains("авто выбор") || lower.contains("auto select") || lower.contains("auto choose") { return "automatic" }
+        return "technical"
+    }
+    // B77 did not persist profile UUIDs. Seed only evidence available in its
+    // passports; archived occurrences with unknown profile metadata remain
+    // historical and are never fabricated as a provider profile.
+    private mutating func seedLegacyProfiles() {
+        guard providerProfiles == nil else { return }
+        var values:[CS01StoredProfile] = []
+        let groups = Dictionary(grouping:records.indices.filter { records[$0].lastSnapshot?.profileID != nil },by:{records[$0].lastSnapshot!.profileID!})
+        for (key,indices) in groups.sorted(by:{$0.key<$1.key}) {
+            let current = indices.filter { records[$0].missingSince == nil }
+            let last = indices.map { records[$0].lastSeenAt }.max() ?? .distantPast
+            let selected = current.isEmpty ? indices.filter { records[$0].lastSeenAt == last } : current
+            let rows = selected.compactMap { records[$0].lastSnapshot }
+            guard let first = rows.first else { continue }
+            let object = (try? JSONSerialization.jsonObject(with:Data(first.sourceJSON.utf8))) as? [String:Any]
+            let meta = object?["providerProfile"] as? [String:Any]
+            let title = first.providerProfileName ?? (meta?["remarks"] as? String) ?? first.userFacingName
+            let kind = Self.profileKind(title,rows:rows)
+            let keys = rows.map { $0.fingerprint + ":" + $0.fallbackRole }
+            let pairs = rows.map { [$0.fingerprint,$0.fallbackRole] }.sorted {
+                $0[0] == $1[0] ? $0[1] < $1[1] : $0[0] < $1[0]
+            }
+            let signature = (try? JSONSerialization.data(withJSONObject:pairs)).map {
+                SHA256.hash(data:$0).map { String(format:"%02x",$0) }.joined()
+            }
+            let provider = rows.count == 1 ? first.providerIdentity : nil
+            var item = CS01StoredProfile(matchKey:key,providerIdentity:provider,kind:kind,title:title,titleTemplate:Self.profileTemplate(title,kind:kind),memberSignature:signature,memberKeys:keys,firstSeenAt:indices.map{records[$0].firstSeenAt}.min() ?? last,lastSeenAt:last)
+            if current.isEmpty { item.missingSince = indices.compactMap{records[$0].missingSince}.min() }
+            for i in indices { records[i].providerProfileID = item.id }
+            values.append(item)
         }
+        providerProfiles = values
+    }
+
+    // Staged mutual-unique matching. Match high-confidence unchanged
+    // descriptors first, then use the remaining unmatched candidates.
+    // No sequence number or iteration order resolves an ambiguous match.
+    mutating func reconcileProfiles(_ profiles: [CS01ProviderProfile], sameSnapshot: Bool, at date: Date) -> [String: UUID] {
+        seedLegacyProfiles()
+        var stored = providerProfiles ?? []
         let old = stored
-        for profile in profiles {
-            let possible = stored.indices.filter { !used.contains(stored[$0].id) }
-            let stable = possible.filter { i in
-                profile.providerIdentity != nil && stored[i].providerIdentity == profile.providerIdentity && stored[i].kind == profile.kind
+        var assignments:[Int:Int] = [:]
+        var claimed = Set<Int>()
+        func stage(_ predicate:(CS01ProviderProfile,CS01StoredProfile)->Bool) {
+            var forward:[Int:[Int]] = [:], reverse:[Int:[Int]] = [:]
+            for i in profiles.indices where assignments[i] == nil {
+                for j in old.indices where !claimed.contains(j) && predicate(profiles[i],old[j]) {
+                    forward[i,default:[]].append(j)
+                    reverse[j,default:[]].append(i)
+                }
             }
-            let sameProvider = profiles.filter { $0.providerIdentity != nil && $0.providerIdentity == profile.providerIdentity && $0.kind == profile.kind }.count
-            let exact = possible.filter { i in
-                let previous = stored[i]
-                return previous.kind == profile.kind && previous.memberSignature == profile.memberSignature &&
-                    previous.titleTemplate == profile.titleTemplate
+            for (i,options) in forward where options.count == 1 {
+                let j = options[0]
+                if reverse[j]?.count == 1 { assignments[i] = j; claimed.insert(j) }
             }
-            let exactIncoming = profiles.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature && $0.titleTemplate == profile.titleTemplate }.count
-            let exactOld = old.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature && $0.titleTemplate == profile.titleTemplate }.count
-            let unchanged = sameSnapshot ? possible.filter { stored[$0].matchKey == profile.id && stored[$0].memberSignature == profile.memberSignature } : []
-            let composition = possible.filter { i in
-                profile.memberSignature != nil && stored[i].kind == profile.kind && stored[i].memberSignature == profile.memberSignature
-            }
-            let sameComposition = profiles.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature }.count
-            let template = possible.filter { i in
-                profile.titleTemplate != nil && stored[i].kind == profile.kind && stored[i].titleTemplate == profile.titleTemplate &&
-                    !Set(stored[i].memberKeys ?? []).isDisjoint(with:Set(profile.memberKeys ?? []))
-            }
-            let sameTemplate = profiles.filter { $0.kind == profile.kind && $0.titleTemplate == profile.titleTemplate }.count
-            let stableOld = old.filter { $0.providerIdentity != nil && $0.providerIdentity == profile.providerIdentity && $0.kind == profile.kind }.count
-            let compositionOld = old.filter { $0.kind == profile.kind && $0.memberSignature == profile.memberSignature }.count
-            let templateOld = old.filter { $0.kind == profile.kind && $0.titleTemplate == profile.titleTemplate }.count
-            let chosen = unique(unchanged,1) ?? (stableOld == 1 ? unique(stable,sameProvider) : nil)
-                ?? (exactOld == 1 ? unique(exact,exactIncoming) : nil)
-                ?? (compositionOld == 1 ? unique(composition,sameComposition) : nil)
-                ?? (templateOld == 1 ? unique(template,sameTemplate) : nil)
-            if let i = chosen {
-                stored[i].matchKey = profile.id
-                stored[i].providerIdentity = profile.providerIdentity
-                stored[i].title = profile.title
-                stored[i].titleTemplate = profile.titleTemplate
-                stored[i].memberSignature = profile.memberSignature
-                stored[i].memberKeys = profile.memberKeys
-                stored[i].lastSeenAt = max(stored[i].lastSeenAt,date)
-                stored[i].missingSince = nil
-                mapped[profile.id] = stored[i].id
-                used.insert(stored[i].id)
+        }
+        if sameSnapshot { stage { $0.id == $1.matchKey && $0.memberSignature == $1.memberSignature && $0.kind == $1.kind } }
+        stage { incoming,previous in
+            guard let id = incoming.providerIdentity, previous.providerIdentity == id, previous.kind == incoming.kind else { return false }
+            return profiles.filter { $0.providerIdentity == id }.count == 1 && old.filter { $0.providerIdentity == id }.count == 1
+        }
+        stage { $0.kind == $1.kind && $0.memberSignature != nil && $0.memberSignature == $1.memberSignature && $0.titleTemplate == $1.titleTemplate }
+        stage { $0.kind == $1.kind && $0.memberSignature != nil && $0.memberSignature == $1.memberSignature }
+        stage { $0.kind == $1.kind && $0.titleTemplate != nil && $0.titleTemplate == $1.titleTemplate && !Set($0.memberKeys ?? []).isDisjoint(with:Set($1.memberKeys ?? [])) }
+        var mapped:[String:UUID] = [:]
+        var used = Set<UUID>()
+        for i in profiles.indices {
+            let profile = profiles[i]
+            if let j = assignments[i] {
+                stored[j].matchKey = profile.id
+                stored[j].providerIdentity = profile.providerIdentity
+                stored[j].title = profile.title
+                stored[j].titleTemplate = profile.titleTemplate
+                stored[j].memberSignature = profile.memberSignature
+                stored[j].memberKeys = profile.memberKeys
+                stored[j].lastSeenAt = max(stored[j].lastSeenAt,date)
+                stored[j].missingSince = nil
+                mapped[profile.id] = stored[j].id
+                used.insert(stored[j].id)
             } else {
-                if !stable.isEmpty || !composition.isEmpty || !template.isEmpty {
+                if old.contains(where:{ previous in
+                    previous.kind == profile.kind && (previous.titleTemplate == profile.titleTemplate || !Set(previous.memberKeys ?? []).isDisjoint(with:Set(profile.memberKeys ?? [])))
+                }) {
                     identityDiagnostics?.append("Неоднозначный профиль: " + profile.title)
                 }
                 let item = CS01StoredProfile(matchKey:profile.id,providerIdentity:profile.providerIdentity,kind:profile.kind,title:profile.title,titleTemplate:profile.titleTemplate,memberSignature:profile.memberSignature,memberKeys:profile.memberKeys,firstSeenAt:date,lastSeenAt:date)
