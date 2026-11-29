@@ -930,7 +930,8 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
     const normalized = source.type === 'vless'
       ? cleanVlessNode(source, index + 1, extended)
       : cleanArchiveTrojanNode(source, index + 1);
-    const record={...meta,node:normalized||source,legacy:false,profileTitle,providerID,profileMeta,profileIndex};
+    const record={...meta,node:normalized||source,legacy:false,profileTitle,providerID,profileMeta,profileIndex,
+      ...(pair?{logicalName:pair.title,fallbackRole:pairRole,pairRef:pair}: {})};
     if(catalog) catalog.push(record);
     if (!normalized) continue;
     // Fingerprint includes normalized transport, TLS/REALITY, SNI,
@@ -1136,7 +1137,10 @@ function csProviderID(obj){
   for(const k of CS_PROVIDER_ID_KEYS){const value=obj[k];if((typeof value==='string'&&value.trim())||typeof value==='number')return sha256(k+':'+String(value));}
   return null;
 }
-function csFingerprint(record) {
+// Canonical technical source retains unknown fields and nested array order.
+// Only provider presentation/identity fields are removed; Xray routing/DNS
+// are profile-level metadata and never enter this outbound document.
+function csCanonicalSource(record) {
   const raw=record.raw||record.normalized||record.node||{};
   let identity;
   if(typeof raw.uri==='string'){
@@ -1145,12 +1149,13 @@ function csFingerprint(record) {
     identity=structuredClone(raw);
     for(const key of ['tag','name','remarks','displayName','display_name',...CS_PROVIDER_ID_KEYS])delete identity[key];
   }
-  return sha256(JSON.stringify(canonicalize(identity)));
+  return canonicalize(identity);
 }
+function csFingerprint(record) { return sha256(JSON.stringify(csCanonicalSource(record))); }
 function csLogicalFamily(r){
   const n=r.normalized||r.node;
   if(!n||!n.server||!(n.uuid||n.password))return null;
-  return sha256(JSON.stringify(['family',n.type,n.server,n.uuid||n.password,String(n.tag||r.sourceTag||'').replace(/ #\d+$/,'').toLocaleLowerCase('ru-RU')]));
+  return sha256(JSON.stringify(['family',n.type,n.server,n.uuid||n.password,String(r.displayName||n.tag||r.sourceTag||'').toLocaleLowerCase('ru-RU')]));
 }
 function csCountry(r) {
   for(const source of [r.raw,r.profileMeta])if(source&&typeof source==='object'){
@@ -1199,7 +1204,7 @@ function csSourceSnapshot(raw,options){
   // Presentation-only provider profile projection. All original occurrences
   // remain in records and the legacy generator receives the identical input.
   let docs=[]; try { const value=JSON.parse(raw); docs=Array.isArray(value)?value:[value]; } catch (_) {}
-  const profiles=[];
+  const profiles=[], profileDocuments={};
   const profileSequences=new Map();
   // These are match descriptors, not persistent IDs. Swift owns UUIDs.
   const profileTemplate=(title,kind)=>kind==='information'
@@ -1233,12 +1238,14 @@ function csSourceSnapshot(raw,options){
     const seq=(profileSequences.get(stable)||0)+1;profileSequences.set(stable,seq);
     const profileID=stable+':'+seq;
     projectProfile(profileID,title,kind,members,csProviderID(doc));
+    profileDocuments[profileID]=JSON.stringify(doc);
   }
   // Flat sing-box and URI subscriptions also have a source profile per leaf.
   // Do not alter their original parser order or executable tags.
   for(const r of records.filter(r=>!r.profileID)){
     const n=r.normalized||r.node||{},title=String(r.displayName||n.tag||r.sourceTag||'Unknown');
     projectProfile('leaf:'+r.id,title,'ordinary',[r],r.providerID||csProviderID(r.raw));
+    profileDocuments['leaf:'+r.id]=JSON.stringify(r.raw||n);
   }
   const connectionNames=new Map();
   for(const r of [...records.filter(r=>!r.profileTechnical),...records.filter(r=>r.profileTechnical)]){
@@ -1246,7 +1253,7 @@ function csSourceSnapshot(raw,options){
     if(!connectionNames.has(r.fingerprint))connectionNames.set(r.fingerprint,name);
   }
   for(const r of records)r.connectionName=connectionNames.get(r.fingerprint);
-  return {records,pairs,legacy,byNode,profiles};
+  return {records,pairs,legacy,byNode,profiles,profileDocuments};
 }
 function csProcess(snapshot,env,options,policy={}) {
   const {records,pairs,legacy,byNode,profiles}=snapshot;
@@ -1332,7 +1339,7 @@ function csProcess(snapshot,env,options,policy={}) {
   return {active,rows,profiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
 }
 function csRedactLabel(s){return csRedact(s)}
-function csPrepare(raw,env,options,policy={}) {
+function csPrepare(raw,env,options,policy={},captureDocuments=false) {
   const snapshot=csSourceSnapshot(raw,options);
   const processed=csProcess(snapshot,env,options,policy);
   // Preserve the legacy tag-based edge cases when no effective system assignment
@@ -1341,6 +1348,18 @@ function csPrepare(raw,env,options,policy={}) {
     const baseline=csProcess(snapshot,env,options,{});
     const equal=(a,b)=>a.length===b.length&&a.every((n,i)=>n===b[i]);
     if(equal(processed.accepted,baseline.accepted)&&equal(processed.bridge,baseline.bridge)&&processed.accepted.every(n=>{const a=processed.decisions.get(n),b=baseline.decisions.get(n);return a.white===b.white&&a.russia===b.russia&&a.gemini===b.gemini;}))processed.active=false;
+  }
+  if(captureDocuments){
+    const documents={};
+    for(const r of [...snapshot.records.filter(r=>!r.profileTechnical),...snapshot.records.filter(r=>r.profileTechnical)]){
+      if(Object.hasOwn(documents,r.fingerprint))continue;
+      documents[r.fingerprint]={
+        sourceJSON:JSON.stringify(r.raw||r.normalized||r.node||{}),
+        canonicalJSON:JSON.stringify(csCanonicalSource(r)),
+        normalizedJSON:r.normalized?JSON.stringify(r.normalized):null
+      };
+    }
+    processed.privateDocuments={connections:documents,profiles:snapshot.profileDocuments};
   }
   return processed;
 }
@@ -3191,10 +3210,10 @@ globalThis.__localYcGenerator=function(payload){
   const input=JSON.parse(payload), env=input.env||{}, query=input.query||{};
   const parsed=optionsFor(query);
   if(parsed.status!==200)return JSON.stringify({ok:false,error:parsed.value.error});
-  const studio=csPrepare(input.raw,env,parsed.value,input.policy||{});
+  const studio=csPrepare(input.raw,env,parsed.value,input.policy||{},input.captureDocuments===true);
   let nodes=studio.legacy;
   if(input.mode!=='preview'&&input.mode!=='inspect'&&!nodes.some(n=>n.server!=='0.0.0.0'))return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'});
-  if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,profiles:studio.profiles,sourceNodeCount:studio.rows.length});
+  if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,profiles:studio.profiles,sourceNodeCount:studio.rows.length,privateDocuments:studio.privateDocuments});
   // Build once, then derive inclusion and effective passports from that exact graph.
   // A policy-only preview never reaches this block.
   try{
