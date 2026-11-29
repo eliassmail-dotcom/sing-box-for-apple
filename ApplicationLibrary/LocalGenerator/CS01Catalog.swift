@@ -148,9 +148,10 @@ struct CS01GraphEvidence: Codable {
     static func signature(raw: String, env: [String:String], query: [String:String], policy: CS01Policy, compilerDigest: String? = nil) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
+        let compiler = try compilerDigest ?? CS01Store.snapshotDigest(LocalGeneratorBundle.javascript())
         let data = try JSONSerialization.data(withJSONObject: [
             "source":raw, "env":env, "query":query,
-            "compiler":try compilerDigest ?? CS01Store.snapshotDigest(LocalGeneratorBundle.javascript()),
+            "compiler":compiler,
             "applicationBuild":Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "",
             "policy":try JSONSerialization.jsonObject(with:encoder.encode(policy))
         ],options:[.sortedKeys])
@@ -469,8 +470,7 @@ struct CS01Store: Codable {
             var candidates = available.filter {
                 let previous = records[$0]
                 return previous.sourceKey == row.id && previous.fingerprint == row.fingerprint &&
-                    (sameSnapshot || previous.providerProfileID == nil || profile == nil || previous.providerProfileID == profile ||
-                     (currentCounts[row.fingerprint]?.count == 1 && previousCounts[row.fingerprint]?.count == 1)) &&
+                    (sameSnapshot || previous.providerProfileID == nil || profile == nil || previous.providerProfileID == profile) &&
                     previous.lastSnapshot?.fallbackRole == row.fallbackRole
             }
             if candidates.isEmpty, let profile {
@@ -490,7 +490,11 @@ struct CS01Store: Codable {
             }
             if candidates.isEmpty, currentCounts[row.fingerprint]?.count == 1,
                previousCounts[row.fingerprint]?.count == 1 {
-                candidates = records.indices.filter { records[$0].fingerprint == row.fingerprint && !used.contains(records[$0].id) }
+                candidates = available.filter { i in
+                    let previous = records[i]
+                    return previous.fingerprint == row.fingerprint && previous.lastSnapshot?.fallbackRole == row.fallbackRole &&
+                        (profile == nil || previous.providerProfileID == nil || previous.providerProfileID == profile)
+                }
             }
             if candidates.isEmpty, let provider = row.providerIdentity, currentProvider[provider]?.count == 1, previousProvider[provider]?.count == 1 {
                 candidates = records.indices.filter { records[$0].providerIdentity == provider && !used.contains(records[$0].id) && records[$0].lastSnapshot?.fallbackRole == row.fallbackRole }
