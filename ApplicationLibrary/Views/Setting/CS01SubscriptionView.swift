@@ -45,6 +45,13 @@ final class CS01Session: ObservableObject {
     private var env: [String: String] = [:]
     private var query: [String: String] = [:]
 
+    func clearDeletedSource() {
+        guard !busy else { return }
+        store = CS01Store(); rows = []; profiles = []; raw = ""; key = ""
+        ready = false; changes = nil; coreValidated = nil; graphDate = nil
+        generationError = nil; message = nil
+    }
+
     func load(sourceID: UUID, url: String, pasted: String, variables: [String: String], query: [String: String], refresh: Bool) async {
         guard !busy else { return }
         busy = true
@@ -225,6 +232,8 @@ struct CS01WorkspaceView: View {
     #endif
     @State private var editing = false
     @State private var confirmReset = false
+    @State private var deletingSource: CS01SourceDescriptor?
+    @State private var confirmDelete = false
     @State private var error: String?
     private var configured: Bool {
         guard let settings else { return false }
@@ -257,6 +266,11 @@ struct CS01WorkspaceView: View {
                                 }
                             }
                             Button("Восстановить встроенную политику", role: .destructive) { confirmReset = true }
+                            Button(role: .destructive) {
+                                requestDeletion(settings.active)
+                            } label: {
+                                Label("Удалить подписку", systemImage: "trash")
+                            }.disabled(!configured && session.store.records.isEmpty)
                         } label: { Image(systemName: "ellipsis.circle") }.disabled(session.busy)
                     }
                     CS01Counts(rows: session.uniqueRows, allowedCount: session.uniqueCount(where: { $0.allowed }))
@@ -295,6 +309,18 @@ struct CS01WorkspaceView: View {
                                     }
                                 }
                             }.disabled(session.busy)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    requestDeletion(other)
+                                } label: { Label("Удалить", systemImage: "trash") }
+                                    .disabled(session.busy)
+                            }
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    requestDeletion(other)
+                                } label: { Label("Удалить подписку", systemImage: "trash") }
+                                    .disabled(session.busy)
+                            }
                         }
                     }
                 }
@@ -327,6 +353,37 @@ struct CS01WorkspaceView: View {
                 var candidate = session.store; candidate.reset()
                 Task { _ = await session.apply(candidate) }
             }
+        }
+        .alert("Удалить подписку?", isPresented: $confirmDelete, presenting: deletingSource) { source in
+            Button("Удалить", role: .destructive) { deleteSource(source.id) }
+            Button("Отмена", role: .cancel) { deletingSource = nil }
+        } message: { source in
+            Text("«\((try? CS01Store.load(source.id.uuidString).name) ?? "Подписка")»: локальные настройки, архив и сохранённая копия подписки будут удалены. Созданные VPN-профили останутся.")
+        }
+    }
+    private func requestDeletion(_ source: CS01SourceDescriptor) {
+        guard !session.busy else { return }
+        deletingSource = source
+        confirmDelete = true
+    }
+    private func deleteSource(_ id: UUID) {
+        deletingSource = nil
+        guard !session.busy, var next = settings else { return }
+        let wasActive = next.sourceID == id
+        guard let removed = next.removeSource(id) else { return }
+        do {
+            try next.save()
+            settings = next
+            error = nil
+        } catch {
+            self.error = "Не удалось удалить подписку. Настройки не изменены."
+            return
+        }
+        do { try next.purgeRemovedSource(removed) }
+        catch { self.error = "Подписка удалена из списка, но не удалось очистить часть локальных данных." }
+        if wasActive {
+            session.clearDeletedSource()
+            Task { await reload(refresh: false) }
         }
     }
     private func restore() async {
