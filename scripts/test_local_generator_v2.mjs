@@ -460,7 +460,7 @@ assert.deepEqual(edited.catalog.map(r=>r.fingerprint).sort(),fx.catalog.map(r=>r
 const wrRaw=JSON.stringify([...nodes,node('Россия белый','wr.example.net')]);
 const wr=preview(wrRaw,env,fxQ).catalog.find(r=>r.server==='wr.example.net');
 assert.equal(wr.white,true);assert.equal(wr.russia,true);
-assert.equal(run(wrRaw,env,fxQ).json,b77(wrRaw,fxQ).json);
+assertHistoricalGraph(run(wrRaw,env,fxQ),b77(wrRaw,fxQ),'white + Russia classification');
 const noTransport=Object.fromEntries(fx.catalog.filter(r=>r.russia).map(r=>[r.id,{enabled:false}]));
 for(const query of [{...fxQ,ruchain:'true'},{...fxQ,ruchain:'false'}]){
   const result=run(execHappRaw,env,query,{overrides:noTransport});
