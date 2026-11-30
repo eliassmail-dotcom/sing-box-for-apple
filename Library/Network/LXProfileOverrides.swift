@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 public extension Notification.Name {
     static let lxResilienceSettingsChanged = Notification.Name("lxResilienceSettingsChanged")
@@ -237,6 +238,20 @@ public enum LXProfileOverrides {
         )
     }
 
+    // Native LX.40 groups are unambiguous. Historical GUI setting keys
+    // are internal choices; never write them as former core mode names
+    // into an LX.40 profile.
+    static func usesNativeURLTest(_ outbounds: [[String: Any]]) -> Bool {
+        outbounds.contains { ($0["type"] as? String) == "urltest" &&
+            ["fastest", "balancer"].contains($0["mode"] as? String ?? "") }
+    }
+
+    static func isHeldURLTest(_ group: [String: Any]) -> Bool {
+        guard (group["mode"] as? String) == "fastest",
+              let value = group["tolerance"] as? NSNumber else { return false }
+        return CFGetTypeID(value) == CFBooleanGetTypeID() && !value.boolValue
+    }
+
     public static let preferredFallbackTag = "Авто · Умный"
     private static let legacyFallbackTag = "Авто · База → Белые"
     private static let baseTags = ["Авто · Базовая", "Авто"]
@@ -296,7 +311,7 @@ public enum LXProfileOverrides {
                 guard let members = item["outbounds"] as? [String], !members.isEmpty else {
                     throw OverrideError.invalidOption("URLTest-группа \(tag) не содержит узлов")
                 }
-                if providerPairs.contains(tag), item["mode"] as? String == "failover" {
+                if providerPairs.contains(tag), (item["mode"] as? String) == "failover" || isHeldURLTest(item) {
                     // The parent ranks the pair as one candidate. Its own native
                     // failover group, not the Smart RTT ranking, selects the variant.
                     if included.insert(tag).inserted { result.append(tag) }
@@ -438,7 +453,7 @@ public enum LXProfileOverrides {
             "type": "urltest",
             "tag": preferredFallbackTag,
             "outbounds": expectedMembers,
-            "mode": "least_test",
+            "mode": usesNativeURLTest(outbounds) ? "fastest" : "least_test",
             "priority_outbounds": expectedPreferred,
             "interrupt_exist_connections": false,
         ]
@@ -451,7 +466,11 @@ public enum LXProfileOverrides {
         // are merged (up to the core's three-endpoint limit) so neither tier is
         // judged by an endpoint that existed only in the other tier.
         for field in ["interval", "idle_timeout", "tolerance", "tolerance_percent", "min_hold", "passive_guard"] {
-            if let value = baseConfig[field] { fallback[field] = value }
+            if let value = baseConfig[field] {
+                // Priority tiers require numeric fastest, not held fastest.
+                if field == "tolerance", isHeldURLTest(baseConfig) { continue }
+                fallback[field] = value
+            }
         }
         let probeURLs = members.probeURLs
         if probeURLs.count == 1 {
@@ -549,6 +568,7 @@ public enum LXProfileOverrides {
 
         if var outbounds = root["outbounds"] as? [[String: Any]] {
             let providerPairs = GroupPresentationSettings.providerPairTags(inConfigOutbounds: outbounds)
+            let nativePolicy = usesNativeURLTest(outbounds)
             for index in outbounds.indices {
                 guard (outbounds[index]["type"] as? String) == "urltest",
                       let tag = outbounds[index]["tag"] as? String else { continue }
@@ -563,12 +583,12 @@ public enum LXProfileOverrides {
                 var groupChanged = false
                 // The hidden technical pair keeps its ordinary failover algorithm.
                 // Global pool overrides still apply to the parent groups.
-                let preservePair = providerPairs.contains(tag) && (group["mode"] as? String) == "failover"
+                let preservePair = providerPairs.contains(tag) && ((group["mode"] as? String) == "failover" || isHeldURLTest(group))
                 if setting.mode != "profile" && !preservePair {
                     guard ["least_test", "failover", "round_robin"].contains(setting.mode) else {
                         throw OverrideError.invalidOption("urltest \(tag): mode")
                     }
-                    group["mode"] = setting.mode
+                    group["mode"] = nativePolicy ? (setting.mode == "round_robin" ? "balancer" : "fastest") : setting.mode
                     if setting.mode == "round_robin" {
                         guard (1...32).contains(setting.pool), (0...2000).contains(setting.poolTolerance) else {
                             throw OverrideError.invalidOption("urltest \(tag): pool / pool_tolerance")
@@ -589,11 +609,16 @@ public enum LXProfileOverrides {
                             for key in ["tolerance", "tolerance_percent", "min_hold", "priority_outbounds", "secondary_priority_outbounds"] {
                                 group.removeValue(forKey: key)
                             }
+                            if nativePolicy { group["tolerance"] = false }
+                        } else if nativePolicy && isHeldURLTest(group) {
+                            group.removeValue(forKey: "tolerance")
                         }
                     }
                     groupChanged = true
                 }
-                let effectiveMode = group["mode"] as? String ?? "least_test"
+                let effectiveMode = group["mode"] as? String ?? (nativePolicy ? "fastest" : "least_test")
+                let held = isHeldURLTest(group)
+                let numericFastest = effectiveMode == "least_test" || (effectiveMode == "fastest" && !held)
                 // Source configs can contain options left over from a previous
                 // mode. Even when only health URLs or other settings change,
                 // never emit combinations rejected by the LX URLTest parser.
@@ -601,12 +626,14 @@ public enum LXProfileOverrides {
                 // "profile" means inherit the mode, not incompatible fields.
                 let disallowedFields: [String]
                 switch effectiveMode {
-                case "round_robin":
+                case "round_robin", "balancer":
                     disallowedFields = ["tolerance", "tolerance_percent", "min_hold", "priority_outbounds", "secondary_priority_outbounds", "passive_guard"]
                 case "failover":
                     disallowedFields = ["tolerance", "tolerance_percent", "min_hold", "priority_outbounds", "secondary_priority_outbounds", "balancer"]
                 case "least_test":
                     disallowedFields = ["balancer"]
+                case "fastest":
+                    disallowedFields = held ? ["balancer", "tolerance_percent", "min_hold", "priority_outbounds", "secondary_priority_outbounds"] : ["balancer", "degradation_detection"]
                 default:
                     disallowedFields = []
                 }
@@ -614,7 +641,7 @@ public enum LXProfileOverrides {
                     group.removeValue(forKey: field)
                     groupChanged = true
                 }
-                if effectiveMode == "least_test" {
+                if numericFastest {
                     if settings.adaptiveToleranceOverride == true ||
                         (settings.adaptiveToleranceOverride == nil && settings.adaptiveTolerancePercent > 0) {
                         guard (5...100).contains(settings.adaptiveTolerancePercent) else {
@@ -640,14 +667,14 @@ public enum LXProfileOverrides {
                 }
                 // nil = inherit the source profile; false = explicitly remove.
                 if let passiveGuard = settings.passiveGuardOverride {
-                    if passiveGuard && effectiveMode != "round_robin" {
+                    if passiveGuard && effectiveMode != "round_robin" && effectiveMode != "balancer" && !(nativePolicy && effectiveMode == "failover") {
                         group["passive_guard"] = true
                     } else {
                         group.removeValue(forKey: "passive_guard")
                     }
                     groupChanged = true
                 }
-                if effectiveMode == "round_robin" && group["passive_guard"] != nil {
+                if (effectiveMode == "round_robin" || effectiveMode == "balancer" || (nativePolicy && effectiveMode == "failover")) && group["passive_guard"] != nil {
                     group.removeValue(forKey: "passive_guard")
                     groupChanged = true
                 }

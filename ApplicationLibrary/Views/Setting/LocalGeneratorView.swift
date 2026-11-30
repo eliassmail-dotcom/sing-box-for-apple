@@ -129,10 +129,9 @@ public struct LocalGeneratorView: View {
                 Text("Включён").tag("true")
                 Text("Extended").tag("extended")
             }
-            labeledField("Tolerance, мс") {
-                TextField("По умолчанию ядра", text: queryBinding("tol", fallback: ""))
-                    .keyboardType(.numberPad)
-            }
+            Text("URLTest LX.40: удержание рабочего узла; числовой tolerance не применяется.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 

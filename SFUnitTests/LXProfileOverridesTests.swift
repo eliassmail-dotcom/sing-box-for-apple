@@ -110,6 +110,47 @@ final class LXProfileOverridesTests: XCTestCase {
         XCTAssertEqual(balancer["sticky_hash"] as? [String], ["none"])
     }
 
+    func testLX40HoldPairAndSmartUseNativeCompatiblePolicies() throws {
+        let source = """
+        {"outbounds":[
+          {"type":"selector","tag":"Стратегия","outbounds":["Авто · Базовая","Авто · Белые","Country"],"default":"Авто · Базовая"},
+          {"type":"urltest","tag":"Авто · Базовая","outbounds":["Country"],"mode":"fastest","tolerance":false},
+          {"type":"urltest","tag":"Авто · Белые","outbounds":["w"],"mode":"fastest","tolerance":false},
+          {"type":"urltest","tag":"Country","outbounds":["Country #1","Country #2"],"mode":"fastest","tolerance":false},
+          {"type":"vless","tag":"Country #1"},{"type":"vless","tag":"Country #2"},{"type":"vless","tag":"w"}
+        ]}
+        """
+        for mode in ["profile", "failover", "least_test", "round_robin"] {
+            var store = LXOverridesStore()
+            var settings = LXProfileSettings()
+            settings.urlTestDefault.mode = mode
+            settings.adaptiveTolerancePercent = 30
+            settings.minHoldSeconds = 30
+            store.profiles["42"] = settings
+            let root = try parsed(LXProfileOverrides.apply(source, profileID: 42, storedJSON: store.encode()))
+            let outbounds = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+            let pair = try XCTUnwrap(outbounds.first { ($0["tag"] as? String) == "Country" })
+            XCTAssertEqual(pair["mode"] as? String, "fastest")
+            XCTAssertEqual(pair["tolerance"] as? Bool, false)
+            XCTAssertNil(pair["tolerance_percent"])
+            XCTAssertNil(pair["min_hold"])
+            let smart = try XCTUnwrap(outbounds.first { ($0["tag"] as? String) == LXProfileOverrides.preferredFallbackTag })
+            XCTAssertEqual(smart["mode"] as? String, "fastest")
+            XCTAssertNil(smart["tolerance"])
+            XCTAssertEqual(smart["priority_outbounds"] as? [String], ["Country"])
+            XCTAssertEqual(smart["outbounds"] as? [String], ["Country","w"])
+            XCTAssertEqual(smart["tolerance_percent"] as? Int, 30)
+            let base = try XCTUnwrap(outbounds.first { ($0["tag"] as? String) == "Авто · Базовая" })
+            XCTAssertEqual(base["mode"] as? String, mode == "round_robin" ? "balancer" : "fastest")
+            if mode == "least_test" {
+                XCTAssertNil(base["tolerance"])
+                XCTAssertEqual(base["tolerance_percent"] as? Int, 30)
+            } else {
+                XCTAssertNil(base["tolerance_percent"])
+            }
+        }
+    }
+
     func testLogicalPairKeepsOrdinaryFailoverAndSmartKeepsTierPriorities() throws {
         let source = """
         {"outbounds":[

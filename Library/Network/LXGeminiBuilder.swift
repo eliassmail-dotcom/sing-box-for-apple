@@ -83,7 +83,7 @@ public enum LXGeminiBuilder {
             result["type"] = "urltest"
             result["tag"] = tag
             result["outbounds"] = members
-            result["mode"] = "least_test"
+            result["mode"] = LXProfileOverrides.usesNativeURLTest(outbounds) ? "fastest" : "least_test"
             result["interrupt_exist_connections"] = false
             return result
         }
