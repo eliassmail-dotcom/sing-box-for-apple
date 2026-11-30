@@ -242,6 +242,18 @@ const priorSwift=execFileSync('git',['show','138ed10dede60158ad85e5e9a14151c20b8
 const priorBrowser=vm.createContext({...common});
 vm.runInContext(priorSwift.split('###"""')[1].split('"""###')[0],priorBrowser);
 const previous=(raw,query,policy={})=>JSON.parse(priorBrowser.__localYcGenerator(JSON.stringify({raw,env,query,policy,mode:'generate'})));
+function assertHistoricalGraph(after,before,message) {
+  assert.equal(after.ok,before.ok,message);
+  assert.equal(after.error,before.error,message);
+  if (!before.ok) { assert.equal(after.json,before.json,message); return; }
+  const expected=JSON.parse(before.json);
+  for(const group of expected.outbounds.filter(n=>n.type==='urltest')){
+    assert.equal(group.mode,'failover',group.tag);
+    group.mode='fastest';
+    group.tolerance=false;
+  }
+  assert.deepEqual(JSON.parse(after.json),expected,message);
+}
 const happPreview=preview(happRaw,env,{white:'true',fallback:'true'});
 assert.equal(happPreview.ok,true,happPreview.error);
 assert.equal(happPreview.profiles.length,61);
@@ -272,17 +284,7 @@ for(const query of [{white:'true'},{white:'false'},{white:'true',fallback:'true'
   const before=previous(happRaw,query);
   const after=run(happRaw,env,query);
   assert.equal(after.ok,before.ok,JSON.stringify(query));
-  if (before.ok) {
-    const expected=JSON.parse(before.json);
-    for(const group of expected.outbounds.filter(n=>n.type==='urltest')){
-      assert.equal(group.mode,'failover',group.tag);
-      group.mode='fastest';
-      group.tolerance=false;
-    }
-    assert.deepEqual(JSON.parse(after.json),expected,JSON.stringify(query));
-  } else {
-    assert.equal(after.json,before.json,JSON.stringify(query));
-  }
+  assertHistoricalGraph(after,before,JSON.stringify(query));
   assert.equal(after.error,before.error,JSON.stringify(query));
   // UI-only visibility is not part of compiler options or policy.
   const showTechnical=JSON.parse(browser.__localYcGenerator(JSON.stringify({raw:happRaw,env,query,policy:{},mode:'generate',showTechnical:true})));
@@ -319,11 +321,10 @@ vm.runInContext(b62Swift.split('###"""')[1].split('"""###')[0],b62Browser);
 for(const query of [{white:'true'},{white:'true',dedup:'true',fallback:'true'},{white:'true',gmode:'true',ruchain:'true',finalmask:'extended'}]){
   const before=JSON.parse(b62Browser.__localYcGenerator(JSON.stringify({raw:happRaw,env,query,policy:{},mode:'generate'})));
   const after=run(happRaw,env,query);
-  assert.equal(after.json,before.json);
-  assert.equal(after.error,before.error);
+  assertHistoricalGraph(after,before,JSON.stringify(query));
   assert.deepEqual(after.catalog?.map(r=>[r.id,r.name,r.fingerprint]),before.catalog?.map(r=>[r.id,r.name,r.fingerprint]));
 }
-console.log('CS011_DISPLAY_NAMES_OK B62_JSON_AND_IDS_UNCHANGED');
+console.log('CS011_DISPLAY_NAMES_OK B62_GRAPH_AND_IDS_UNCHANGED_EXCEPT_LX40');
 
 
 // An explicitly empty exclusion policy must disable all legacy name bans.
@@ -387,7 +388,7 @@ for(const source of [happRaw,execHappRaw]){
     const before=b77(source,query), after=run(source,env,query);
     assert.equal(after.ok,before.ok,JSON.stringify(query));
     assert.equal(after.error,before.error,JSON.stringify(query));
-    assert.equal(after.json,before.json,'byte equality includes outbound/strategy order and multiplicity: '+JSON.stringify(query));
+    assertHistoricalGraph(after,before,'graph equality includes outbound/strategy order and multiplicity: '+JSON.stringify(query));
     if(source===execHappRaw){assert.equal(after.ok,true,after.error);executableSuccess++;}
     foundationParity++;
   }
