@@ -28,9 +28,17 @@ final class CS012FoundationTests: XCTestCase {
         String(decoding:try JSONSerialization.data(withJSONObject:object,options:[.sortedKeys]),as:UTF8.self)
     }
 
+    // The headless WKWebView belongs to the isolated graph-test host, not
+    // the async stack frame. iOS 27 may throw a UIKit gesture teardown
+    // exception if ARC destroys it while an unrelated Libbox check is awaiting.
+    // The host exits after this test; all graph and policy assertions remain.
+    private static let graphEngine = LocalGeneratorEngine()
+
     func testHappUUIDsConnectionPolicyAndCoreGraph() async throws {
-        let raw = try fixture(), engine = LocalGeneratorEngine()
+        let raw = try fixture(), engine = Self.graphEngine
+        print("CS012_GRAPH_STAGE preview")
         let snapshot = try await engine.execute(variables:env,subscription:raw,query:query,preview:true,captureDocuments:true)
+        print("CS012_GRAPH_STAGE reconcile")
         let rows = try XCTUnwrap(snapshot.catalog)
         var store = CS01Store()
         _ = try reconcile(snapshot,raw:raw,store:&store,date:Date(timeIntervalSince1970:100))
@@ -52,6 +60,7 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertTrue(connection.document?.canonicalJSON.contains("finalmask") == true)
         XCTAssertEqual(CS01Store.snapshotDigest(try XCTUnwrap(connection.document?.canonicalJSON)),connection.fingerprint)
         store.setManual(.init(enabled:false),for:point)
+        print("CS012_GRAPH_STAGE partial")
         let partial = try await engine.execute(variables:env,subscription:raw,query:query,policy:store.policy,preview:true)
         let partialRows = try six(try XCTUnwrap(partial.catalog))
         XCTAssertEqual(CS01ConnectionAvailability(partialRows).title,"Частично (3/4)")
@@ -61,12 +70,15 @@ final class CS012FoundationTests: XCTestCase {
         store.setManual(.init(enabled:true,gemini:true),for:node)
         store.setConnectionManual(.init(enabled:false),for:node)
         XCTAssertTrue(four.allSatisfy{store.policy.overrides[$0.id]?.enabled == false})
+        print("CS012_GRAPH_STAGE inspect")
         let graph = try await engine.execute(variables:env,subscription:raw,query:query,policy:store.policy,inspect:true)
         XCTAssertNil(graph.generationError)
         let graphRows = try six(try XCTUnwrap(graph.catalog))
         XCTAssertTrue(graphRows.allSatisfy{!$0.allowed && $0.included == false})
         let json = try XCTUnwrap(graph.json)
+        print("CS012_GRAPH_STAGE libbox")
         let valid = try await LocalGeneratorEngine.validateGraph(json,query:query)
+        print("CS012_GRAPH_STAGE libbox-returned")
         XCTAssertEqual(valid,true)
         let graphObject = try XCTUnwrap(JSONSerialization.jsonObject(with:Data(json.utf8)) as? [String:Any])
         let outbounds = try XCTUnwrap(graphObject["outbounds"] as? [[String:Any]])
@@ -90,6 +102,7 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertEqual(store.policy.overrides[node.id]?.labels,["fixture"])
         XCTAssertFalse(store.policy.overrides[node.id]?.excludedLabels?.contains("fixture") ?? false)
         XCTAssertTrue(store.policy.overrides[point.id]?.excludedLabels?.contains("fixture") == true)
+        print("CS012_GRAPH_STAGE assertions-complete")
     }
 
     func testHappQuotaRenameRoutingReorderAndInsertionPreserveUUIDs() async throws {
