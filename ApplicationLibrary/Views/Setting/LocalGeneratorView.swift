@@ -45,7 +45,7 @@ public struct LocalGeneratorView: View {
     public var body: some View {
         FormView {
             Section {
-                Text("Локальный генератор v2.0.0-alpha.61. JSON формируется на iPhone. Яндекс Функция не вызывается; облачные профили остаются без изменений.")
+                Text("Локальный генератор v2.0.0-alpha.64. JSON формируется на iPhone. Яндекс Функция не вызывается; облачные профили остаются без изменений.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -120,6 +120,7 @@ public struct LocalGeneratorView: View {
             flag("direct_frag", "Direct Fragment")
             flag("hybrid_check", "Hybrid Check")
             flag("sniff_guard", "Sniff Guard")
+            flag("lx40", "Политики URLTest LX.40")
             flag("dedup", "Дедупликация")
             flag("fallback", "Резервирование провайдера")
             flag("no_xhttp", "Исключить XHTTP")

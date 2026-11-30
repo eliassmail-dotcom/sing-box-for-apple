@@ -1,0 +1,18 @@
+name: Local generator alpha64 parity candidate
+on:
+  push:
+    branches: [fix/sniff-guard-alpha64]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node scripts/test_local_generator_v2.mjs

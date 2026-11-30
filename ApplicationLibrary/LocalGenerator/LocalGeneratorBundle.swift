@@ -1,9 +1,9 @@
 import Foundation
 
-/// Immutable local profile compiler: yfvlconf 297088d1c124ecb0188ad60f70b0f39d486a5601 (alpha.62).
+/// Immutable local profile compiler: yfvlconf ed5ebf15520707a1b0996aced6aec7b86dc24631 (alpha.64 candidate).
 /// Server authentication, network fetches and Yandex storage are excluded.
 /// CS-01 adds a local catalog and policy boundary to the pinned compiler.
-/// DNS, routing, and existing graph construction remain derived from alpha.62.
+/// DNS, routing, and existing graph construction remain derived from the pinned cloud compiler.
 public enum LocalGeneratorBundle {
     public static func javascript() throws -> String { source }
     private static let source = ###"""
@@ -66,7 +66,7 @@ function sha256(message){
 }
 function createHash(algorithm){if(algorithm!=='sha256')throw new Error('UNSUPPORTED_HASH');let text='';return{update(s){text+=String(s);return this},digest(format){if(format!=='hex')throw new Error('UNSUPPORTED_HASH_FORMAT');return sha256(text)}}}
 function response(status,value){return {status,value}}
-const VERSION = '2.0.0-alpha.62';
+const VERSION = '2.0.0-alpha.64';
 const LOCALDEV_PEER = '10.7.0.1';
 const LOCALDEV_CIDR = LOCALDEV_PEER + '/32';
 const MAX_SUBSCRIPTION_BYTES = 2 * 1024 * 1024;
@@ -468,7 +468,7 @@ function applyExtendedFinalMask(node, block, options) {
   if (tcp.length) {
     if (udp.length || quic || node.transport) return false;
     if (node.tls?.enabled) {
-      if (tcp.length !== 1 || tcp[0].type !== 'fragment' || options.directFrag || options.sniffGuard || node.tls.record_fragment || node.tls.fragment) return false;
+      if (tcp.length !== 1 || tcp[0].type !== 'fragment' || options.directFrag || node.tls.record_fragment || node.tls.fragment) return false;
       const fragment = extendedTLSFragment(tcp[0].settings);
       if (!fragment) return false;
       node.tls = {...node.tls, finalmask_fragment:fragment};
@@ -2391,7 +2391,26 @@ function buildProfile(subscription, env = process.env, options = {}) {
       node.interrupt_exist_connections !== interrupt)) {
     throw new Error('INTERRUPT_POLICY_MISMATCH');
   }
+  // Convert only URLTest policies after the legacy graph has been validated.
+  // Explicit opt-in keeps current LX37/38 clients byte-compatible.
+  if (options.lx40 === true) migrateURLTestPoliciesLX40(profile);
   return profile;
+}
+
+function migrateURLTestPoliciesLX40(profile) {
+  for (const node of profile.outbounds) {
+    if (node.type !== 'urltest') continue;
+    if (node.mode === 'failover') {
+      // Former failover held the live member. LX40 failover is ordered and
+      // would change provider-pair and auto-pool semantics without warning.
+      node.mode = 'fastest';
+      node.tolerance = false;
+    } else if (node.mode === 'least_test') {
+      node.mode = 'fastest';
+    } else if (node.mode === 'round_robin') {
+      node.mode = 'balancer';
+    }
+  }
 }
 
 
@@ -3148,7 +3167,7 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
 
 function optionsFor(query) {
  const head=false;
-  if (Object.keys(query).some((key) => !['key', 'core', 'white', 'ruchain', 'corp', 'corp_demo', 'platform', 'diag_timeout', 'diag_log', 'diag_uk_ips', 'ip_race', 'direct_frag', 'hybrid_check', 'sniff_guard', 'finalmask', 'dedup', 'fallback', 'no_xhttp', 'gmode', 'gemini_dns', 'torrent', 'int', 'tol', 'tail', 'tail_vpn', 'localdev'].includes(key))) {
+  if (Object.keys(query).some((key) => !['key', 'core', 'white', 'ruchain', 'corp', 'corp_demo', 'platform', 'diag_timeout', 'diag_log', 'diag_uk_ips', 'ip_race', 'direct_frag', 'hybrid_check', 'sniff_guard', 'finalmask', 'dedup', 'fallback', 'no_xhttp', 'gmode', 'gemini_dns', 'torrent', 'int', 'tol', 'tail', 'tail_vpn', 'localdev', 'lx40'].includes(key))) {
     return response(400, { error: 'Unsupported query parameter' }, head);
   }
   if (query.core !== undefined && query.core !== 'lx') {
@@ -3183,6 +3202,8 @@ function optionsFor(query) {
   const tailVpn = parseBooleanFlag(query.tail_vpn, false);
   if (tailVpn === null) return response(400, { error: 'tail_vpn must be true or false' }, head);
   if (tailVpn && tail !== true) return response(400, { error: 'tail_vpn=true requires tail=true' }, head);
+  const lx40 = parseBooleanFlag(query.lx40, false);
+  if (lx40 === null) return response(400, { error: 'lx40 must be true or false' }, head);
   const localdev = parseBooleanFlag(query.localdev, false);
   if (localdev === null) return response(400, { error: 'localdev must be true or false' }, head);
   if (localdev && query.platform === 'windows') return response(400, { error: 'localdev=true is supported only for iOS' }, head);
@@ -3203,7 +3224,7 @@ function optionsFor(query) {
     }
   }
 
- return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, torrentDirect, interrupt, tolerance, tail, tailVpn, localdev }};
+ return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, torrentDirect, interrupt, tolerance, tail, tailVpn, localdev, lx40 }};
 }
 globalThis.__localYcGenerator=function(payload){
  try {
