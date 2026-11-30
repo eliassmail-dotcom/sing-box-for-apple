@@ -1,0 +1,4 @@
+# xv icon refresh
+
+Approved master: `Branding/xv-master.png`, SHA-256 `beaabc8c238541be6568bd6f2ed6d6287ebacf4030312de9a11863e0ff5ffba7`.
+Upload the exact original PNG to this path on branch `feature/xv-icon-refresh`; the workflow checks its hash, renders the three iOS icon sets (opaque, light/dark/tinted), and the transparent Windows master `Branding/xv-windows-1024.png`. The latter replaces the previous opaque iOS image as the Windows icon source. Windows packaging must retain ICO sizes 16/24/32/48/64/128/256 and the stopped tray state. Pin the generated Apple commit and Windows icon blob SHA in the desktop workflow. The iOS release must use a new build number and the established signed OTA pipeline; keep B81 and the signed B80 Windows package unchanged until acceptance. No core or configuration generator changes.

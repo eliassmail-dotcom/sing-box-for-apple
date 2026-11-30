@@ -1,0 +1,33 @@
+name: Render approved xv app icons
+on:
+  push:
+    branches: [feature/xv-icon-refresh]
+    paths: ['Branding/xv-master.png']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: xv-icon-refresh
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Render and validate assets
+        run: |
+          set -euo pipefail
+          python -m pip install Pillow==11.3.0
+          python scripts/render_xv_icons.py
+          git add -- Branding/xv-windows-1024.png SFI/Assets.xcassets/AppIcon.appiconset WidgetExtension/Assets.xcassets/AppIcon.appiconset ActionExtension/Assets.xcassets/AppIcon.appiconset
+          git diff --cached --stat
+          if git diff --cached --quiet; then echo 'Already rendered'; exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'branding: render approved xv icons for iOS and Windows'
+          git push origin HEAD:refs/heads/feature/xv-icon-refresh
