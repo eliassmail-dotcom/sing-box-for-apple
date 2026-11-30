@@ -272,7 +272,17 @@ for(const query of [{white:'true'},{white:'false'},{white:'true',fallback:'true'
   const before=previous(happRaw,query);
   const after=run(happRaw,env,query);
   assert.equal(after.ok,before.ok,JSON.stringify(query));
-  assert.equal(after.json,before.json,JSON.stringify(query));
+  if (before.ok) {
+    const expected=JSON.parse(before.json);
+    for(const group of expected.outbounds.filter(n=>n.type==='urltest')){
+      assert.equal(group.mode,'failover',group.tag);
+      group.mode='fastest';
+      group.tolerance=false;
+    }
+    assert.deepEqual(JSON.parse(after.json),expected,JSON.stringify(query));
+  } else {
+    assert.equal(after.json,before.json,JSON.stringify(query));
+  }
   assert.equal(after.error,before.error,JSON.stringify(query));
   // UI-only visibility is not part of compiler options or policy.
   const showTechnical=JSON.parse(browser.__localYcGenerator(JSON.stringify({raw:happRaw,env,query,policy:{},mode:'generate',showTechnical:true})));
