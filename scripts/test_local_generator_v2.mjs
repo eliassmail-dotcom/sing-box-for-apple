@@ -1,4 +1,4 @@
-// Offline parity of the pinned alpha.64 candidate compiler and the WebKit bridge.
+// Offline parity of the pinned alpha.65 compiler and the WebKit bridge.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -12,11 +12,11 @@ const baselineSwift = execFileSync('git',['show','80c14f32f006762d46794bcc583fc4
 const baselineScript = baselineSwift.split('###"""')[1].split('"""###')[0];
 const pure = baselineScript.slice(baselineScript.indexOf('const VERSION ='), baselineScript.indexOf('function optionsFor(query)')).trimEnd();
 assert.equal(createHash('sha256').update(pure).digest('hex'), 'df75f657a2c70c1a2834f0cac080c28b81e31f96b98f9a8381a94dd94d8ba21e');
-// Exact canonical alpha.61 -> alpha.64 delta (no local policy code in the reference).
+// Exact canonical alpha.61 -> alpha.65 delta (no local policy code in the reference).
 const canonicalPatches = [
   [
     "const VERSION = '2.0.0-alpha.61';",
-    "const VERSION = '2.0.0-alpha.64';",
+    "const VERSION = '2.0.0-alpha.65';",
     1
   ],
   [
@@ -45,7 +45,13 @@ const canonicalPatches = [
     1
   ],
   ["options.directFrag || options.sniffGuard || node.tls.record_fragment","options.directFrag || node.tls.record_fragment",1],
-  ["    throw new Error('INTERRUPT_POLICY_MISMATCH');\n  }\n  return profile;\n}\n","    throw new Error('INTERRUPT_POLICY_MISMATCH');\n  }\n  // Convert only URLTest policies after the legacy graph has been validated.\n  // Explicit opt-in keeps current LX37/38 clients byte-compatible.\n  if (options.lx40 === true) migrateURLTestPoliciesLX40(profile);\n  return profile;\n}\n\nfunction migrateURLTestPoliciesLX40(profile) {\n  for (const node of profile.outbounds) {\n    if (node.type !== 'urltest') continue;\n    if (node.mode === 'failover') {\n      // Former failover held the live member. LX40 failover is ordered and\n      // would change provider-pair and auto-pool semantics without warning.\n      node.mode = 'fastest';\n      node.tolerance = false;\n    } else if (node.mode === 'least_test') {\n      node.mode = 'fastest';\n    } else if (node.mode === 'round_robin') {\n      node.mode = 'balancer';\n    }\n  }\n}\n",1]
+  ["mode: 'failover'","mode: 'fastest'",5],
+  ["mode:'failover',url:","mode:'fastest',tolerance:false,url:",1],
+  ["const toleranceOption = tolerance === undefined ? {} : { tolerance };","const toleranceOption = { tolerance: false };",2],
+  [".mode !== 'failover'",".mode !== 'fastest'",5],
+  ["options.tolerance === undefined\n      ? Object.hasOwn(item, 'tolerance')\n      : item.tolerance !== options.tolerance","item.tolerance !== false",2],
+  ["// One logical outbound using the existing LX failover mode.","// One logical outbound using LX.40 fastest with explicit hold.",1],
+  ["\n\n// V2-19: independent post-Gemini validation.","\n\n\n// V2-19: independent post-Gemini validation.",1]
 ];
 let currentPure = pure;
 for (const [before, after, count] of canonicalPatches) {
@@ -76,7 +82,7 @@ const uuid = '11111111-1111-4111-8111-111111111111';
 const node = (tag, server) => ({type:'vless',tag,server,server_port:443,uuid,tls:{enabled:true,server_name:server}});
 const env={EXCLUDED_NODE_NAME_PARTS:'Россия',WHITELIST_NODE_NAME_PARTS:'белый',RUSSIA_CHAIN_NODE_NAME_PARTS:'Россия',GEMINI_NODES:'Gemini',CORP_DNS_DYNAMIC:'true'};
 const nodes=[node('Gemini Base','base.example.net'),node('Gemini second','second.example.net'),node('Белый список exit','white.example.net'),node('Россия transport','ru.example.net'),node('Россия transport 2','ru2.example.net'),node('Великобритания','en-n1.gsupport.support'),{...node('XHTTP','xhttp.example.net'),transport:{type:'xhttp',mode:'auto',path:'/ci',xmux:{max_connections:'3-3'}}},node('IPv4','8.8.8.8'),node('IPv6','2001:4860:4860::8888')];
-const flags = {white:'white',ruchain:'ruchain',corp:'corp',corp_demo:'corpDemo',diag_log:'diagLog',diag_uk_ips:'diagUkIps',ip_race:'ipRace',direct_frag:'directFrag',hybrid_check:'hybridCheck',sniff_guard:'sniffGuard',dedup:'dedup',fallback:'fallback',no_xhttp:'noXhttp',gmode:'gmode',gemini_dns:'geminiDns',int:'interrupt',tail:'tail',localdev:'localdev',lx40:'lx40'};
+const flags = {white:'white',ruchain:'ruchain',corp:'corp',corp_demo:'corpDemo',diag_log:'diagLog',diag_uk_ips:'diagUkIps',ip_race:'ipRace',direct_frag:'directFrag',hybrid_check:'hybridCheck',sniff_guard:'sniffGuard',dedup:'dedup',fallback:'fallback',no_xhttp:'noXhttp',gmode:'gmode',gemini_dns:'geminiDns',int:'interrupt',tail:'tail',localdev:'localdev'};
 const options = query => ({
   ...Object.fromEntries(Object.entries(flags).map(([q,k])=>[k,q==='white'?query.white!=='false':query[q]==='true'])),
   tailVpn:query.tail_vpn==='true',platform:query.platform,diagTimeout:query.diag_timeout==='6'?6:2,tolerance:query.tol===undefined?undefined:Number(query.tol),
@@ -87,6 +93,9 @@ function parity(raw, e, query) {
   const result = run(raw,e,query);
   assert.equal(result.ok,true,JSON.stringify({query,error:result.error}));
   assert.equal(result.json,JSON.stringify(ref.__reference.buildProfile(raw,e,options(query)),null,2)+'\n', JSON.stringify(query));
+  for(const group of JSON.parse(result.json).outbounds.filter(n=>n.type==='urltest')) {
+    assert.equal(group.mode,'fastest',group.tag); assert.equal(group.tolerance,false,group.tag);
+  }
   count++;
 }
 const cases=[{}, {white:'false'},...Object.keys(flags).filter(k=>!['white','gemini_dns'].includes(k)).map(k=>({[k]:'true'})),{gmode:'true',gemini_dns:'true'},{finalmask:'true'},{finalmask:'extended'},{torrent:'direct'},{tol:'300'},{diag_timeout:'6'},{platform:'windows'},{gmode:'true',ruchain:'true',corp:'true',corp_demo:'true',tail:'true',localdev:'true',ip_race:'true',sniff_guard:'true',int:'true',tol:'175'},{gmode:'true',ruchain:'true',corp:'true',corp_demo:'true',tail:'true',platform:'windows'}];
@@ -114,8 +123,8 @@ const docs=[
 const primary=structuredClone(docs[0].outbounds[0]);primary.settings.vnext[0].address='primary.example.net';primary.streamSettings.tlsSettings.serverName='primary.example.net';
 const backup=structuredClone(primary);backup.tag='fb_';backup.settings.vnext[0].address='backup.example.net';delete backup.streamSettings.finalmask;
 docs.push({remarks:'Country',outbounds:[primary,backup,{protocol:'freedom',tag:'direct'}],routing:{balancers:[{tag:'main_balancer',selector:['proxy'],fallbackTag:'fb_',strategy:{type:'leastLoad',settings:{maxRTT:'2s',expected:1,baselines:['1s']}}}],rules:[{type:'field',network:'tcp,udp',balancerTag:'main_balancer'}]}});
-for(const q of [{},{dedup:'true'},{finalmask:'extended'},{finalmask:'extended',sniff_guard:'true'},{finalmask:'extended',sniff_guard:'true',lx40:'true',ip_race:'true'},{fallback:'true',dedup:'true',finalmask:'extended',gmode:'true',ruchain:'true',ip_race:'true',int:'true'}]) parity(JSON.stringify(docs),env,q);
-const rejected=[{lx40:'yes'},{tail_vpn:'true'},{tail:'true',tail_vpn:'yes'},{localdev:'true',platform:'windows'},{gemini_dns:'true'},{tol:'0'},{finalmask:'x'},{white:'1'},{unknown:'true'},{core:'upstream'}];
+for(const q of [{},{dedup:'true'},{finalmask:'extended'},{finalmask:'extended',sniff_guard:'true'},{finalmask:'extended',sniff_guard:'true',ip_race:'true'},{fallback:'true',dedup:'true',finalmask:'extended',gmode:'true',ruchain:'true',ip_race:'true',int:'true'}]) parity(JSON.stringify(docs),env,q);
+const rejected=[{lx40:'yes'},{lx40:'true'},{lx40:'false'},{tail_vpn:'true'},{tail:'true',tail_vpn:'yes'},{localdev:'true',platform:'windows'},{gemini_dns:'true'},{tol:'0'},{finalmask:'x'},{white:'1'},{unknown:'true'},{core:'upstream'}];
 for(const q of rejected) assert.equal(run(JSON.stringify(nodes),env,q).ok,false);
 assert.equal(run('not a subscription',env,{}).ok,false);
 console.log('LOCAL_GENERATOR_PARITY_OK',count,'INVALID_REJECTED',rejected.length+1,'SHA256_AND_IP_OK');

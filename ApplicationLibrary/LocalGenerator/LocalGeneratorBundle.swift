@@ -1,6 +1,6 @@
 import Foundation
 
-/// Immutable local profile compiler: yfvlconf ed5ebf15520707a1b0996aced6aec7b86dc24631 (alpha.64 candidate).
+/// Immutable local profile compiler: yfvlconf f45e9c8793d14578f42897d0172722bddd16b57f (alpha.65).
 /// Server authentication, network fetches and Yandex storage are excluded.
 /// CS-01 adds a local catalog and policy boundary to the pinned compiler.
 /// DNS, routing, and existing graph construction remain derived from the pinned cloud compiler.
@@ -66,7 +66,7 @@ function sha256(message){
 }
 function createHash(algorithm){if(algorithm!=='sha256')throw new Error('UNSUPPORTED_HASH');let text='';return{update(s){text+=String(s);return this},digest(format){if(format!=='hex')throw new Error('UNSUPPORTED_HASH_FORMAT');return sha256(text)}}}
 function response(status,value){return {status,value}}
-const VERSION = '2.0.0-alpha.64';
+const VERSION = '2.0.0-alpha.65';
 const LOCALDEV_PEER = '10.7.0.1';
 const LOCALDEV_CIDR = LOCALDEV_PEER + '/32';
 const MAX_SUBSCRIPTION_BYTES = 2 * 1024 * 1024;
@@ -1649,7 +1649,7 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
   if (!studio?.active && (!keywords.length || keywords.length > 32 || String(env.GEMINI_NODES).length > 1024)) {
     throw new Error('GEMINI_NODES_NOT_CONFIGURED');
   }
-  const toleranceOption = tolerance === undefined ? {} : { tolerance };
+  const toleranceOption = { tolerance: false };
   const outbounds = profile.outbounds;
   const byTag = new Map(outbounds.map((item) => [item.tag, item]));
   const strategy = byTag.get('Стратегия');
@@ -1677,7 +1677,7 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
       reserve(tag);
     });
   const createUrlTest = (tag, members, url = G.testUrl, interval = AUTO_INTERVAL) => ({
-    type: 'urltest', tag, outbounds: [...members], mode: 'failover',
+    type: 'urltest', tag, outbounds: [...members], mode: 'fastest',
     url, interval,
     idle_timeout: interval === CHAIN_URLTEST_INTERVAL ? CHAIN_URLTEST_IDLE_TIMEOUT : AUTO_IDLE_TIMEOUT,
     ...toleranceOption,
@@ -1948,11 +1948,11 @@ function groupProviderFallbacks(profile, pairs, accepted, chainSourceByTag, inte
         !primary || !backup || primary === backup ||
         byTag.get(primary)?.type !== 'vless' || byTag.get(backup)?.type !== 'vless' ||
         parents.some(p => !p || !p.outbounds.includes(primary) || !p.outbounds.includes(backup))) return false;
-    // One logical outbound using the existing LX failover mode. Initial selection
+    // One logical outbound using LX.40 fastest with explicit hold. Initial selection
     // uses healthy RTT, then holds until failure or confirmed degradation.
     // No provider-priority preference or automatic failback. The leaves stay intact.
     const group = {type:'urltest',tag:name,outbounds:[primary,backup],
-      mode:'failover',url:AUTO_TEST_URL,
+      mode:'fastest',tolerance:false,url:AUTO_TEST_URL,
       interval,idle_timeout:idleTimeout,interrupt_exist_connections:interrupt};
     // Preserve the first position of the pair and all other members.
     for (const parent of parents) {
@@ -2000,7 +2000,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
   if (tolerance !== undefined && (!Number.isInteger(tolerance) || tolerance < 1 || tolerance > 65535)) {
     throw new Error('INVALID_URLTEST_TOLERANCE');
   }
-  const toleranceOption = tolerance === undefined ? {} : { tolerance };
+  const toleranceOption = { tolerance: false };
   const whiteEnabled = options.white !== false;
   const ruchainEnabled = options.ruchain === true;
   // Primary Rubytech access and demo CD are independent opt-in tunnels.
@@ -2221,7 +2221,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
       type: 'urltest',
       tag,
       outbounds: members.map((node) => node.tag),
-      mode: 'failover',
+      mode: 'fastest',
       url: AUTO_TEST_URL,
       interval: AUTO_INTERVAL,
       idle_timeout: AUTO_IDLE_TIMEOUT,
@@ -2237,7 +2237,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
       type: 'urltest',
       tag: RUSSIA_CHAIN.transportAutoTag,
       outbounds: russiaNodes.map((node) => node.tag),
-      mode: 'failover',
+      mode: 'fastest',
       url: AUTO_TEST_URL,
       interval: AUTO_INTERVAL,
       idle_timeout: AUTO_IDLE_TIMEOUT,
@@ -2258,7 +2258,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
       type: 'urltest',
       tag: RUSSIA_CHAIN.groupTag,
       outbounds: chainOutbounds.map((item) => item.tag),
-      mode: 'failover',
+      mode: 'fastest',
       url: AUTO_TEST_URL,
       // Preserve gmode=false byte-for-byte (including standalone ruchain=true).
       interval: options.gmode === true ? CHAIN_URLTEST_INTERVAL : AUTO_INTERVAL,
@@ -2281,7 +2281,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
       type: 'urltest',
       tag: UK_IP_DIAGNOSTIC.autoTag,
       outbounds: ukIpNodes.map((node) => node.tag),
-      mode: 'failover',
+      mode: 'fastest',
       url: AUTO_TEST_URL,
       interval: AUTO_INTERVAL,
       idle_timeout: AUTO_IDLE_TIMEOUT,
@@ -2391,27 +2391,9 @@ function buildProfile(subscription, env = process.env, options = {}) {
       node.interrupt_exist_connections !== interrupt)) {
     throw new Error('INTERRUPT_POLICY_MISMATCH');
   }
-  // Convert only URLTest policies after the legacy graph has been validated.
-  // Explicit opt-in keeps current LX37/38 clients byte-compatible.
-  if (options.lx40 === true) migrateURLTestPoliciesLX40(profile);
   return profile;
 }
 
-function migrateURLTestPoliciesLX40(profile) {
-  for (const node of profile.outbounds) {
-    if (node.type !== 'urltest') continue;
-    if (node.mode === 'failover') {
-      // Former failover held the live member. LX40 failover is ordered and
-      // would change provider-pair and auto-pool semantics without warning.
-      node.mode = 'fastest';
-      node.tolerance = false;
-    } else if (node.mode === 'least_test') {
-      node.mode = 'fastest';
-    } else if (node.mode === 'round_robin') {
-      node.mode = 'balancer';
-    }
-  }
-}
 
 
 // V2-19: independent post-Gemini validation. The legacy/base validator is
@@ -2441,16 +2423,14 @@ function validateGeminiExtension(profile, context, options = {}) {
       selector.interrupt_exist_connections !== (options.interrupt === true)) {
     throw new Error('GEMINI_SELECTOR_TOPOLOGY_INVALID');
   }
-  if (auto?.type !== 'urltest' || auto.mode !== 'failover' ||
+  if (auto?.type !== 'urltest' || auto.mode !== 'fastest' ||
       auto.url !== G.testUrl || !auto.outbounds?.length ||
       auto.idle_timeout !== CHAIN_URLTEST_IDLE_TIMEOUT ||
       auto.interrupt_exist_connections !== (options.interrupt === true)) {
     throw new Error('GEMINI_URLTEST_INVALID');
   }
   if (auto.interval !== CHAIN_URLTEST_INTERVAL) throw new Error('GEMINI_CHAIN_INTERVAL_INVALID');
-  if (outbounds.filter((item) => item.type === 'urltest').some((item) => options.tolerance === undefined
-      ? Object.hasOwn(item, 'tolerance')
-      : item.tolerance !== options.tolerance)) {
+  if (outbounds.filter((item) => item.type === 'urltest').some((item) => item.tolerance !== false)) {
     throw new Error('GEMINI_URLTEST_TOLERANCE_INVALID');
   }
   // Same exact path list is available in Auto and directly under Gemini,
@@ -2672,9 +2652,7 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
   if (urltests.length < 1 || urltests.length > 5 || urltests.some((item) => !allowedUrlTestTags.has(item.tag))) {
     throw new Error('IOS_SOURCE_POOL_TOPOLOGY_MISMATCH');
   }
-  if (urltests.some((item) => options.tolerance === undefined
-      ? Object.hasOwn(item, 'tolerance')
-      : item.tolerance !== options.tolerance)) {
+  if (urltests.some((item) => item.tolerance !== false)) {
     throw new Error('URLTEST_TOLERANCE_MISMATCH');
   }
   if (outbounds.some((item) => item.type === 'openconnect')) throw new Error('OPENCONNECT_MUST_BE_ENDPOINT');
@@ -2930,7 +2908,7 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
   const normalNodeTags = new Set();
   for (const group of [baseGroup, whiteGroup].filter(Boolean)) {
     if (!selector.outbounds.includes(group.tag)) throw new Error('IOS_POOL_NOT_IN_STRATEGY');
-    if (!group.outbounds.length || group.mode !== 'failover') throw new Error('IOS_POOL_INVALID');
+    if (!group.outbounds.length || group.mode !== 'fastest') throw new Error('IOS_POOL_INVALID');
     for (const tag of group.outbounds) {
       if (!outbounds.some((item) => item.type === 'vless' && item.tag === tag)) {
         throw new Error('URLTEST_NODE_REFERENCE_MISSING');
@@ -2949,7 +2927,7 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
   if (hasUkDiagnostic) {
     const ipTags = ukDiagnosticGroup?.outbounds || [];
     if (!ukDiagnosticSelector || ukDiagnosticSelector.type !== 'selector' ||
-        !ukDiagnosticGroup || ukDiagnosticGroup.mode !== 'failover' ||
+        !ukDiagnosticGroup || ukDiagnosticGroup.mode !== 'fastest' ||
         ukDiagnosticSelector.default !== UK_IP_DIAGNOSTIC.autoTag ||
         ukDiagnosticSelector.interrupt_exist_connections !== (options.interrupt === true) ||
         !selector.outbounds.includes(UK_IP_DIAGNOSTIC.selectorTag) ||
@@ -3001,8 +2979,8 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
         russiaTransportSelector.default !== RUSSIA_CHAIN.transportAutoTag ||
         !russiaTransportSelector.outbounds.includes(RUSSIA_CHAIN.transportAutoTag) ||
         russiaTransportSelector.interrupt_exist_connections !== (options.interrupt === true) ||
-        !autoRussiaGroup.outbounds.length || autoRussiaGroup.mode !== 'failover' ||
-        throughRussiaGroup.mode !== 'failover' || !throughRussiaGroup.outbounds.length) {
+        !autoRussiaGroup.outbounds.length || autoRussiaGroup.mode !== 'fastest' ||
+        throughRussiaGroup.mode !== 'fastest' || !throughRussiaGroup.outbounds.length) {
       throw new Error('RUSSIA_TRANSPORT_SELECTOR_INVALID');
     }
     for (const tag of russiaTransportSelector.outbounds) {
@@ -3167,7 +3145,7 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
 
 function optionsFor(query) {
  const head=false;
-  if (Object.keys(query).some((key) => !['key', 'core', 'white', 'ruchain', 'corp', 'corp_demo', 'platform', 'diag_timeout', 'diag_log', 'diag_uk_ips', 'ip_race', 'direct_frag', 'hybrid_check', 'sniff_guard', 'finalmask', 'dedup', 'fallback', 'no_xhttp', 'gmode', 'gemini_dns', 'torrent', 'int', 'tol', 'tail', 'tail_vpn', 'localdev', 'lx40'].includes(key))) {
+  if (Object.keys(query).some((key) => !['key', 'core', 'white', 'ruchain', 'corp', 'corp_demo', 'platform', 'diag_timeout', 'diag_log', 'diag_uk_ips', 'ip_race', 'direct_frag', 'hybrid_check', 'sniff_guard', 'finalmask', 'dedup', 'fallback', 'no_xhttp', 'gmode', 'gemini_dns', 'torrent', 'int', 'tol', 'tail', 'tail_vpn', 'localdev'].includes(key))) {
     return response(400, { error: 'Unsupported query parameter' }, head);
   }
   if (query.core !== undefined && query.core !== 'lx') {
@@ -3202,8 +3180,6 @@ function optionsFor(query) {
   const tailVpn = parseBooleanFlag(query.tail_vpn, false);
   if (tailVpn === null) return response(400, { error: 'tail_vpn must be true or false' }, head);
   if (tailVpn && tail !== true) return response(400, { error: 'tail_vpn=true requires tail=true' }, head);
-  const lx40 = parseBooleanFlag(query.lx40, false);
-  if (lx40 === null) return response(400, { error: 'lx40 must be true or false' }, head);
   const localdev = parseBooleanFlag(query.localdev, false);
   if (localdev === null) return response(400, { error: 'localdev must be true or false' }, head);
   if (localdev && query.platform === 'windows') return response(400, { error: 'localdev=true is supported only for iOS' }, head);
@@ -3224,7 +3200,7 @@ function optionsFor(query) {
     }
   }
 
- return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, torrentDirect, interrupt, tolerance, tail, tailVpn, localdev, lx40 }};
+ return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, torrentDirect, interrupt, tolerance, tail, tailVpn, localdev }};
 }
 globalThis.__localYcGenerator=function(payload){
  try {

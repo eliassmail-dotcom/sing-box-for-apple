@@ -55,7 +55,7 @@ final class LocalGeneratorEngineTests: XCTestCase {
 
     func testCurrentBundledCompiler() throws {
         let script = try LocalGeneratorBundle.javascript()
-        XCTAssertTrue(script.contains("2.0.0-alpha.64"))
+        XCTAssertTrue(script.contains("2.0.0-alpha.65"))
         XCTAssertTrue(script.contains("__localYcGenerator"))
         XCTAssertFalse(script.contains("storage.yandexcloud.net"))
         XCTAssertFalse(script.contains("process.env.PERSONAL_TOKEN"))
@@ -127,7 +127,7 @@ final class LocalGeneratorEngineTests: XCTestCase {
         for query in [
             ["localdev":"true","platform":"windows"], ["gemini_dns":"true"],
             ["tol":"0"], ["white":"yes"], ["core":"upstream"], ["unknown":"true"],
-            ["tail_vpn":"true"], ["tail":"true","tail_vpn":"yes"], ["lx40":"yes"],
+            ["tail_vpn":"true"], ["tail":"true","tail_vpn":"yes"], ["lx40":"yes"], ["lx40":"true"], ["lx40":"false"],
         ] {
             do {
                 _ = try await engine.generate(variables: env, subscription: offlineNodes, query: query)

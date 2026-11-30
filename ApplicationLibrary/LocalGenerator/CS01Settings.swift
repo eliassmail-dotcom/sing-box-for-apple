@@ -24,6 +24,7 @@ struct CS01Settings: Codable {
         subscriptionURL = try c.decode(String.self, forKey: .subscriptionURL)
         pastedSubscription = try c.decodeIfPresent(String.self, forKey: .pastedSubscription)
         query = try c.decode([String:String].self, forKey: .query)
+        query.removeValue(forKey: "lx40")
         variables = try c.decode([String:String].self, forKey: .variables)
         profileName = try c.decode(String.self, forKey: .profileName)
         otherSources = try c.decodeIfPresent([CS01SourceDescriptor].self, forKey: .otherSources) ?? []

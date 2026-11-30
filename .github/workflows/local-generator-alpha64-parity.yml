@@ -1,7 +1,7 @@
-name: Local generator alpha64 parity candidate
+name: Local generator alpha65 parity candidate
 on:
   push:
-    branches: [fix/sniff-guard-alpha64]
+    branches: [fix/lx40-only-alpha65]
   workflow_dispatch:
 permissions:
   contents: read
