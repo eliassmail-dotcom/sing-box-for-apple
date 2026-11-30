@@ -77,7 +77,17 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertTrue(graphRows.allSatisfy{!$0.allowed && $0.included == false})
         let json = try XCTUnwrap(graph.json)
         print("CS012_GRAPH_STAGE libbox")
-        let valid = try await LocalGeneratorEngine.validateGraph(json,query:query)
+        let valid: Bool?
+        do {
+            valid = try await LocalGeneratorEngine.validateGraph(json,query:query)
+        } catch {
+            // Only this fully synthetic fixture may expose the core diagnostic.
+            // Production errors remain redacted; no validation is bypassed.
+            var detail: NSError?
+            LibboxCheckConfig(json, &detail)
+            if let detail { print("CS012_FIXTURE_CORE_ERROR: \(detail.localizedDescription)") }
+            throw error
+        }
         print("CS012_GRAPH_STAGE libbox-returned")
         XCTAssertEqual(valid,true)
         let graphObject = try XCTUnwrap(JSONSerialization.jsonObject(with:Data(json.utf8)) as? [String:Any])
