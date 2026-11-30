@@ -349,8 +349,14 @@ const execHappDocs=JSON.parse(execHappRaw);
 // parser rejects those. Derive a safe executable variant without changing
 // production validation, equality classes, ordering, roles or multiplicity.
 const transformed=structuredClone(happDocs);
-for(const doc of transformed)for(const o of doc.outbounds)for(const ep of o.settings?.vnext||[]){
-  if(/^192\.0\.2\.\d+$/.test(ep.address))ep.address='fixture-ip-'+ep.address.split('.')[3]+'.example.net';
+for(const doc of transformed)for(const o of doc.outbounds){
+  for(const ep of o.settings?.vnext||[]){
+    if(/^192\.0\.2\.\d+$/.test(ep.address))ep.address='fixture-ip-'+ep.address.split('.')[3]+'.example.net';
+  }
+  // Correct only the invalid 33-byte synthetic placeholder in the executable copy.
+  const reality=o.streamSettings?.realitySettings;
+  if(reality?.publicKey==='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA755A')reality.publicKey='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA755A';
+  if(reality?.publicKey)assert.equal(Buffer.from(reality.publicKey,'base64url').length,32);
 }
 assert.deepEqual(execHappDocs,transformed);
 let foundationParity=0, executableSuccess=0;
