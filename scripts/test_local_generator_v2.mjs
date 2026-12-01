@@ -175,6 +175,42 @@ assert.equal(new Set(duplicates.catalog.map(r=>r.id)).size,duplicates.catalog.le
 const explicit=preview(JSON.stringify(docs),env,{fallback:'true',finalmask:'extended'});
 assert.ok(explicit.catalog.some(r=>r.fallbackRole==='primary'));
 assert.ok(explicit.catalog.some(r=>r.fallbackRole==='backup'));
+// B87: compound provider fallback tags are presentation-only. Even a third
+// explicitly routed spare must be nested, without changing executable JSON.
+const b87 = structuredClone(docs);
+const family = b87.at(-1);
+family.remarks='Named Fallback';
+family.outbounds[1].tag='fb_-2';
+family.routing.balancers[0].fallbackTag='fb_-2';
+const extra = structuredClone(family.outbounds[1]);
+extra.tag='fb_-3';extra.settings.vnext[0].address='backup3.example.net';
+family.outbounds.splice(2,0,extra);
+family.routing.balancers.push({...structuredClone(family.routing.balancers[0]),tag:'second_balancer',fallbackTag:'fb_-3'});
+family.routing.rules.push({type:'field',network:'tcp',balancerTag:'second_balancer'});
+const b87raw=JSON.stringify(b87), b87q={fallback:'true',finalmask:'extended'};
+const b87old=vm.createContext({...common});
+const b87oldSwift=execFileSync('git',['show','db949ec90ee5cbd30fbfa6333b7de9e71a0de2df:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift'],{encoding:'utf8'});
+vm.runInContext(b87oldSwift.split('###"""')[1].split('"""###')[0],b87old);
+const before87=JSON.parse(b87old.__localYcGenerator(JSON.stringify({raw:b87raw,env,query:b87q,policy:{},mode:'generate'})));
+const after87=run(b87raw,env,b87q);
+assert.equal(before87.ok,true,before87.error);
+assert.equal(after87.ok,true,after87.error);
+assert.equal(after87.json,before87.json,'B87 must not change executable graph');
+const projected=preview(b87raw,env,b87q).catalog.filter(r=>r.providerProfileName==='Named Fallback');
+assert.equal(projected.length,3);
+assert.equal(new Set(projected.map(r=>r.logicalIdentity)).size,1);
+assert.ok(projected.every(r=>r.logicalName==='Named Fallback'&&r.logicalRelation==='provider'));
+const spares=projected.filter(r=>r.catalogFallbackRole==='backup');
+assert.equal(spares.length,2);
+assert.ok(spares.every(r=>r.connectionName==='Named Fallback'&&!/^fb/i.test(r.displayName)));
+assert.deepEqual(projected.map(r=>r.id).sort(),JSON.parse(b87old.__localYcGenerator(JSON.stringify({raw:b87raw,env,query:b87q,policy:{},mode:'preview'}))).catalog.filter(r=>r.providerProfileName==='Named Fallback').map(r=>r.id).sort());
+const ambiguous = [node('Name One','ambiguous.example.net'),node('Name Two','ambiguous.example.net'),{...node('fb_-2','ambiguous.example.net'),server_port:444}];
+const unresolved=preview(JSON.stringify(ambiguous),env,{}).catalog.find(r=>r.sourceIdentifier==='fb_-2');
+assert.ok(unresolved);
+assert.match(unresolved.connectionName,/^Резервный · /);
+assert.notEqual(unresolved.logicalIdentity,preview(JSON.stringify(ambiguous),env,{}).catalog.find(r=>r.sourceIdentifier==='Name One').logicalIdentity);
+console.log('B87_FALLBACK_CATALOG_OK: exact provider references, names, immutable identities and executable JSON, no ambiguous guesses');
+
 assert.ok(explicit.catalog.some(r=>r.sourceJSON.includes('finalmask')));
 assert.ok(!JSON.stringify(explicit.catalog).includes('synthetic-test-key'));
 const repeated=preview(JSON.stringify([...docs,docs[0]]),env,{fallback:'true'});
