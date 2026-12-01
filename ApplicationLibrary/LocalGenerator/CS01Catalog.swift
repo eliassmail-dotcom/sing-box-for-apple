@@ -145,17 +145,22 @@ struct CS01GraphEvidence: Codable {
     let generatedAt: Date
     let coreValidated: Bool?
     let rows: [CS01Row]
-    static func signature(raw: String, env: [String:String], query: [String:String], policy: CS01Policy, compilerDigest: String? = nil) throws -> String {
+    static func signature(raw: String, env: [String:String], query: [String:String], policy: CS01Policy, compilerDigest: String? = nil, includeApplicationBuild: Bool = true) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let compiler = try compilerDigest ?? CS01Store.snapshotDigest(LocalGeneratorBundle.javascript())
         let data = try JSONSerialization.data(withJSONObject: [
             "source":raw, "env":env, "query":query,
             "compiler":compiler,
-            "applicationBuild":Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "",
+            "applicationBuild":includeApplicationBuild ? (Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "") : "",
             "policy":try JSONSerialization.jsonObject(with:encoder.encode(policy))
         ],options:[.sortedKeys])
         return SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
+    }
+    // A profile's applied inputs survive a UI-only OTA. The separate graph
+    // evidence still includes the application build for runtime provenance.
+    static func applicationSignature(raw: String, env: [String:String], query: [String:String], policy: CS01Policy, compilerDigest: String? = nil) throws -> String {
+        try signature(raw: raw, env: env, query: query, policy: policy, compilerDigest: compilerDigest, includeApplicationBuild: false)
     }
     @MainActor static func load(sourceID: UUID, signature: String) -> Self? {
         guard let file = try? LocalGeneratorEngine.privateStorageURL("graph-\(sourceID.uuidString).json"),
