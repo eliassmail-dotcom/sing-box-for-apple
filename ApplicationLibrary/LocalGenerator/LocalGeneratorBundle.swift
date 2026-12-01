@@ -1338,6 +1338,27 @@ function csProcess(snapshot,env,options,policy={}) {
   const compile=(r,alias=false)=>{const field=r.field||'name';if(!fieldsAllowed.includes(field)||r.match==='range'&&field!=='port')throw Error('CS01_INVALID_RULE');return {field,test:csRule(r,alias&&field==='name')};};
   const category=(k,parts,alias)=>{if(!Object.hasOwn(criteria,k))return fields=>alias?nameMatches(fields.name,parts):nameMatchesLiteral(fields.name,parts);const rules=criteria[k];if(!Array.isArray(rules)||rules.length>128)throw Error('CS01_INVALID_RULE');const tests=rules.map(r=>compile(r,alias));return fields=>tests.some(t=>t.test(fields[t.field]));};
   const W=category('white',autoW,true), R=category('russia',autoR,false), G=category('gemini',autoG,false), E=category('exclude',autoE,true);
+  // Source pool admission is a separate policy layer. It may restrict
+  // eligible category members but cannot bypass a global deny, technical
+  // validation, feature flags, or the disjoint Russia/White/Base topology.
+  const scopedRules=key=>{
+    if(!Object.hasOwn(criteria,key))return [];
+    const rules=criteria[key];
+    if(!Array.isArray(rules)||rules.length>128)throw Error('CS01_INVALID_RULE');
+    return rules.map(r=>{if(!['include','exclude'].includes(r.action))throw Error('CS01_INVALID_RULE');return {...r,...compile(r)};});
+  };
+  const admission=key=>{
+    const rules=scopedRules(key), include=rules.filter(r=>r.action==='include'), exclude=rules.filter(r=>r.action==='exclude');
+    return fields=>(!include.length||include.some(r=>r.test(fields[r.field])))&&!exclude.some(r=>r.test(fields[r.field]));
+  };
+  const baseRule=admission('base'), poolRules=Object.fromEntries(['base','white','russia','gemini'].map(k=>[k,admission('pool:'+k)]));
+  const technicalRules=scopedRules('technical');
+  if(technicalRules.some(r=>r.field!=='profileName'))throw Error('CS01_INVALID_RULE');
+  const projectedProfiles=profiles.map(p=>{
+    const matching=technicalRules.filter(r=>r.test(p.title));
+    return {...p,technical:matching.some(r=>r.action==='exclude')?false:matching.some(r=>r.action==='include')?true:p.technical};
+  });
+  const technicalByProfile=new Map(projectedProfiles.map(p=>[p.id,p.technical]));
   const explicitExclusions=Object.hasOwn(criteria,'exclude');
   const exclusionRules=explicitExclusions?criteria.exclude.map(r=>{
     const scope=r.exclusionScope||'all';
@@ -1360,6 +1381,11 @@ function csProcess(snapshot,env,options,policy={}) {
     const auto={white:W(fields),russia:R(fields),gemini:G(fields)};
     const w=o.white??auto.white, ru=o.russia??auto.russia, g=o.gemini??auto.gemini;
     const actualRussia=options.ruchain===true&&ru;
+    const technical=technicalByProfile.get(r.profileID)??r.profileTechnical??false;
+    const catalogBaseMatch=baseRule(fields);
+    const pool=actualRussia?'russia':w?'white':'base';
+    const poolAllowed=poolRules[pool](fields)&&(pool!=='base'||catalogBaseMatch);
+    const geminiAllowed=g&&poolRules.gemini(fields);
     const defaultRussia=nameMatchesLiteral(name,autoR), defaultWhite=nameMatches(name,autoW);
     const explicitRussia=ru!==defaultRussia, explicitWhite=w!==defaultWhite;
     const defaultNameExclusion=!ru&&E(fields)&&!(explicitRussia&&defaultRussia&&!nameMatches(name,autoE.filter(p=>!autoR.includes(p))));
@@ -1384,29 +1410,35 @@ function csProcess(snapshot,env,options,policy={}) {
     else if(options.noXhttp&&transport==='xhttp')profileReason='no_xhttp';
     else if(w&&options.white===false)profileReason='white_disabled';
     else if(ru&&!actualRussia&&(explicitRussia||nameMatches(name,autoE)))profileReason='russia_transport_only';
+    else if(!poolAllowed)profileReason='pool_rule';
     // The historic independent Gemini bridge ignored the legacy main-pool
     // name exclusion for Russia. An explicit user exclusion always wins.
     const bridgeCandidate=options.gmode===true&&!options.ruchain&&ru&&!w&&(explicitExclusions||o.russia===true||!nameMatches(name,['выбор','осталось','список','списки']));
     if(supportReason||userReason)bridgeReason=supportReason||userReason;
     else if(!r.legacy&&o.enabled!==true)bridgeReason=profileReason;
     else if(options.noXhttp&&transport==='xhttp')bridgeReason='no_xhttp';
+    if(!poolRules.russia(fields))bridgeReason='pool_rule';
     const useBridge=bridgeCandidate&&!bridgeReason;
     let main=!supportReason&&!userReason&&!profileReason;
     if(main&&options.dedup===true&&o.enabled!==true){
       const family=name.replace(/ #\d+$/,'').toLocaleLowerCase('ru-RU');
-      const key=JSON.stringify([family,actualRussia,w,options.gmode===true&&(g!==nameMatchesLiteral(name,autoG)?g:nameMatches(name,autoG)),createArchiveFingerprint({...n,sourceFinalMask:n.sourceFinalMask,sourceFinalMaskExt:n.sourceFinalMaskExt})]);
+      const key=JSON.stringify([family,actualRussia,w,options.gmode===true&&(geminiAllowed!==nameMatchesLiteral(name,autoG)?geminiAllowed:nameMatches(name,autoG)),createArchiveFingerprint({...n,sourceFinalMask:n.sourceFinalMask,sourceFinalMaskExt:n.sourceFinalMaskExt})]);
       if(seen.has(key)){profileReason='dedup';main=false;}else seen.add(key);
     }
     if(main)accepted.push(n);
     if(useBridge)bridge.push(n);
-    decisions.set(n,{id:r.id,white:w,russia:actualRussia,gemini:g,legacy:r.legacy});
+    decisions.set(n,{id:r.id,white:w,russia:actualRussia,gemini:geminiAllowed,legacy:r.legacy});
+    const generatorPools=[];
+    if(main)generatorPools.push(pool);
+    if(useBridge&&!generatorPools.includes('russia'))generatorPools.push('russia');
+    if(main&&!actualRussia&&options.gmode===true&&geminiAllowed)generatorPools.push('gemini');
     const manualLabels=Array.isArray(o.labels)?o.labels.filter(x=>typeof x==='string'&&x.trim()&&x.length<=64):[];
     const excludedLabels=Array.isArray(o.excludedLabels)?o.excludedLabels:[];
     const assignedLabels=[...new Set([...labels.filter(l=>l.test(fields)&&!excludedLabels.includes(l.name)).map(l=>l.name),...manualLabels])];
-    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:r.profileTechnical??false,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||r.catalogFamily||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':(r.catalogFamily||csLogicalFamily(r))?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.catalogName||r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||r.catalogName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',catalogFallbackRole:r.catalogFallbackRole||null,sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
+    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:technical,catalogBase:!userReason&&!w&&!ru&&!technical&&catalogBaseMatch,generatorPools,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||r.catalogFamily||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':(r.catalogFamily||csLogicalFamily(r))?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.catalogName||r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||r.catalogName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',catalogFallbackRole:r.catalogFallbackRole||null,sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
   }
   for(const r of records)rows.push(rowMap.get(r));
-  return {active,rows,profiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
+  return {active,rows,profiles:projectedProfiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
 }
 function csRedactLabel(s){return csRedact(s)}
 function csPrepare(raw,env,options,policy={},captureDocuments=false) {
@@ -3290,7 +3322,19 @@ globalThis.__localYcGenerator=function(payload){
       const id=studio.outboundIDs.get(node.tag);
       if(id){if(!byID.has(id))byID.set(id,[]);byID.get(id).push(csRedact(node));}
     }
-    for(const row of studio.rows){row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);row.included=byID.has(row.id);}
+    const byTag=new Map(profile.outbounds.map(n=>[n.tag,n]));
+    const memberships=new Map();
+    for(const [pool,tag] of [['base','Авто · Базовая'],['white','Авто · Белые'],['russia',RUSSIA_CHAIN.transportAutoTag],['gemini','Gemini • Авто']]){
+      const seen=new Set(), walk=t=>{
+        if(seen.has(t))return;seen.add(t);
+        const item=byTag.get(t);if(!item)return;
+        if(Array.isArray(item.outbounds)){item.outbounds.forEach(walk);return;}
+        const id=studio.outboundIDs.get(t);
+        if(id){if(!memberships.has(id))memberships.set(id,[]);memberships.get(id).push(pool);}
+      };
+      walk(tag);
+    }
+    for(const row of studio.rows){row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);row.included=byID.has(row.id);row.generatorPools=memberships.get(row.id)||[];}
     return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',catalog:studio.rows,profiles:studio.profiles,nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length,generationError:null});
   }catch(e){
     if(input.mode!=='inspect')throw e;
