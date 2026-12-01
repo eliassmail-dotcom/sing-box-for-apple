@@ -677,7 +677,7 @@ struct CS01CatalogView: View {
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack {
-                                            Text(bucket.rows[0].logicalName).font(.subheadline.weight(.medium))
+                                            Text(bucket.rows.first(where: { $0.visibleFallbackRole == "primary" })?.logicalName ?? bucket.rows[0].logicalName).font(.subheadline.weight(.medium))
                                             Spacer()
                                             ForEach(CS01Category.system.filter { c in bucket.rows.contains { row in session.occurrences(row).contains { c.matches($0) } } }) { c in CS01Badge(category: c) }
                                         }
@@ -948,23 +948,34 @@ struct CS01CatalogView: View {
             if groups[id] == nil { order.append(id) }
             groups[id, default: []].append(row)
         }
-        return order.map { ($0, groups[$0] ?? []) }
+        return order.map { id in
+            let rows = groups[id] ?? []
+            // Keep the provider's primary first and its spare variants under it.
+            // Preserve original source order within each role.
+            let sorted = rows.filter { $0.visibleFallbackRole == "primary" }
+                + rows.filter { $0.visibleFallbackRole.isEmpty }
+                + rows.filter { !$0.visibleFallbackRole.isEmpty && $0.visibleFallbackRole != "primary" }
+            return (id, sorted)
+        }
     }
 
     private func nodeLink(_ row: CS01Row, variant: Bool, occurrence: Bool = false) -> some View {
         let peers = occurrence ? [row] : session.occurrences(row)
         let labels = Array(Set(peers.flatMap { $0.labels ?? [] })).sorted()
+        let role = row.visibleFallbackRole
+        let variantName = [role.isEmpty ? nil : (role == "primary" ? "Основной" : "Резервный"),
+                           row.security.uppercased(), row.transport.uppercased()].compactMap { $0 }.joined(separator: " · ")
         return NavigationLink {
             CS01NodeView(session: session, rowID: row.id, onChange: onChange, occurrenceOnly: occurrence)
         } label: {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(variant ? "\(row.security.uppercased()) · \(row.transport.uppercased())" : (!occurrence && session.technicalOnly(row) ? "\(row.protocolName.uppercased()) · \(row.server)" : (occurrence ? row.userFacingName : row.connectionName ?? row.userFacingName)))
+                    Text(variant ? variantName : (!occurrence && session.technicalOnly(row) ? "\(row.protocolName.uppercased()) · \(row.server)" : (occurrence ? row.userFacingName : row.connectionName ?? row.userFacingName)))
                         .font(.subheadline.weight(.medium))
                     Text(variant ? "\(row.server):\(row.port)" : "\(row.protocolName.uppercased()) · \(row.security.uppercased()) · \(row.transport.uppercased())")
                         .font(.caption).foregroundStyle(.secondary)
                     if variant {
-                        let features = (row.fallbackRole.isEmpty ? [] : [row.fallbackRole == "primary" ? "Основной" : "Резервный"]) + (row.features ?? [])
+                        let features = row.features ?? []
                         if !features.isEmpty { Text(features.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
                         if !row.sni.isEmpty { Text("SNI: \(row.sni)").font(.caption2).foregroundStyle(.secondary) }
                     }
@@ -1288,8 +1299,8 @@ struct CS01NodeView: View {
                     LabeledContentBackport("Протокол", value: row.protocolName.uppercased())
                     LabeledContentBackport("SNI", value: row.sni.isEmpty ? "—" : row.sni)
                     LabeledContentBackport("Исходный ID", value: row.sourceIdentifier)
-                    if !row.fallbackRole.isEmpty {
-                        LabeledContentBackport("Fallback", value: row.fallbackRole == "primary" ? "Основной" : "Резервный")
+                    if !row.visibleFallbackRole.isEmpty {
+                        LabeledContentBackport("Fallback", value: row.visibleFallbackRole == "primary" ? "Основной" : "Резервный")
                     }
                     Picker("Представление", selection: $detailLayer) { Text("Исходные").tag("source"); Text("Норм.").tag("normalized"); Text("Итоговые").tag("effective") }.pickerStyle(.segmented)
                     if detailLayer == "effective" {
