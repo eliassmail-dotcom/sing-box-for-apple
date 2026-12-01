@@ -445,18 +445,18 @@ public struct LocalGeneratorView: View {
         let query: [String:String]
         let variables: [String:String]
 
-        static func file(for profile: Profile) throws -> URL {
+        @MainActor static func file(for profile: Profile) throws -> URL {
             guard LocalGeneratorView.isGeneratorOwnedProfile(profile) else {
                 throw LocalGeneratorEngine.GeneratorError.invalidInput("Профиль не создан локальным генератором.")
             }
             return try LocalGeneratorEngine.privateStorageURL("recipe-" + URL(fileURLWithPath: profile.path).lastPathComponent)
         }
-        static func load(for profile: Profile) throws -> Self? {
+        @MainActor static func load(for profile: Profile) throws -> Self? {
             let url = try file(for: profile)
             guard FileManager.default.fileExists(atPath: url.path) else { return nil }
             return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
         }
-        func save(for profile: Profile) throws {
+        @MainActor func save(for profile: Profile) throws {
             try JSONEncoder().encode(self).write(to: Self.file(for: profile), options: [.atomic, .completeFileProtection])
         }
         func source(in settings: CS01Settings) throws -> CS01SourceDescriptor {
@@ -523,7 +523,8 @@ public struct LocalGeneratorView: View {
         } else {
             // Legacy B81/B82 profiles have no source linkage. Only migrate
             // when the current stored subscription reproduces the exact JSON.
-            guard settings.profileName.trimmingCharacters(in: .whitespacesAndNewlines) == profile.name else {
+            guard settings.otherSources.isEmpty,
+                  settings.profileName.trimmingCharacters(in: .whitespacesAndNewlines) == profile.name else {
                 throw LocalGeneratorEngine.GeneratorError.invalidInput("Пересохраните этот профиль в Config Studio один раз, чтобы привязать его к источнику.")
             }
             let candidate = RefreshRecipe(sourceID: settings.sourceID, query: settings.query, variables: settings.variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") })
