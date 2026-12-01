@@ -136,7 +136,7 @@ final class CS01Session: ObservableObject {
         try await LocalGeneratorView.applyCatalogPolicy(profileID: profileID, sourceID: sourceID, raw: raw, expectedSignature: expectedSignature, environments: environments)
     }
 
-    func preview(_ candidate: CS01Store) async throws -> [CS01Row] {
+    func preview(_ candidate: CS01Store, inspectGraph: Bool = false) async throws -> [CS01Row] {
         // A cancelled SwiftUI task may still be unwinding its WebKit call.
         // Wait cooperatively for it rather than start a competing evaluation.
         while busy {
@@ -145,7 +145,8 @@ final class CS01Session: ObservableObject {
         try Task.checkCancellation()
         busy = true
         defer { busy = false }
-        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: true)
+        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: candidate.policy, preview: !inspectGraph, inspect: inspectGraph)
+        if inspectGraph, let error = result.generationError { throw LocalGeneratorEngine.GeneratorError.generation(error) }
         return result.catalog ?? []
     }
 
@@ -580,7 +581,7 @@ struct CS01CatalogView: View {
                 (filter == "unused" && !state.excluded && session.connectionSupported(row) && !session.connectionEligible(row))
             let searchable = session.occurrences(row).map { peer in
                 let categories = CS01Category.system.filter { $0.matches(peer) }.map(\.title).joined(separator: " ")
-                let classification = [categories, peer.isBase ? "Base" : "", peer.profileTechnical == true ? "Technical T" : ""].joined(separator: " ")
+                let classification = [categories, peer.isBase ? "Основные Base" : "", peer.profileTechnical == true ? "Technical T" : ""].joined(separator: " ")
                 return [peer.userFacingName,peer.connectionName ?? "",peer.providerProfileName ?? "",peer.server,String(peer.port),peer.sni,peer.transport,peer.security,peer.protocolName,(peer.features ?? []).joined(separator:" "),(peer.labels ?? []).joined(separator:" "),classification].joined(separator:" ")
             }.joined(separator:" ")
             return status && (search.isEmpty || searchable.localizedCaseInsensitiveContains(search))
@@ -600,7 +601,7 @@ struct CS01CatalogView: View {
             case "category":
                 let peers = session.occurrences(row)
                 var tags = CS01Category.system.filter { category in peers.contains { $0.allowed && category.matches($0) && $0.profileTechnical != true } }.map(\.letter)
-                if peers.contains(where: \.isBase) { tags.insert("Base", at: 0) }
+                if peers.contains(where: \.isBase) { tags.insert("Основные", at: 0) }
                 tags += Array(Set(peers.flatMap { $0.labels ?? [] })).sorted()
                 return tags.isEmpty ? "Без категории" : tags.joined(separator: " · ")
             default: return session.store.name
@@ -643,6 +644,14 @@ struct CS01CatalogView: View {
                     Text("Источник").tag("source"); Text("Страна").tag("country"); Text("Категории").tag("category")
                     Text("Протокол").tag("protocol"); Text("Транспорт").tag("transport"); Text("Защита").tag("security")
                 }
+                Button { action = .classification } label: {
+                    HStack {
+                        Label("Правила классификации", systemImage: "slider.horizontal.3")
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    }
+                }.disabled(!session.ready || session.busy)
+                .accessibilityIdentifier("cs01.classification.open")
             }
             if filter == "technical" {
                 Section("Технические профили провайдера") {
@@ -898,7 +907,7 @@ struct CS01CatalogView: View {
             Label("Фильтрация подписки", systemImage: "line.3.horizontal.decrease.circle")
         }.disabled(!session.ready || session.busy)
         Button { action = .classification } label: {
-            Label("Классификация", systemImage: "tag")
+            Label("Правила классификации", systemImage: "tag")
         }.disabled(!session.ready || session.busy)
         Divider()
         Button { collapseAll(true) } label: { Label("Свернуть все", systemImage: "chevron.up") }
@@ -1001,6 +1010,36 @@ struct CS01CatalogView: View {
     }
 }
 
+// UI names are independent of stable executable outbound tags.
+private enum CS01GeneratorPool: String, CaseIterable, Identifiable {
+    case base, white, russia, gemini
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .base: "Авто · Основные"
+        case .white: "Авто · Белые"
+        case .russia: "Авто · Россия"
+        case .gemini: "Gemini"
+        }
+    }
+    var defaults: String {
+        switch self {
+        case .base: "Разрешённые и совместимые основные выходы"
+        case .white: "Разрешённые W при включённых белых списках"
+        case .russia: "Разрешённый российский транспорт для цепочек и Gemini"
+        case .gemini: "Совместимые G при включённом Gemini"
+        }
+    }
+    var help: String {
+        switch self {
+        case .base: "Дополнительные условия допуска к основному пулу. Отбор также меняет список ручного выбора и выходы цепочки через Россию: они по контракту генератора используют этот же пул."
+        case .white: "Дополнительные условия допуска к белому пулу и его ручному выбору. Не включают отключённый White и не переносят узлы из других категорий."
+        case .russia: "Дополнительные условия допуска к российскому транспорту, включая ручной первый хоп и независимый мост Gemini. Не обходят запрет подключения."
+        case .gemini: "Дополнительные условия допуска G-выходов в Gemini. Остальные пулы и ручной выбор Стратегии не меняются."
+        }
+    }
+}
+
 @MainActor
 struct CS01ClassificationView: View {
     @ObservedObject var session: CS01Session
@@ -1009,7 +1048,22 @@ struct CS01ClassificationView: View {
     @State private var newLabel = ""
     var body: some View {
         List {
-            Section {
+            Section("Категории") {
+                NavigationLink {
+                    CS01RulesView(session: session, category: nil, variables: variables, onChange: onChange,
+                                  scopeKey: "base", scopeTitle: "Основные",
+                                  scopeHelp: "По умолчанию: разрешённые подключения без W, R и T. G совместима с Основными. Дополнительные условия уточняют эту категорию и допуск к основному пулу; не переносят узлы из W/R.")
+                } label: {
+                    HStack {
+                        Image(systemName: "square.stack").foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Основные")
+                            Text("Разрешённые без W, R и T").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("\(session.uniqueCount(where: { $0.isBase }))").foregroundStyle(.secondary)
+                    }
+                }
                 ForEach(CS01Category.system) { c in
                     NavigationLink {
                         CS01RulesView(session: session, category: c, variables: variables, onChange: onChange)
@@ -1025,11 +1079,46 @@ struct CS01ClassificationView: View {
                         }
                     }
                 }
-                HStack {
-                    VStack(alignment: .leading) { Text("Base"); Text("Разрешённые без W, R и T").font(.caption).foregroundStyle(.secondary) }
-                    Spacer()
-                    Text("\(session.uniqueCount(where: { $0.isBase }))")
+                NavigationLink {
+                    CS01RulesView(session: session, category: nil, variables: variables, onChange: onChange,
+                                  scopeKey: "technical", scopeTitle: "Технические профили",
+                                  scopeHelp: "Встроенное распознавание: служебные, информационные и автоматические профили провайдера по структуре подписки. Дополнительные условия по имени профиля отмечают или снимают T в каталоге. Это не включает и не отключает VPN-подключения.")
+                } label: {
+                    HStack {
+                        Text("T").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        VStack(alignment: .leading) {
+                            Text("Технические профили")
+                            Text("Структура провайдера и правила имени").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("\(session.technicalProfiles.count)").foregroundStyle(.secondary)
+                    }
                 }
+                NavigationLink {
+                    CS01RulesView(session: session, category: .exclude, variables: variables, onChange: onChange)
+                } label: { Label("Встроенные исключения", systemImage: "minus.circle") }
+                NavigationLink {
+                    CS01RulesView(session: session, category: nil, variables: variables, onChange: onChange)
+                } label: { Label("Фильтрация подписки", systemImage: "line.3.horizontal.decrease.circle") }
+            }
+            Section("Группы генератора") {
+                ForEach(CS01GeneratorPool.allCases) { pool in
+                    NavigationLink {
+                        CS01RulesView(session: session, category: nil, variables: variables, onChange: onChange,
+                                      scopeKey: "pool:" + pool.rawValue, scopeTitle: pool.title, scopeHelp: pool.help + " По умолчанию: " + pool.defaults + ".")
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(pool.title)
+                                Text(pool.defaults).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("\(session.uniqueCount(where: { ($0.generatorPools ?? []).contains(pool.rawValue) }))")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Text("Состав рассчитывается для текущих параметров генератора. Откройте группу для предпросмотра точного графа. Сохранённые условия применяются к привязанному профилю кнопкой «Применить изменения».").font(.caption).foregroundStyle(.secondary)
             }
             Section("Пользовательские метки") {
                 ForEach(session.store.criteria.keys.filter { $0.hasPrefix("label:") }.sorted(), id: \.self) { key in
@@ -1047,12 +1136,7 @@ struct CS01ClassificationView: View {
                 }
                 Text("Метки не изменяют маршрутизацию или назначение W/R/G.").font(.caption).foregroundStyle(.secondary)
             }
-            Section {
-                NavigationLink {
-                    CS01RulesView(session: session, category: .exclude, variables: variables, onChange: onChange)
-                } label: { Label("Встроенные исключения", systemImage: "minus.circle") }
-            } footer: { Text("Base — разрешённые подключения без W, R и T. G не исключает из Base. T — признак профиля, не правило генерации.") }
-        }.navigationTitle("Классификация").navigationBarTitleDisplayMode(.inline)
+        }.navigationTitle("Правила классификации").navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -1063,6 +1147,12 @@ struct CS01RulesView: View {
     let variables: [String: String]
     let onChange: () -> Void
     var labelName: String? = nil
+    var scopeKey: String? = nil
+    var scopeTitle: String? = nil
+    var scopeHelp: String? = nil
+    private var isPool: Bool { scopeKey?.hasPrefix("pool:") == true }
+    private var isTechnicalScope: Bool { scopeKey == "technical" }
+    private var editableActions: Bool { scopeKey != nil || (category == nil && labelName == nil) }
     @State private var draft: [CS01Rule] = []
     @State private var initialized = false
     @State private var previewRows: [CS01Row] = []
@@ -1072,6 +1162,9 @@ struct CS01RulesView: View {
 
     private var selectedRows: [CS01Row] {
         let matching = previewRows.filter { row in
+            if scopeKey == "base" { return row.isBase }
+            if scopeKey == "technical" { return row.profileTechnical == true }
+            if let scopeKey, isPool { return (row.generatorPools ?? []).contains(String(scopeKey.dropFirst(5))) }
             if let labelName { return (row.labels ?? []).contains(labelName) }
             if category == .exclude { return row.exclusionMatched ?? ["built_in_name","service_marker","exclude_filter"].contains(row.userReason ?? row.reason) }
             if let category { return category.matches(row) && row.profileTechnical != true }
@@ -1082,10 +1175,10 @@ struct CS01RulesView: View {
     }
     private var previewCounts: some View {
         let fingerprints = Set(selectedRows.map(\.fingerprint))
-        let scoped = category != nil || labelName != nil ? previewRows.filter { fingerprints.contains($0.fingerprint) } : previewRows
+        let scoped = category != nil || labelName != nil || scopeKey != nil ? previewRows.filter { fingerprints.contains($0.fingerprint) } : previewRows
         let summary = CS01CatalogSummary(rows:scoped)
         return HStack(spacing:8) {
-            metric(category == .exclude ? "Совпало" : category != nil || labelName != nil ? "Назначено" : "Получено",summary.total)
+            metric(category == .exclude ? "Совпало" : category != nil || labelName != nil || scopeKey != nil ? "Назначено" : "Получено",summary.total)
             Spacer(minLength:0)
             metric("Разрешено",summary.allowed)
             Spacer(minLength:0)
@@ -1102,22 +1195,29 @@ struct CS01RulesView: View {
     }
     private var candidate: CS01Store {
         var copy = session.store
-        if let labelName { copy.criteria["label:" + labelName] = draft }
+        if let scopeKey { copy.criteria[scopeKey] = draft }
+        else if let labelName { copy.criteria["label:" + labelName] = draft }
         else if let category { copy.criteria[category.rawValue] = draft }
         else { copy.filters = draft }
         return copy
     }
     var body: some View {
         List {
+            if let scopeHelp {
+                Section("Встроенная логика") { Text(scopeHelp).font(.subheadline) }
+            }
             Section {
                 ForEach($draft) { $rule in
                     VStack(alignment: .leading, spacing: 8) {
-                        if category == nil && labelName == nil {
-                            Picker("Действие", selection: $rule.action) { Text("Включить").tag("include"); Text("Исключить").tag("exclude") }
+                        if editableActions {
+                            Picker("Действие", selection: $rule.action) {
+                                Text(isTechnicalScope ? "Отметить T" : "Включить").tag("include")
+                                Text(isTechnicalScope ? "Снять T" : "Исключить").tag("exclude")
+                            }
                         }
                         Group {
                             Picker("Параметр", selection: $rule.field) {
-                                ForEach([("connectionName","Название подключения"),("profileName","Имя профиля"),("name","Тег вхождения (прежнее правило)"),("protocol","Протокол"),("transport","Транспорт"),("security","Защита"),("server","Сервер"),("sni","SNI"),("port","Порт")], id: \.0) { item in Text(item.1).tag(item.0) }
+                                ForEach(isTechnicalScope ? [("profileName","Имя профиля")] : [("connectionName","Название подключения"),("profileName","Имя профиля"),("name","Тег вхождения (прежнее правило)"),("protocol","Протокол"),("transport","Транспорт"),("security","Защита"),("server","Сервер"),("sni","SNI"),("port","Порт")], id: \.0) { item in Text(item.1).tag(item.0) }
                             }.onChange(of: rule.field) { field in rule.match = field == "port" ? "range" : "contains" }
                         }
                         Picker("Совпадение", selection: $rule.match) {
@@ -1136,12 +1236,13 @@ struct CS01RulesView: View {
                         }
                     }.padding(.vertical, 4)
                 }.onDelete { draft.remove(atOffsets: $0) }
-                Button { draft.append(CS01Rule(field:"connectionName")) } label: { Label("Добавить условие", systemImage: "plus.circle") }
+                Button { draft.append(CS01Rule(field: isTechnicalScope ? "profileName" : "connectionName", action: scopeKey == nil ? "exclude" : "include")) } label: { Label("Добавить условие", systemImage: "plus.circle") }
                 if !draft.isEmpty { Button("Удалить все условия", role: .destructive) { draft.removeAll() } }
             } footer: {
-                Text(category == .exclude ? "Все встроенные исключения можно изменить или удалить. Пустой список отключает эти правила. Ручные назначения и технические ограничения остаются в силе." : category == nil && labelName == nil ? "Включающие условия одного поля объединяются через ИЛИ, разные поля — через И. Исключение по любому условию убирает узел." : "Достаточно совпадения с одним критерием. Ручное назначение имеет приоритет.")
+                Text(scopeKey != nil ? (isTechnicalScope ? "Совпадение условия «Отметить T» присваивает T, «Снять T» имеет приоритет. Без условий действует встроенное распознавание." : "Без дополнительных условий допускаются все подходящие подключения. Условия включения объединяются через ИЛИ, исключение имеет приоритет. Не обходят общие запреты.") : category == .exclude ? "Все встроенные исключения можно изменить или удалить. Пустой список отключает эти правила. Ручные назначения и технические ограничения остаются в силе." : category == nil && labelName == nil ? "Включающие условия одного поля объединяются через ИЛИ, разные поля — через И. Исключение по любому условию убирает узел." : "Достаточно совпадения с одним критерием. Ручное назначение имеет приоритет.")
             }
-            Section("Предпросмотр") {
+            Section(isPool ? "Предпросмотр фактического состава" : "Предпросмотр") {
+                if isPool { Text("Текущие параметры генератора; выключенная группа отсутствует.").font(.caption).foregroundStyle(.secondary) }
                 if checking { ProgressView() }
                 if let error { Text(error).font(.footnote).foregroundStyle(.red) }
                 previewCounts
@@ -1156,13 +1257,14 @@ struct CS01RulesView: View {
                 Button("Восстановить встроенные настройки") {
                     draft = category.map { CS01Store.defaults($0.rawValue, variables: variables) } ?? []
                     var copy = session.store
-                    if let labelName { copy.criteria["label:" + labelName] = [] }
+                    if let scopeKey { copy.criteria.removeValue(forKey: scopeKey) }
+                    else if let labelName { copy.criteria["label:" + labelName] = [] }
                     else if let category { copy.criteria.removeValue(forKey: category.rawValue) } else { copy.filters = [] }
                     Task { if await session.apply(copy) { onChange() } }
                 }.disabled(saving || session.busy)
             }
         }
-        .navigationTitle(labelName ?? category?.title ?? "Фильтрация")
+        .navigationTitle(scopeTitle ?? labelName ?? category?.title ?? "Фильтрация")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -1182,7 +1284,7 @@ struct CS01RulesView: View {
         }
         .onAppear {
             guard !initialized else { return }
-            draft = labelName.map { session.store.criteria["label:" + $0] ?? [] } ?? (category.map { session.store.criteria[$0.rawValue] ?? CS01Store.defaults($0.rawValue, variables: variables) } ?? session.store.filters)
+            draft = scopeKey.map { session.store.criteria[$0] ?? [] } ?? labelName.map { session.store.criteria["label:" + $0] ?? [] } ?? (category.map { session.store.criteria[$0.rawValue] ?? CS01Store.defaults($0.rawValue, variables: variables) } ?? session.store.filters)
             previewRows = session.rows; initialized = true
         }
         .task(id: draft) {
@@ -1190,7 +1292,7 @@ struct CS01RulesView: View {
             checking = true
             do {
                 try await Task.sleep(nanoseconds: 300_000_000)
-                let rows = try await session.preview(candidate)
+                let rows = try await session.preview(candidate, inspectGraph: isPool)
                 guard !Task.isCancelled else { return }
                 previewRows = rows; error = nil; checking = false
             } catch {
@@ -1260,7 +1362,7 @@ struct CS01NodeView: View {
                             }
                         }
                     }
-                    if row.isBase { Text("Base").font(.caption).foregroundStyle(.secondary) }
+                    if row.isBase { Text("Основные").font(.caption).foregroundStyle(.secondary) }
                     Button("Сбросить ручные назначения") { manual = CS01Override() }
                 }
                 Section("Пользовательские метки") {
