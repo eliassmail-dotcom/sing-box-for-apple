@@ -26,6 +26,7 @@ public struct LocalGeneratorView: View {
     @State private var isCreating = false
     @State private var resultJSON = ""
     @State private var resultSignature: Data?
+    @State private var resultGraphSignature: String?
     @State private var exportURL: URL?
     @State private var resultOrigin = ""
     @State private var resultNodes = 0
@@ -306,6 +307,7 @@ public struct LocalGeneratorView: View {
         isGenerating = true
         resultJSON = ""
         resultSignature = nil
+        resultGraphSignature = nil
         if let exportURL { try? FileManager.default.removeItem(at: exportURL) }
         exportURL = nil
         defer { isGenerating = false }
@@ -359,6 +361,7 @@ public struct LocalGeneratorView: View {
             }
             resultJSON = json
             resultSignature = inputSignature
+            resultGraphSignature = evidenceSignature
             resultOrigin = origin
             resultNodes = generated.nodeCount ?? 0
             exportURL = url
@@ -418,7 +421,7 @@ public struct LocalGeneratorView: View {
             defer { environments.profileUpdate.send() }
             try refreshRecipe.save(for: profile)
             if start {
-                try await activate(profile)
+                try await Self.activate(profile, environments: environments)
                 alert = AlertState(title: "VPN запущен", message: "«\(name)» — локальный профиль. Яндекс Функция не использовалась.")
             } else {
                 alert = AlertState(title: "Профиль создан", message: "«\(name)» добавлен в список. Текущий VPN не изменён.")
@@ -444,6 +447,10 @@ public struct LocalGeneratorView: View {
         let sourceID: UUID
         let query: [String:String]
         let variables: [String:String]
+        // Optional for lossless decoding of B83/B84 recipes. Missing means unknown, not applied.
+        var appliedSignature: String? = nil
+
+        func needsApply(_ signature: String) -> Bool { appliedSignature != signature }
 
         @MainActor static func file(for profile: Profile) throws -> URL {
             guard LocalGeneratorView.isGeneratorOwnedProfile(profile) else {
@@ -477,7 +484,7 @@ public struct LocalGeneratorView: View {
     }
 
     private var refreshRecipe: RefreshRecipe {
-        RefreshRecipe(sourceID: sourceID, query: query, variables: variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") })
+        RefreshRecipe(sourceID: sourceID, query: query, variables: variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }, appliedSignature: resultGraphSignature)
     }
 
     private func replaceWithRefreshRecipe(_ profile: Profile, json: String, start: Bool) async throws {
@@ -485,7 +492,7 @@ public struct LocalGeneratorView: View {
         let old = try Self.savedBytes(file)
         try refreshRecipe.save(for: profile)
         do {
-            try await replaceGeneratedProfile(profile, json: json, start: start)
+            try await Self.replaceGeneratedProfile(profile, json: json, start: start, environments: environments)
         } catch {
             try Self.restoreBytes(old, to: file)
             throw error
@@ -517,7 +524,7 @@ public struct LocalGeneratorView: View {
         let previousJSON = try await profile.readAsync()
         let oldUpdated = profile.lastUpdated
         let engine = LocalGeneratorEngine()
-        let recipe: RefreshRecipe
+        var recipe: RefreshRecipe
         if let saved = try RefreshRecipe.load(for: profile) {
             recipe = saved
         } else {
@@ -571,6 +578,7 @@ public struct LocalGeneratorView: View {
         }
         store.updatePassports(graph)
         let evidence = try CS01GraphEvidence(signature: CS01GraphEvidence.signature(raw: loaded.sourceBody, env: env, query: recipe.query, policy: store.policy), generatedAt: Date(), coreValidated: true, rows: graph)
+        recipe.appliedSignature = evidence.signature
         let snapshot = try LocalGeneratorEngine.freshSnapshotData(loaded, url: url, variables: env)
         let latest = try CS01Settings.load()
         let currentJSON = try await profile.readAsync()
@@ -615,7 +623,66 @@ public struct LocalGeneratorView: View {
         }
     }
 
-    private func replaceGeneratedProfile(_ profile: Profile, json: String, start: Bool) async throws {
+    // Apply the exact accepted catalog, without downloading a newer subscription
+    // or substituting the current global generator options for a profile's recipe.
+    static func applyCatalogPolicy(profileID: Int64, sourceID: UUID, raw: String, expectedSignature: String, environments: ExtensionEnvironments) async throws {
+        guard !dashboardRefreshInProgress, environments.remoteServer == nil else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Обновление профиля уже выполняется или недоступно.")
+        }
+        dashboardRefreshInProgress = true
+        defer { dashboardRefreshInProgress = false }
+        let settings = try CS01Settings.load()
+        guard settings.sourceID == sourceID,
+              let profile = try await ProfileManager.get(profileID), isGeneratorOwnedProfile(profile),
+              var recipe = try RefreshRecipe.load(for: profile), recipe.sourceID == sourceID,
+              recipe.query["platform"] != "windows", CS01Store.exists(sourceID.uuidString) else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Выбранный профиль не привязан к этой подписке.")
+        }
+        let source = settings.active
+        let env = recipe.environment(for: source)
+        let storeURL = try LocalGeneratorEngine.privateStorageURL("cs01-\(sourceID.uuidString).json")
+        let snapshotURL = try LocalGeneratorEngine.privateStorageURL("snapshot-\(sourceID.uuidString).json")
+        let recipeURL = try RefreshRecipe.file(for: profile)
+        let watched = [storeURL, snapshotURL, recipeURL]
+        let before = try watched.map { try savedBytes($0) }
+        let store = try CS01Store.load(sourceID.uuidString)
+        let signature = try CS01GraphEvidence.signature(raw: raw, env: env, query: recipe.query, policy: store.policy)
+        guard signature == expectedSignature else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Настройки изменились. Повторите применение.")
+        }
+        let previousJSON = try await profile.readAsync()
+        let previousSelection = await SharedPreferences.selectedProfileID.get()
+        let generated = try await LocalGeneratorEngine().execute(variables: env, subscription: raw, query: recipe.query, policy: store.policy)
+        guard let json = generated.json,
+              try await LocalGeneratorEngine.validateGraph(json, query: recipe.query) == true else {
+            throw LocalGeneratorEngine.GeneratorError.generation("CORE_CONFIG_VALIDATION_FAILED")
+        }
+        try Task.checkCancellation()
+        let latest = try CS01Settings.load()
+        let currentJSON = try await profile.readAsync()
+        guard latest.active == source,
+              try watched.map({ try savedBytes($0) }) == before,
+              currentJSON == previousJSON,
+              await SharedPreferences.selectedProfileID.get() == previousSelection,
+              let currentProfile = try await ProfileManager.get(profileID),
+              currentProfile.path == profile.path, currentProfile.type == profile.type else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник, профиль или выбор VPN изменились. Повторите применение.")
+        }
+        recipe.appliedSignature = signature
+        try recipe.save(for: currentProfile)
+        do {
+            // Existing atomic write, validation and rollback path. Never start or
+            // select another VPN: only reload the selected, connected profile.
+            try await replaceGeneratedProfile(currentProfile, json: json, start: false, environments: environments)
+        } catch {
+            do { try restoreBytes(before[2], to: recipeURL) }
+            catch { throw LocalGeneratorEngine.GeneratorError.generation("PROFILE_UPDATE_ROLLBACK_FAILED") }
+            throw error
+        }
+        environments.profileUpdate.send()
+    }
+
+    private static func replaceGeneratedProfile(_ profile: Profile, json: String, start: Bool, environments: ExtensionEnvironments) async throws {
         let configFile = FilePath.sharedDirectory.appendingPathComponent(profile.path)
         let oldData = try await BlockingIO.run { try Data(contentsOf: configFile) }
         let selected = await SharedPreferences.selectedProfileID.get() == profile.mustID
@@ -632,7 +699,7 @@ public struct LocalGeneratorView: View {
             profile.lastUpdated = Date()
             try await ProfileManager.update(profile)
             if start || (selected && connected) {
-                try await activate(profile, restoreConfigOnFailure: restore)
+                try await activate(profile, environments: environments, restoreConfigOnFailure: restore, startIfDisconnected: start)
             }
         } catch {
             let originalError = error
@@ -649,9 +716,18 @@ public struct LocalGeneratorView: View {
 
     /// Reuse the established transactional selection/reload behavior. The
     /// previous profile stays in the database and is restored on failure.
-    private func activate(_ profile: Profile, restoreConfigOnFailure: (() async throws -> Void)? = nil) async throws {
+    private static func activate(_ profile: Profile, environments: ExtensionEnvironments, restoreConfigOnFailure: (() async throws -> Void)? = nil, startIfDisconnected: Bool = true) async throws {
         guard let id = profile.id, environments.remoteServer == nil else {
             throw LocalGeneratorEngine.GeneratorError.invalidInput("Локальный запуск недоступен в режиме удалённого управления.")
+        }
+        if !startIfDisconnected {
+            guard await SharedPreferences.selectedProfileID.get() == id else {
+                throw LocalGeneratorEngine.GeneratorError.generation("PROFILE_SELECTION_CHANGED")
+            }
+            if environments.extensionProfile?.status == .disconnected { return }
+            guard environments.extensionProfile?.status == .connected else {
+                throw LocalGeneratorEngine.GeneratorError.generation("VPN_STATE_CHANGED")
+            }
         }
         if environments.extensionProfile == nil || environments.extensionProfile?.status == .invalid {
             try await ExtensionProfile.install()
@@ -670,8 +746,10 @@ public struct LocalGeneratorView: View {
             }
             if wasConnected {
                 try await tunnel.reloadService()
-            } else {
+            } else if startIfDisconnected {
                 try await tunnel.start()
+            } else {
+                throw LocalGeneratorEngine.GeneratorError.generation("VPN_STATE_CHANGED")
             }
             guard tunnel.status.isConnectedStrict else {
                 throw LocalGeneratorEngine.GeneratorError.generation("VPN_NOT_CONNECTED")
