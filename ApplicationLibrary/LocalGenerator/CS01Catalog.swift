@@ -86,6 +86,9 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let reason: String
     let logicalName: String
     let fallbackRole: String
+    // Presentation role is optional to preserve archived B86 occurrence identity.
+    var catalogFallbackRole: String? = nil
+    var visibleFallbackRole: String { catalogFallbackRole ?? fallbackRole }
     let sourceJSON: String
     let normalizedJSON: String
     let effectiveJSON: String?
@@ -116,7 +119,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
         case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, displayName, sourceIdentifier, protocolName = "protocol"
         case profileID, profileTechnical, profilePosition, occurrenceMatch, connectionName, providerProfileName
         case transport, security, server, port, sni, white, russia, gemini
-        case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, sourceJSON, normalizedJSON, effectiveJSON
+        case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, catalogFallbackRole, sourceJSON, normalizedJSON, effectiveJSON
         case present, userAllowed, userReason, exclusionMatched, supported, supportReason, profileEligible, profileReason, included, logicalRelation, labels
     }
     var reasonText: String { Self.describe(reason) }
@@ -632,6 +635,15 @@ struct CS01Store: Codable {
         let active = records.indices.filter { records[$0].missingSince == nil }
         let groups = Dictionary(grouping:active,by:{records[$0].fingerprint})
         var assignments:[String:UUID] = [:], family:[UUID:String] = [:]
+        var fallbackMembers = Set<UUID>(), primaryMembers = Set<UUID>()
+        var providerFamilies: [String: Set<UUID>] = [:]
+        for i in active {
+            let record = records[i]
+            if let row = record.lastSnapshot, row.profileTechnical != true,
+               row.logicalRelation == "provider", let key = row.logicalIdentity, let profile = record.providerProfileID {
+                providerFamilies[key, default: []].insert(profile)
+            }
+        }
         for (fingerprint,indices) in groups.sorted(by:{$0.key<$1.key}) {
             let ordinary = indices.filter { records[$0].lastSnapshot?.profileTechnical != true }
             let representative = (ordinary.isEmpty ? indices : ordinary)[0]
@@ -670,7 +682,16 @@ struct CS01Store: Codable {
             assignments[fingerprint] = id
             if row?.logicalRelation == "provider", let profile = records[representative].providerProfileID {
                 family[id] = "provider:" + profile.uuidString
-            } else if let key = row?.logicalIdentity { family[id] = key }
+            } else if let key = row?.logicalIdentity {
+                // A proven alias can refer to an explicit provider family in
+                // another source profile. Join only a single stable parent.
+                if row?.catalogFallbackRole == "backup", let parents = providerFamilies[key], parents.count == 1,
+                   let parent = parents.first {
+                    family[id] = "provider:" + parent.uuidString
+                } else { family[id] = key }
+            }
+            if row?.visibleFallbackRole == "backup" { fallbackMembers.insert(id) }
+            if row?.visibleFallbackRole == "primary" { primaryMembers.insert(id) }
             used.insert(id)
         }
         // New variants may join exactly one established family. A family
@@ -680,6 +701,22 @@ struct CS01Store: Codable {
             let members = stored.indices.filter { ids.contains(stored[$0].id) }
             let oldGroups = Set(members.filter{established.contains(stored[$0].id)}.map{stored[$0].logicalID})
             if oldGroups.count > 1 {
+                // Repair an already persisted split only with proven fallback
+                // evidence, no unrelated live children and identical (empty)
+                // inherited group policies. Never silently broaden a veto or
+                // merge conflicting user assignments. Connection and occurrence
+                // IDs, their manual overrides and archived groups stay intact.
+                let memberIDs = Set(members.map { stored[$0].id })
+                let closed = stored.filter { used.contains($0.id) && oldGroups.contains($0.logicalID) }
+                    .allSatisfy { memberIDs.contains($0.id) }
+                if !fallbackMembers.isDisjoint(with: memberIDs), closed, oldGroups.allSatisfy({ groupManual($0).isEmpty }) {
+                    let primary = members.filter { primaryMembers.contains(stored[$0].id) && established.contains(stored[$0].id) }
+                        .sorted { stored[$0].firstSeenAt < stored[$1].firstSeenAt }
+                    let logical = primary.first.map { stored[$0].logicalID } ?? oldGroups.sorted { $0.uuidString < $1.uuidString }[0]
+                    index[key] = logical
+                    for i in members { stored[i].logicalID = logical }
+                    continue
+                }
                 identityDiagnostics?.append("Неоднозначный логический узел: " + (members.first.map{stored[$0].canonicalName} ?? ""))
                 for i in members where !established.contains(stored[i].id) { stored[i].logicalID = UUID() }
                 continue
