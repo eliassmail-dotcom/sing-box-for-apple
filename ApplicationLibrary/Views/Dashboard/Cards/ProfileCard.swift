@@ -198,12 +198,21 @@ public struct ProfileCard: View {
         HStack(spacing: actionButtonSpacing) {
             editButton(for: profile)
 
-            if profile.type == .remote {
+            if Self.canRefresh(profile.origin) {
                 updateButton(for: profile)
             }
 
             shareMenu(for: profile)
         }
+    }
+
+    static func canRefresh(_ profile: Profile) -> Bool {
+        if profile.type == .remote { return true }
+        #if os(iOS)
+            return LocalGeneratorView.isGeneratorOwnedProfile(profile)
+        #else
+            return false
+        #endif
     }
 
     private func editButton(for profile: ProfilePreview) -> some View {
@@ -245,6 +254,7 @@ public struct ProfileCard: View {
         #endif
         .actionButtonStyle()
         .disabled(viewModel.isUpdating)
+        .accessibilityLabel("Обновить конфигурацию")
     }
 
     @ViewBuilder
@@ -412,7 +422,7 @@ public struct ProfileCard: View {
                     .foregroundColor(.primary)
             }
 
-            if profile.type == .remote, let lastUpdated = profile.lastUpdated {
+            if Self.canRefresh(profile.origin), let lastUpdated = profile.lastUpdated {
                 HStack(spacing: 4) {
                     Image(systemName: "clock.fill")
                         .font(.system(size: 12))
@@ -501,10 +511,16 @@ extension ProfileCard {
             defer { isUpdating = false }
 
             do {
-                try await profile.updateRemoteProfile()
+                if profile.type == .remote {
+                    try await profile.updateRemoteProfile()
+                } else {
+                    #if os(iOS)
+                        try await LocalGeneratorView.refreshGeneratedProfile(profile)
+                    #endif
+                }
                 environments.profileUpdate.send()
             } catch {
-                alert = AlertState(action: "update remote profile", error: error)
+                alert = AlertState(action: "update profile", error: error)
             }
         }
     }

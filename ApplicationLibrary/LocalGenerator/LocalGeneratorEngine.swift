@@ -365,7 +365,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         try await loadSource(rawURL, variables: variables, query: query, preview: false)
     }
 
-    func loadSource(_ rawURL: String, variables: [String: String], query: [String: String], preview: Bool, storedOnly: Bool = false, sourceID: UUID? = nil) async throws -> GeneratedSubscription {
+    func loadSource(_ rawURL: String, variables: [String: String], query: [String: String], preview: Bool, storedOnly: Bool = false, sourceID: UUID? = nil, freshOnly: Bool = false) async throws -> GeneratedSubscription {
         let client = (variables["SUBSCRIPTION_CLIENT"] ?? "happ").lowercased()
         let key = try Self.cacheKey(rawURL, variables: variables)
         let snapshotURL = try sourceID.map { try Self.privateStorageURL("snapshot-\($0.uuidString).json") }
@@ -381,14 +381,14 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 try JSONEncoder().encode(cache).write(to: snapshotURL, options: [.atomic, .completeFileProtection])
             }
         }
-        if storedOnly, let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
+        if !freshOnly, storedOnly, let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
             let generated = try await execute(variables: variables, subscription: snapshot.body, query: query, preview: preview, captureDocuments: preview)
             return GeneratedSubscription(result: generated, origin: "Последняя принятая подписка", sourceBody: snapshot.body, savedAt: snapshot.savedAt, stale: snapshot.key != key)
         }
         let validURL = URL(string: rawURL).map { $0.scheme?.lowercased() == "https" && !($0.host ?? "").isEmpty && $0.user == nil && $0.password == nil } ?? false
         let validClient = ["happ", "legacy"].contains(client)
         if !validURL || !validClient {
-            if let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
+            if !freshOnly, let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
                 let generated = try await execute(variables: variables, subscription: snapshot.body, query: query, preview: preview, captureDocuments: preview)
                 return GeneratedSubscription(result: generated, origin: "Последняя принятая подписка", sourceBody: snapshot.body, savedAt: snapshot.savedAt, stale: true)
             }
@@ -406,9 +406,9 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 let generated = try await execute(variables: variables, subscription: body, query: query, preview: preview, captureDocuments: preview)
                 if preview, !(generated.catalog ?? []).contains(where: { $0.protocolName == "vless" && $0.technicallySupported && $0.server != "0.0.0.0" }) { throw GeneratorError.generation("SUBSCRIPTION_NO_USABLE_NODES") }
                 let savedAt = Date()
-                try acceptSnapshot(CachedSubscription(key: key, savedAt: savedAt, body: body))
-                // Never replace a good source with an invalid/partial response.
-                if let cacheURL = try? Self.privateStorageURL(preview ? "source-\(key).json" : "source.json"),
+                if !freshOnly { try acceptSnapshot(CachedSubscription(key: key, savedAt: savedAt, body: body)) }
+                // A dashboard refresh stages all private state until validation.
+                if !freshOnly, let cacheURL = try? Self.privateStorageURL(preview ? "source-\(key).json" : "source.json"),
                    let cache = try? JSONEncoder().encode(CachedSubscription(key: key, savedAt: savedAt, body: body)) {
                     try? cache.write(to: cacheURL, options: [.atomic, .completeFileProtection])
                 }
@@ -422,6 +422,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 if error is URLError { break }
             }
         }
+        if freshOnly { throw sourceError }
         if let snapshotURL, let snapshot = readSnapshot(snapshotURL) {
             let generated = try await execute(variables: variables, subscription: snapshot.body, query: query, preview: preview, captureDocuments: preview)
             return GeneratedSubscription(result: generated, origin: "Последняя принятая подписка", sourceBody: snapshot.body, savedAt: snapshot.savedAt, stale: true)
@@ -438,6 +439,11 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             return GeneratedSubscription(result: generated, origin: preview ? "Последняя успешная подписка" : "Последняя успешная подписка · кеш до 30 мин", sourceBody: cache.body, savedAt: cache.savedAt, stale: !storedOnly)
         }
         throw sourceError
+    }
+
+    static func freshSnapshotData(_ loaded: GeneratedSubscription, url: String, variables: [String:String]) throws -> Data {
+        guard !loaded.stale else { throw GeneratorError.httpUnavailable }
+        return try JSONEncoder().encode(CachedSubscription(key: cacheKey(url, variables: variables), savedAt: loaded.savedAt, body: loaded.sourceBody))
     }
 
     // Copy a B59 network snapshot without attempting to recover its URL or

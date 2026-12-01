@@ -34,6 +34,28 @@ final class LocalGeneratorEngineTests: XCTestCase {
         XCTAssertFalse(LocalGeneratorView.isGeneratorOwnedProfile(Profile(name: "VPN", type: .local, path: path)))
     }
 
+    func testDashboardRefreshOnlyRecognisesRemoteAndGeneratorOwnedProfiles() {
+        let path = "configs/config_local_12345678-1234-1234-1234-123456789ABC.json"
+        XCTAssertTrue(ProfileCard.canRefresh(Profile(id: 42, name: "VPN", type: .local, path: path)))
+        XCTAssertTrue(ProfileCard.canRefresh(Profile(id: 42, name: "VPN", type: .remote, path: "configs/remote.json")))
+        XCTAssertFalse(ProfileCard.canRefresh(Profile(id: 42, name: "VPN", type: .local, path: "configs/import.json")))
+        XCTAssertFalse(ProfileCard.canRefresh(Profile(id: 42, name: "VPN", type: .icloud, path: path)))
+    }
+
+    func testRefreshRecipeUsesPinnedSourceAndGenerationParameters() throws {
+        var settings = CS01Settings()
+        settings.subscriptionURL = "https://active.example.invalid"
+        let other = CS01SourceDescriptor(id: UUID(), url: "https://bound.example.invalid", pasted: "", fetch: ["SUBSCRIPTION_CLIENT":"legacy"])
+        settings.otherSources = [other]
+        let recipe = LocalGeneratorView.RefreshRecipe(sourceID: other.id, query: ["white":"false"], variables: ["SUBSCRIPTION_CLIENT":"happ", "GEMINI_NODES":"Gemini"])
+        XCTAssertEqual(try recipe.source(in: settings), other)
+        XCTAssertEqual(recipe.environment(for: other), ["SUBSCRIPTION_CLIENT":"legacy","GEMINI_NODES":"Gemini"])
+        XCTAssertEqual(recipe.query["white"], "false")
+        settings.otherSources = []
+        XCTAssertThrowsError(try recipe.source(in: settings))
+        XCTAssertEqual(try LocalGeneratorView.RefreshRecipe.canonicalJSON("{\"b\":2,\"a\":1}"), try LocalGeneratorView.RefreshRecipe.canonicalJSON("{\"a\":1,\"b\":2}"))
+    }
+
     func testEnvironmentParserStillAcceptsEqualsInTokens() throws {
         let values = try LocalGeneratorEngine.parseVariables(
             "SUB_URL=https://example.invalid/sub?key=abcdef==\n# comment\nGEMINI_NODES=Gemini"

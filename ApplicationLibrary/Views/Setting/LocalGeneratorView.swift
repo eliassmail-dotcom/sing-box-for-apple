@@ -395,7 +395,7 @@ public struct LocalGeneratorView: View {
                 guard Self.isGeneratorOwnedProfile(existing) else {
                     throw LocalGeneratorEngine.GeneratorError.invalidInput("Профиль с таким именем уже существует и не создан локальным генератором. Выберите другое имя.")
                 }
-                try await replaceGeneratedProfile(existing, json: json, start: start)
+                try await replaceWithRefreshRecipe(existing, json: json, start: start)
                 environments.profileUpdate.send()
                 alert = AlertState(title: "Профиль обновлён", message: "«\(name)» обновлён без создания копии.")
                 return
@@ -416,6 +416,7 @@ public struct LocalGeneratorView: View {
                 throw error
             }
             defer { environments.profileUpdate.send() }
+            try refreshRecipe.save(for: profile)
             if start {
                 try await activate(profile)
                 alert = AlertState(title: "VPN запущен", message: "«\(name)» — локальный профиль. Яндекс Функция не использовалась.")
@@ -435,6 +436,182 @@ public struct LocalGeneratorView: View {
               profile.path.hasSuffix(".json") else { return false }
         let identifier = profile.path.dropFirst("configs/config_local_".count).dropLast(".json".count)
         return UUID(uuidString: String(identifier)) != nil
+    }
+
+    // A profile owns its source UUID and generation parameters. The editor's
+    // currently selected source must never silently become another profile's source.
+    struct RefreshRecipe: Codable, Equatable {
+        let sourceID: UUID
+        let query: [String:String]
+        let variables: [String:String]
+
+        static func file(for profile: Profile) throws -> URL {
+            guard LocalGeneratorView.isGeneratorOwnedProfile(profile) else {
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("Профиль не создан локальным генератором.")
+            }
+            return try LocalGeneratorEngine.privateStorageURL("recipe-" + URL(fileURLWithPath: profile.path).lastPathComponent)
+        }
+        static func load(for profile: Profile) throws -> Self? {
+            let url = try file(for: profile)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        }
+        func save(for profile: Profile) throws {
+            try JSONEncoder().encode(self).write(to: Self.file(for: profile), options: [.atomic, .completeFileProtection])
+        }
+        func source(in settings: CS01Settings) throws -> CS01SourceDescriptor {
+            guard let source = ([settings.active] + settings.otherSources).first(where: { $0.id == sourceID }),
+                  source.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !source.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("У профиля нет доступного URL подписки. Выберите источник в Config Studio и пересохраните профиль.")
+            }
+            return source
+        }
+        func environment(for source: CS01SourceDescriptor) -> [String:String] {
+            variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }.merging(source.fetch) { _, new in new }
+        }
+        static func canonicalJSON(_ content: String) throws -> Data {
+            let value = try JSONSerialization.jsonObject(with: Data(content.utf8))
+            return try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+        }
+    }
+
+    private var refreshRecipe: RefreshRecipe {
+        RefreshRecipe(sourceID: sourceID, query: query, variables: variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") })
+    }
+
+    private func replaceWithRefreshRecipe(_ profile: Profile, json: String, start: Bool) async throws {
+        let file = try RefreshRecipe.file(for: profile)
+        let old = try Self.savedBytes(file)
+        try refreshRecipe.save(for: profile)
+        do {
+            try await replaceGeneratedProfile(profile, json: json, start: start)
+        } catch {
+            try Self.restoreBytes(old, to: file)
+            throw error
+        }
+    }
+
+    private static func savedBytes(_ url: URL) throws -> Data? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try Data(contentsOf: url)
+    }
+
+    private static func restoreBytes(_ bytes: Data?, to url: URL) throws {
+        if let bytes {
+            try bytes.write(to: url, options: [.atomic, .completeFileProtection])
+        } else if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static var dashboardRefreshInProgress = false
+
+    static func refreshGeneratedProfile(_ profile: Profile) async throws {
+        guard isGeneratorOwnedProfile(profile), !dashboardRefreshInProgress else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Обновление локального профиля уже выполняется или недоступно.")
+        }
+        dashboardRefreshInProgress = true
+        defer { dashboardRefreshInProgress = false }
+        let settings = try CS01Settings.load()
+        let previousJSON = try await profile.readAsync()
+        let oldUpdated = profile.lastUpdated
+        let engine = LocalGeneratorEngine()
+        let recipe: RefreshRecipe
+        if let saved = try RefreshRecipe.load(for: profile) {
+            recipe = saved
+        } else {
+            // Legacy B81/B82 profiles have no source linkage. Only migrate
+            // when the current stored subscription reproduces the exact JSON.
+            guard settings.profileName.trimmingCharacters(in: .whitespacesAndNewlines) == profile.name else {
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("Пересохраните этот профиль в Config Studio один раз, чтобы привязать его к источнику.")
+            }
+            let candidate = RefreshRecipe(sourceID: settings.sourceID, query: settings.query, variables: settings.variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") })
+            let source = try candidate.source(in: settings)
+            let env = candidate.environment(for: source)
+            let key = source.id.uuidString
+            guard CS01Store.exists(key),
+                  try savedBytes(LocalGeneratorEngine.privateStorageURL("snapshot-\(key).json")) != nil else {
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("Нет исходного снимка. Пересохраните профиль в Config Studio.")
+            }
+            let accepted = try await engine.loadSource(source.url.trimmingCharacters(in: .whitespacesAndNewlines), variables: env, query: candidate.query, preview: true, storedOnly: true, sourceID: source.id)
+            let oldStore = try CS01Store.load(key)
+            let generated = try await engine.execute(variables: env, subscription: accepted.sourceBody, query: candidate.query, policy: oldStore.policy)
+            guard !accepted.stale, let json = generated.json,
+                  try RefreshRecipe.canonicalJSON(json) == RefreshRecipe.canonicalJSON(previousJSON) else {
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("Нельзя однозначно определить источник прежнего профиля. Пересохраните его в Config Studio.")
+            }
+            recipe = candidate
+        }
+        let source = try recipe.source(in: settings)
+        let env = recipe.environment(for: source)
+        let url = source.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = source.id.uuidString
+        guard recipe.query["platform"] != "windows", CS01Store.exists(key) else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог источника отсутствует или профиль не предназначен для iOS.")
+        }
+        let storeURL = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
+        let snapshotURL = try LocalGeneratorEngine.privateStorageURL("snapshot-\(key).json")
+        let graphURL = try LocalGeneratorEngine.privateStorageURL("graph-\(key).json")
+        let recipeURL = try RefreshRecipe.file(for: profile)
+        let backupURLs = [storeURL, snapshotURL, graphURL, recipeURL]
+        let backups = try backupURLs.map { try savedBytes($0) }
+        var store = try CS01Store.load(key)
+        // No cache fallback or persistent snapshot changes on a failed download.
+        let loaded = try await engine.loadSource(url, variables: env, query: recipe.query, preview: true, freshOnly: true)
+        guard !loaded.stale, let rows = loaded.result.catalog else {
+            throw LocalGeneratorEngine.GeneratorError.generation("CS01_CATALOG_MISSING")
+        }
+        _ = store.reconcile(rows, profiles: loaded.result.profiles ?? [], snapshotDigest: CS01Store.snapshotDigest(loaded.sourceBody), documents: loaded.result.privateDocuments, at: loaded.savedAt)
+        let generated = try await engine.execute(variables: env, subscription: loaded.sourceBody, query: recipe.query, policy: store.policy)
+        guard let json = generated.json, let graph = generated.catalog,
+              try await LocalGeneratorEngine.validateGraph(json, query: recipe.query) == true else {
+            throw LocalGeneratorEngine.GeneratorError.generation("CORE_CONFIG_VALIDATION_FAILED")
+        }
+        store.updatePassports(graph)
+        let evidence = try CS01GraphEvidence(signature: CS01GraphEvidence.signature(raw: loaded.sourceBody, env: env, query: recipe.query, policy: store.policy), generatedAt: Date(), coreValidated: true, rows: graph)
+        let snapshot = try LocalGeneratorEngine.freshSnapshotData(loaded, url: url, variables: env)
+        let latest = try CS01Settings.load()
+        let currentJSON = try await profile.readAsync()
+        try Task.checkCancellation()
+        guard try recipe.source(in: latest) == source,
+              try backupURLs.map({ try savedBytes($0) }) == backups,
+              currentJSON == previousJSON,
+              await SharedPreferences.selectedProfileID.get() == profile.mustID else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник, профиль или выбор VPN изменились. Повторите обновление.")
+        }
+        var jsonWritten = false
+        do {
+            try store.save(key)
+            try snapshot.write(to: snapshotURL, options: [.atomic, .completeFileProtection])
+            try evidence.save(sourceID: source.id)
+            try recipe.save(for: profile)
+            if json != previousJSON {
+                try await profile.writeAsync(json)
+                jsonWritten = true
+                try await profile.onProfileUpdated()
+            }
+            profile.lastUpdated = Date()
+            try await ProfileManager.update(profile)
+        } catch {
+            let original = error
+            var rollbackFailed = false
+            for (file, bytes) in zip(backupURLs, backups) {
+                do { try restoreBytes(bytes, to: file) }
+                catch { rollbackFailed = true }
+            }
+            if jsonWritten {
+                do {
+                    try await profile.writeAsync(previousJSON)
+                    try await profile.onProfileUpdated()
+                } catch { rollbackFailed = true }
+            }
+            profile.lastUpdated = oldUpdated
+            do { try await ProfileManager.update(profile) }
+            catch { rollbackFailed = true }
+            if rollbackFailed { throw LocalGeneratorEngine.GeneratorError.generation("PROFILE_UPDATE_ROLLBACK_FAILED") }
+            throw original
+        }
     }
 
     private func replaceGeneratedProfile(_ profile: Profile, json: String, start: Bool) async throws {
