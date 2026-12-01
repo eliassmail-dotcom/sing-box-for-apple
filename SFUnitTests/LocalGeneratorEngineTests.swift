@@ -51,6 +51,28 @@ final class LocalGeneratorEngineTests: XCTestCase {
         XCTAssertEqual(try recipe.source(in: settings), other)
         XCTAssertEqual(recipe.environment(for: other), ["SUBSCRIPTION_CLIENT":"legacy","GEMINI_NODES":"Gemini"])
         XCTAssertEqual(recipe.query["white"], "false")
+        // B83 recipes without the optional stamp decode losslessly; never
+        // claim their profile is current until an actual application succeeds.
+        let legacy = try JSONSerialization.data(withJSONObject: [
+            "sourceID":other.id.uuidString, "query":["white":"false"],
+            "variables":["GEMINI_NODES":"Gemini"]
+        ])
+        var decoded = try JSONDecoder().decode(LocalGeneratorView.RefreshRecipe.self, from: legacy)
+        XCTAssertNil(decoded.appliedSignature)
+        let emptyPolicy = CS01Policy()
+        let raw = "accepted snapshot"
+        let effective = decoded.environment(for: other)
+        let signature = try CS01GraphEvidence.applicationSignature(raw: raw, env: effective, query: decoded.query, policy: emptyPolicy, compilerDigest: "test")
+        XCTAssertTrue(decoded.needsApply(signature))
+        decoded.appliedSignature = signature
+        let restored = try JSONDecoder().decode(LocalGeneratorView.RefreshRecipe.self, from: JSONEncoder().encode(decoded))
+        XCTAssertFalse(restored.needsApply(signature))
+        var changed = emptyPolicy
+        changed.criteria["gemini"] = [CS01Rule(value:"manual Gemini")]
+        XCTAssertTrue(restored.needsApply(try CS01GraphEvidence.applicationSignature(raw: raw, env: effective, query: restored.query, policy: changed, compilerDigest: "test")))
+        XCTAssertTrue(restored.needsApply(try CS01GraphEvidence.applicationSignature(raw: "new snapshot", env: effective, query: restored.query, policy: emptyPolicy, compilerDigest: "test")))
+        XCTAssertTrue(restored.needsApply(try CS01GraphEvidence.applicationSignature(raw: raw, env: effective, query: ["white":"true"], policy: emptyPolicy, compilerDigest: "test")))
+        XCTAssertTrue(restored.needsApply(try CS01GraphEvidence.applicationSignature(raw: raw, env: effective, query: restored.query, policy: emptyPolicy, compilerDigest: "test-new")))
         settings.otherSources = []
         XCTAssertThrowsError(try recipe.source(in: settings))
         XCTAssertEqual(try LocalGeneratorView.RefreshRecipe.canonicalJSON("{\"b\":2,\"a\":1}"), try LocalGeneratorView.RefreshRecipe.canonicalJSON("{\"a\":1,\"b\":2}"))
