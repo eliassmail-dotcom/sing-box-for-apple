@@ -271,7 +271,7 @@ final class CS012FoundationTests: XCTestCase {
     }
 
     #if DEBUG
-    func testCaptureCS012Screens() async throws {
+    func testCS012WorkspaceOccurrencePolicy() async throws {
         let raw = try fixture()
         var settings = CS01Settings()
         settings.pastedSubscription = raw
@@ -286,37 +286,12 @@ final class CS012FoundationTests: XCTestCase {
         await session.load(sourceID:settings.sourceID,url:"",pasted:raw,variables:env,query:query,refresh:true)
         XCTAssertTrue(session.ready)
         let four = try six(session.rows)
-        let canonical = try XCTUnwrap(four.first{$0.profileTechnical != true})
+        _ = try XCTUnwrap(four.first{$0.profileTechnical != true})
         let occurrence = try XCTUnwrap(four.first{$0.profileTechnical == true})
         var store = session.store
         store.setManual(.init(enabled:false),for:occurrence)
         let ok = await session.apply(store)
         XCTAssertTrue(ok)
-        try await capture("CS012-01-workspace",CS01WorkspaceView(fixtureSettings:settings,fixtureSession:session))
-        try await capture("CS012-02-catalog",CS01CatalogView(session:session,onChange:{}))
-        try await capture("CS012-03-partial",CS01CatalogView(session:session,initialFilter:"partial",onChange:{}))
-        try await capture("CS012-04-connection",CS01NodeView(session:session,rowID:canonical.id,onChange:{}))
-        try await capture("CS012-05-occurrence",CS01NodeView(session:session,rowID:occurrence.id,onChange:{},occurrenceOnly:true))
-        try await capture("CS012-06-technical",CS01CatalogView(session:session,initialFilter:"technical",onChange:{}))
-    }
-    private func capture<V:View>(_ name:String,_ view:V) async throws {
-        let scene = UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}.first
-        let window = scene.map{UIWindow(windowScene:$0)} ?? UIWindow(frame:CGRect(x:0,y:0,width:390,height:844))
-        let previous = scene?.windows.first{$0.isKeyWindow}
-        let controller = UIHostingController(rootView:NavigationView{view}.navigationViewStyle(.stack).preferredColorScheme(.dark))
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; previous?.makeKeyAndVisible() }
-        try await Task.sleep(nanoseconds:700_000_000)
-        controller.view.layoutIfNeeded()
-        XCTAssertGreaterThan(window.bounds.width,0)
-        let image = UIGraphicsImageRenderer(bounds:window.bounds).image { ctx in
-            if !window.drawHierarchy(in:window.bounds,afterScreenUpdates:true){window.layer.render(in:ctx.cgContext)}
-        }
-        let attachment = XCTAttachment(image:image)
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
     }
     #endif
 }
