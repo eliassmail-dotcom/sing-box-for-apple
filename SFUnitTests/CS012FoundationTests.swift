@@ -285,6 +285,12 @@ final class CS012FoundationTests: XCTestCase {
         }
         await session.load(sourceID:settings.sourceID,url:"",pasted:raw,variables:env,query:query,refresh:true)
         XCTAssertTrue(session.ready)
+        var recipe = LocalGeneratorView.RefreshRecipe(sourceID:settings.sourceID,query:query,variables:env)
+        let before = try session.applicationSignature(for: recipe)
+        recipe.appliedSignature = before
+        XCTAssertFalse(recipe.needsApply(before))
+        let unrelated = LocalGeneratorView.RefreshRecipe(sourceID:UUID(),query:query,variables:env)
+        XCTAssertThrowsError(try session.applicationSignature(for: unrelated))
         let four = try six(session.rows)
         _ = try XCTUnwrap(four.first{$0.profileTechnical != true})
         let occurrence = try XCTUnwrap(four.first{$0.profileTechnical == true})
@@ -292,6 +298,9 @@ final class CS012FoundationTests: XCTestCase {
         store.setManual(.init(enabled:false),for:occurrence)
         let ok = await session.apply(store)
         XCTAssertTrue(ok)
+        let after = try session.applicationSignature(for: recipe)
+        XCTAssertNotEqual(before, after)
+        XCTAssertTrue(recipe.needsApply(after))
     }
     #endif
 }
