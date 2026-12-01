@@ -34,6 +34,7 @@ final class CS01Session: ObservableObject {
     func uniqueCount(where matches: (CS01Row) -> Bool) -> Int {
         Set(rows.filter(matches).map(\.fingerprint)).count
     }
+    @Published private(set) var applicationInputRevision = 0
     @Published private(set) var busy = false
     @Published var message: String?
     @Published private(set) var changes: CS01ChangeSummary?
@@ -87,6 +88,7 @@ final class CS01Session: ObservableObject {
             try candidate.save(key)
             store = candidate; raw = source; profiles = result.profiles ?? base.profiles ?? []; ready = true; generationError = nil
             restoreGraph(processed)
+            applicationInputRevision += 1
             if refresh { changes = diff }
             message = stale ? "Показана последняя принятая копия. Новые настройки ещё не подтверждены успешным обновлением." : nil
         } catch {
@@ -106,6 +108,7 @@ final class CS01Session: ObservableObject {
             try next.save(key)
             store = next; profiles = result.profiles ?? profiles; message = nil; generationError = nil
             restoreGraph(processed)
+            applicationInputRevision += 1
             return true
         } catch {
             message = error.localizedDescription
@@ -121,7 +124,7 @@ final class CS01Session: ObservableObject {
         }
         let effectiveEnv = recipe.variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }
             .merging(env.filter { $0.key.hasPrefix("SUBSCRIPTION_") }) { _, new in new }
-        return try CS01GraphEvidence.signature(raw: raw, env: effectiveEnv, query: recipe.query, policy: store.policy)
+        return try CS01GraphEvidence.applicationSignature(raw: raw, env: effectiveEnv, query: recipe.query, policy: store.policy)
     }
 
     func applyToProfile(_ profileID: Int64, expectedSignature: String, environments: ExtensionEnvironments) async throws {
@@ -737,7 +740,7 @@ struct CS01CatalogView: View {
     }
 
     private var applicationRevision: String {
-        "\(session.sourceID.uuidString)|\(session.ready)|\(session.store.policySignature)|\(session.store.lastSnapshotDigest ?? "")"
+        "\(session.sourceID.uuidString)|\(session.ready)|\(session.applicationInputRevision)"
     }
 
     private func refreshApplicationTargets() async {
