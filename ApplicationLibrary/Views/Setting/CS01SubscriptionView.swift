@@ -541,7 +541,9 @@ struct CS01CatalogView: View {
                 (filter == "excluded" && state.excluded) || (filter == "unsupported" && !session.connectionSupported(row)) ||
                 (filter == "unused" && !state.excluded && session.connectionSupported(row) && !session.connectionEligible(row))
             let searchable = session.occurrences(row).map { peer in
-                [peer.userFacingName,peer.connectionName ?? "",peer.providerProfileName ?? "",peer.server,String(peer.port),peer.sni,peer.transport,peer.security,peer.protocolName,(peer.features ?? []).joined(separator:" "),(peer.labels ?? []).joined(separator:" ")].joined(separator:" ")
+                let categories = CS01Category.system.filter { $0.matches(peer) }.map(\.title).joined(separator: " ")
+                let classification = [categories, peer.isBase ? "Base" : "", peer.profileTechnical == true ? "Technical T" : ""].joined(separator: " ")
+                return [peer.userFacingName,peer.connectionName ?? "",peer.providerProfileName ?? "",peer.server,String(peer.port),peer.sni,peer.transport,peer.security,peer.protocolName,(peer.features ?? []).joined(separator:" "),(peer.labels ?? []).joined(separator:" "),classification].joined(separator:" ")
             }.joined(separator:" ")
             return status && (search.isEmpty || searchable.localizedCaseInsensitiveContains(search))
         }
@@ -594,7 +596,7 @@ struct CS01CatalogView: View {
             if onRefresh != nil { sourceSummary }
             Section {
                 Picker("Состав", selection: $filter) {
-                    Text("Обычные").tag("all"); Text("Все подключения").tag("resources")
+                    Text("Все узлы").tag("all"); Text("Все подключения (включая T)").tag("resources")
                     Text("Разрешённые").tag("available"); Text("Частично").tag("partial"); Text("Исключённые").tag("excluded")
                     Text("Не поддерживаются").tag("unsupported"); Text("Не используются").tag("unused")
                     Text("Технические записи (\(session.technicalProfiles.count))").tag("technical")
@@ -641,7 +643,7 @@ struct CS01CatalogView: View {
                                             Spacer()
                                             ForEach(CS01Category.system.filter { c in bucket.rows.contains { row in session.occurrences(row).contains { c.matches($0) } } }) { c in CS01Badge(category: c) }
                                         }
-                                        Text("\(bucket.rows.filter { session.connectionAvailability($0).fullyAllowed }.count)/\(bucket.rows.count) полностью разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
+                                        Text("×\(bucket.rows.count) · \(bucket.rows.filter { session.connectionAvailability($0).fullyAllowed }.count)/\(bucket.rows.count) полностью разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             } else if let row = bucket.rows.first { nodeLink(row, variant: false) }
