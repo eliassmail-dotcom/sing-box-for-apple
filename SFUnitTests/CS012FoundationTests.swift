@@ -51,6 +51,55 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertTrue(store.records.allSatisfy{$0.connectionID != nil && $0.providerProfileID != nil})
         XCTAssertEqual(store.connections?.filter{$0.document != nil}.count,66)
         XCTAssertEqual(store.providerProfiles?.filter{$0.sourceJSON != nil}.count,61)
+        // B87: reproduce a compound fallback alias and a persisted split.
+        // Existing connection/occurrence UUIDs survive the presentation fix.
+        let documents = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [[String:Any]])
+        var uk = try XCTUnwrap(documents.first { ($0["remarks"] as? String ?? "").contains("Великобритания") &&
+            ($0["routing"] as? [String:Any])?["balancers"] != nil &&
+            ($0["outbounds"] as? [[String:Any]])?.contains(where: { $0["tag"] as? String == "fb_" }) == true })
+        var ukOutbounds = try XCTUnwrap(uk["outbounds"] as? [[String:Any]])
+        let backupIndex = try XCTUnwrap(ukOutbounds.firstIndex { $0["tag"] as? String == "fb_" })
+        ukOutbounds[backupIndex]["tag"] = "fb_-2"
+        uk["outbounds"] = ukOutbounds
+        var routing = try XCTUnwrap(uk["routing"] as? [String:Any])
+        var balancers = try XCTUnwrap(routing["balancers"] as? [[String:Any]])
+        let balancerIndex = try XCTUnwrap(balancers.firstIndex { $0["fallbackTag"] as? String == "fb_" })
+        balancers[balancerIndex]["fallbackTag"] = "fb_-2"
+        routing["balancers"] = balancers; uk["routing"] = routing
+        let aliasRaw = try encode([uk])
+        let aliasResult = try await engine.execute(variables:env,subscription:aliasRaw,query:query,preview:true)
+        let aliasRows = try XCTUnwrap(aliasResult.catalog)
+        let parent = try XCTUnwrap(aliasRows.first { $0.visibleFallbackRole == "primary" })
+        let spare = try XCTUnwrap(aliasRows.first { $0.sourceIdentifier == "fb_-2" })
+        XCTAssertEqual(spare.visibleFallbackRole,"backup")
+        XCTAssertEqual(parent.logicalName,spare.logicalName)
+        XCTAssertEqual(spare.connectionName,parent.logicalName)
+        XCTAssertEqual(parent.logicalIdentity,spare.logicalIdentity)
+        var split = CS01Store()
+        _ = try reconcile(aliasResult,raw:aliasRaw,store:&split,date:Date(timeIntervalSince1970:100))
+        let parentConnection = try XCTUnwrap(split.connection(parent))
+        let spareConnection = try XCTUnwrap(split.connection(spare))
+        XCTAssertEqual(parentConnection.logicalID,spareConnection.logicalID)
+        let otherGroup = UUID()
+        let ci = try XCTUnwrap(split.connections?.firstIndex { $0.id == spareConnection.id })
+        split.connections?[ci].logicalID = otherGroup
+        for ri in split.records.indices where split.records[ri].connectionID == spareConnection.id {
+            split.records[ri].logicalID = otherGroup
+        }
+        split.setManual(.init(gemini:true),for:spare)
+        let occurrenceID = try XCTUnwrap(split.record(spare)?.id)
+        var conflict = split
+        conflict.setGroupManual(.init(enabled:false),for:otherGroup)
+        _ = try reconcile(aliasResult,raw:aliasRaw,store:&split,date:Date(timeIntervalSince1970:200))
+        XCTAssertEqual(split.connection(parent)?.logicalID,parentConnection.logicalID)
+        XCTAssertEqual(split.connection(spare)?.logicalID,parentConnection.logicalID)
+        XCTAssertEqual(split.connection(spare)?.id,spareConnection.id)
+        XCTAssertEqual(split.record(spare)?.id,occurrenceID)
+        XCTAssertEqual(split.record(spare)?.manual.gemini,true)
+        _ = try reconcile(aliasResult,raw:aliasRaw,store:&conflict,date:Date(timeIntervalSince1970:200))
+        XCTAssertEqual(conflict.connection(spare)?.logicalID,otherGroup)
+        XCTAssertEqual(conflict.record(spare).flatMap { conflict.effectiveManual($0).enabled },false)
+
         let four = try six(rows)
         XCTAssertEqual(four.count,4)
         XCTAssertEqual(Set(four.compactMap{store.connection($0)?.id}).count,1)
