@@ -233,110 +233,94 @@ struct CS01WorkspaceView: View {
     }
     #endif
     @State private var editing = false
-    @State private var confirmReset = false
     @State private var deletingSource: CS01SourceDescriptor?
     @State private var confirmDelete = false
-    @State private var catalogFilter: String?
+    @State private var showCatalog = false
+    @State private var openingSource = false
     @State private var error: String?
     private var configured: Bool {
         guard let settings else { return false }
         return !settings.subscriptionURL.isEmpty || !(settings.pastedSubscription ?? "").isEmpty
     }
+    private func sourceCount(_ store: CS01Store?) -> Int? {
+        guard let store else { return nil }
+        let current = store.records.filter { $0.missingSince == nil }.compactMap(\.lastSnapshot)
+        guard store.lastSuccessfulUpdate != nil || !current.isEmpty else { return nil }
+        return CS01CatalogSummary(rows: current).total
+    }
+    private func sourceRow(_ name: String, count: Int?) -> some View {
+        HStack(spacing: 10) {
+            Text(name)
+                .foregroundStyle(.primary)
+            Spacer()
+            if let count {
+                Text(count.formatted())
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("\(count) уникальных подключений")
+            }
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .contentShape(Rectangle())
+    }
     var body: some View {
         List {
             if let settings {
-                Section {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(session.store.name).font(.headline)
-                            Text("Активная подписка").font(.caption).foregroundStyle(.secondary)
+                Section("Подписки") {
+                    if configured || !session.store.records.isEmpty {
+                        Button {
+                            openSource(settings.active)
+                        } label: {
+                            sourceRow(session.store.name, count: session.ready ? CS01CatalogSummary(rows: session.rows).total : sourceCount(session.store))
                         }
-                        Spacer()
-                        Button { Task { await reload(refresh: true) } } label: {
-                            if session.busy { ProgressView() } else { Image(systemName: "arrow.clockwise") }
-                        }.buttonStyle(.borderless).disabled(!configured || session.busy)
-                        Menu {
-                            Button("Настройки получения") { editing = true }
-                            Button("Новый источник") {
-                                var next = settings; next.newSource()
-                                save(next)
-                                Task { await reload(refresh: false); editing = true }
-                            }
-                            ForEach(settings.otherSources) { other in
-                                Button((try? CS01Store.load(other.id.uuidString).name) ?? "Источник \(other.id.uuidString.prefix(8))") {
-                                    var next = settings; next.select(other); save(next)
-                                    Task { await reload(refresh: false) }
-                                }
-                            }
-                            Button("Восстановить встроенную политику", role: .destructive) { confirmReset = true }
-                            Button(role: .destructive) {
-                                requestDeletion(settings.active)
-                            } label: {
-                                Label("Удалить подписку", systemImage: "trash")
-                            }.disabled(!configured && session.store.records.isEmpty)
-                        } label: { Image(systemName: "ellipsis.circle") }.disabled(session.busy)
-                    }
-                    CS01Counts(summary:CS01CatalogSummary(rows:session.rows), onFilter:{ catalogFilter = $0 })
-                    Text("\(session.profiles.count) профилей · \(session.rows.count) вхождений · \(session.technicalProfiles.count) T").font(.caption).foregroundStyle(.secondary)
-                    if let diagnostics = session.store.identityDiagnostics, !diagnostics.isEmpty {
-                        DisclosureGroup("Сопоставление: \(diagnostics.count) замечаний") {
-                            ForEach(Array(diagnostics.enumerated()),id:\.offset) { _,message in Text(message).font(.caption).foregroundStyle(.secondary) }
-                        }.font(.caption)
-                    }
-                    if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
-                    if let date = session.store.lastSuccessfulUpdate {
-                        LabeledContentBackport("Обновлено", value: date.formatted(date: .abbreviated, time: .shortened))
-                    }
-                    if let message = session.message { Text(message).font(.caption).foregroundStyle(.secondary) }
-                    if let changes = session.changes {
-                        Text("Новых \(changes.added) · изменённых \(changes.changed) · вернулись \(changes.returned) · исчезли \(changes.missing)").font(.caption).foregroundStyle(.secondary)
-                    }
-                    if !configured {
+                        .buttonStyle(.plain)
+                        .disabled(session.busy || openingSource)
+                        .accessibilityIdentifier("cs01.source.active")
+                    } else {
                         Button("Настроить источник") { editing = true }
-                    } else if !session.ready {
-                        Button("Загрузить каталог") { Task { await reload(refresh: true) } }.disabled(session.busy)
+                            .disabled(session.busy || openingSource)
                     }
-                    NavigationLink {
-                        CS01CatalogView(session: session, onChange: {}, onRefresh: { await reload(refresh: true) }, onEdit: { editing = true }, variables: settings.variables)
-                    } label: { Label("Узлы подписки", systemImage: "list.bullet") }
-                    .disabled(!session.ready && session.store.records.isEmpty)
-                } header: { Text("Подписка") }
-                if !settings.otherSources.isEmpty {
-                    Section("Другие источники") {
-                        ForEach(settings.otherSources) { other in
-                            Button {
-                                var next = settings; next.select(other); save(next)
-                                Task { await reload(refresh: false) }
-                            } label: {
-                                let saved = try? CS01Store.load(other.id.uuidString)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(saved?.name ?? "Подписка")
-                                    if let saved {
-                                        let current = saved.records.filter { $0.missingSince == nil }.compactMap(\.lastSnapshot)
-                                        let summary = CS01CatalogSummary(rows:current)
-                                        Text("\(summary.total) получено · \(summary.allowed) разрешено · \(summary.partial) частично · \(summary.excluded) исключено").font(.caption).foregroundStyle(.secondary)
-                                        Text(saved.lastSuccessfulUpdate?.formatted(date:.abbreviated,time:.shortened) ?? "Не обновлялась").font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }.disabled(session.busy)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    requestDeletion(other)
-                                } label: { Label("Удалить", systemImage: "trash") }
-                                    .disabled(session.busy)
-                            }
-                            .contextMenu {
-                                Button(role: .destructive) {
-                                    requestDeletion(other)
-                                } label: { Label("Удалить подписку", systemImage: "trash") }
-                                    .disabled(session.busy)
-                            }
+                    ForEach(settings.otherSources) { other in
+                        Button {
+                            openSource(other)
+                        } label: {
+                            let saved = try? CS01Store.load(other.id.uuidString)
+                            sourceRow(saved?.name ?? "Подписка", count: sourceCount(saved))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(session.busy || openingSource)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                requestDeletion(other)
+                            } label: { Label("Удалить подписку", systemImage: "trash") }
+                            .disabled(session.busy || openingSource)
+                        }
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                requestDeletion(other)
+                            } label: { Label("Удалить подписку", systemImage: "trash") }
+                            .disabled(session.busy || openingSource)
                         }
                     }
+                    if configured || !session.store.records.isEmpty {
+                        Button {
+                            var next = settings
+                            next.newSource()
+                            guard save(next) else { return }
+                            Task { await reload(refresh: false); editing = true }
+                        } label: {
+                            Label("Добавить подписку", systemImage: "plus")
+                        }
+                        .disabled(session.busy || openingSource)
+                    }
+                    if openingSource { ProgressView("Открываем подписку…") }
+                    if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
                 }
                 Section("Генератор") {
                     NavigationLink { LocalGeneratorView(page: .settings) } label: { Label("Параметры генератора", systemImage: "slider.horizontal.3") }
-                    NavigationLink { LocalGeneratorView(page: .generation) } label: { Label("Формирование конфигурации", systemImage: "doc.badge.plus") }.disabled(!session.ready)
+                    NavigationLink { LocalGeneratorView(page: .generation) } label: { Label("Формирование конфигурации", systemImage: "doc.badge.plus") }.disabled(!session.ready || openingSource)
                     NavigationLink { StudioTechnicalConfigView() } label: { Label("Технический просмотр JSON", systemImage: "curlybraces") }
                 }
             } else {
@@ -346,11 +330,19 @@ struct CS01WorkspaceView: View {
         .navigationTitle("Config Studio")
         .navigationBarTitleDisplayMode(.inline)
         .background {
-            NavigationLink(isActive:Binding(get:{ catalogFilter != nil },set:{ if !$0 { catalogFilter = nil } })) {
+            NavigationLink(isActive: $showCatalog) {
                 if let settings {
-                    CS01CatalogView(session:session,initialFilter:catalogFilter ?? "resources",onChange:{},onRefresh:{ await reload(refresh:true) },onEdit:{ editing = true },variables:settings.variables)
+                    CS01CatalogView(
+                        session: session, onChange: {},
+                        onRefresh: { await reload(refresh: true) },
+                        onEdit: { editing = true },
+                        variables: settings.variables,
+                        onDelete: {
+                            if deleteSource(settings.sourceID) { showCatalog = false }
+                        }
+                    )
                 }
-            } label: { EmptyView() }.hidden().frame(width:0,height:0)
+            } label: { EmptyView() }.hidden().frame(width: 0, height: 0).accessibilityHidden(true)
         }
         .task { await restore() }
         .onAppear { Task { await restore() } }
@@ -358,17 +350,11 @@ struct CS01WorkspaceView: View {
             if let settings {
                 NavigationView {
                     CS01SourceEditor(settings: settings, name: session.store.name) { draft, name in
-                        save(draft)
+                        guard save(draft) else { return }
                         editing = false
                         Task { await reload(refresh: true); session.setName(name) }
                     }
                 }.navigationViewStyle(.stack)
-            }
-        }
-        .confirmationDialog("Восстановить встроенную политику?", isPresented: $confirmReset, titleVisibility: .visible) {
-            Button("Восстановить", role: .destructive) {
-                var candidate = session.store; candidate.reset()
-                Task { _ = await session.apply(candidate) }
             }
         }
         .alert("Удалить подписку?", isPresented: $confirmDelete, presenting: deletingSource) { source in
@@ -378,23 +364,42 @@ struct CS01WorkspaceView: View {
             Text("«\((try? CS01Store.load(source.id.uuidString).name) ?? "Подписка")»: локальные настройки, архив и сохранённая копия подписки будут удалены. Созданные VPN-профили останутся.")
         }
     }
+    private func openSource(_ source: CS01SourceDescriptor) {
+        guard !session.busy, !openingSource, var next = settings else { return }
+        if next.sourceID == source.id && session.sourceID == source.id {
+            showCatalog = true
+            return
+        }
+        next.select(source)
+        guard save(next) else { return }
+        openingSource = true
+        Task {
+            defer { openingSource = false }
+            await reload(refresh: false)
+            if session.sourceID == source.id {
+                showCatalog = true
+            } else {
+                error = "Не удалось открыть выбранную подписку."
+            }
+        }
+    }
     private func requestDeletion(_ source: CS01SourceDescriptor) {
-        guard !session.busy else { return }
+        guard !session.busy, !openingSource else { return }
         deletingSource = source
         confirmDelete = true
     }
-    private func deleteSource(_ id: UUID) {
+    @discardableResult private func deleteSource(_ id: UUID) -> Bool {
         deletingSource = nil
-        guard !session.busy, var next = settings else { return }
+        guard !session.busy, !openingSource, var next = settings else { return false }
         let wasActive = next.sourceID == id
-        guard let removed = next.removeSource(id) else { return }
+        guard let removed = next.removeSource(id) else { return false }
         do {
             try next.save()
             settings = next
             error = nil
         } catch {
             self.error = "Не удалось удалить подписку. Настройки не изменены."
-            return
+            return false
         }
         do { try next.purgeRemovedSource(removed) }
         catch { self.error = "Подписка удалена из списка, но не удалось очистить часть локальных данных." }
@@ -402,15 +407,16 @@ struct CS01WorkspaceView: View {
             session.clearDeletedSource()
             Task { await reload(refresh: false) }
         }
+        return true
     }
     private func restore() async {
-        guard !isFixture, !session.busy else { return }
+        guard !isFixture, !session.busy, !openingSource, !showCatalog else { return }
         do { settings = try CS01Settings.load(); await reload(refresh: false) }
         catch { self.error = "Не удалось прочитать сохранённые настройки." }
     }
-    private func save(_ next: CS01Settings) {
-        do { try next.save(); settings = next }
-        catch { self.error = "Не удалось сохранить настройки источника." }
+    @discardableResult private func save(_ next: CS01Settings) -> Bool {
+        do { try next.save(); settings = next; error = nil; return true }
+        catch { self.error = "Не удалось сохранить настройки источника."; return false }
     }
     private func reload(refresh: Bool) async {
         guard let settings else { return }
@@ -511,6 +517,7 @@ struct CS01CatalogView: View {
     var onRefresh: (() async -> Void)? = nil
     var onEdit: (() -> Void)? = nil
     var variables: [String: String] = [:]
+    var onDelete: (() -> Void)? = nil
     private enum CatalogAction: Hashable { case rules, classification, archive }
     @State private var action: CatalogAction?
     @State private var filter = "all"
@@ -519,6 +526,9 @@ struct CS01CatalogView: View {
     @AppStorage("cs01.catalog.collapsed") private var collapsed = ""
     @AppStorage("cs01.catalog.expanded") private var expanded = ""
     @State private var sortNewest = false
+    @State private var showSourceDetails = false
+    @State private var confirmReset = false
+    @State private var confirmDelete = false
 
     private var buckets: [(key: UUID, rows: [CS01Row])] {
         // Filter connections before grouping so counters and visible rows
@@ -581,6 +591,7 @@ struct CS01CatalogView: View {
     }
     var body: some View {
         List {
+            if onRefresh != nil { sourceSummary }
             Section {
                 Picker("Состав", selection: $filter) {
                     Text("Обычные").tag("all"); Text("Все подключения").tag("resources")
@@ -628,7 +639,7 @@ struct CS01CatalogView: View {
                                         HStack {
                                             Text(bucket.rows[0].logicalName).font(.subheadline.weight(.medium))
                                             Spacer()
-                                            ForEach(CS01Category.system.filter { c in bucket.rows.contains { c.matches($0) } }) { c in CS01Badge(category: c) }
+                                            ForEach(CS01Category.system.filter { c in bucket.rows.contains { row in session.occurrences(row).contains { c.matches($0) } } }) { c in CS01Badge(category: c) }
                                         }
                                         Text("\(bucket.rows.filter { session.connectionAvailability($0).fullyAllowed }.count)/\(bucket.rows.count) полностью разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
                                     }
@@ -642,13 +653,6 @@ struct CS01CatalogView: View {
                             HStack { Image(systemName: sectionBinding(group.0).wrappedValue ? "chevron.down" : "chevron.right"); Text(group.0); Text("\(group.1.flatMap(\.rows).filter { session.connectionAvailability($0).fullyAllowed }.count)/\(group.1.flatMap(\.rows).count)") }
                         }.buttonStyle(.plain)
                         Spacer()
-                        if let onRefresh, grouping == "source" {
-                            Button { Task { await onRefresh() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).disabled(session.busy)
-                            Menu {
-                                catalogActions
-                            } label: { Image(systemName: "ellipsis.circle") }
-                            .accessibilityLabel("Действия подписки")
-                        }
                     }.textCase(nil)
                 }
             }
@@ -656,17 +660,78 @@ struct CS01CatalogView: View {
             }
         }
         .searchable(text: $search, prompt: "Название, сервер, порт, SNI, транспорт")
-        .navigationTitle("Узлы подписки")
+        .navigationTitle(onRefresh == nil ? "Узлы подписки" : session.store.name)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .navigationBarTrailing) {
-            Menu {
-                catalogActions
-            } label: { Image(systemName: "ellipsis.circle") }
-            .accessibilityLabel("Действия подписки")
-        } }
+        .toolbar {
+            if let onRefresh {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { Task { await onRefresh() } } label: {
+                        if session.busy { ProgressView() } else { Image(systemName: "arrow.clockwise") }
+                    }
+                    .disabled(session.busy)
+                    .accessibilityLabel("Обновить подписку")
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu { catalogActions } label: { Image(systemName: "ellipsis.circle") }
+                    .accessibilityLabel("Действия подписки")
+            }
+        }
         .background { actionLinks }
         .onAppear { if filter == "all" { filter = initialFilter }; if grouping == "logical" || grouping == "flat" { grouping = "source" } }
+        .confirmationDialog("Восстановить встроенную политику?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Восстановить", role: .destructive) {
+                var candidate = session.store
+                candidate.reset()
+                Task { if await session.apply(candidate) { onChange() } }
+            }
+        }
+        .alert("Удалить подписку?", isPresented: $confirmDelete) {
+            Button("Удалить", role: .destructive) { onDelete?() }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("«\(session.store.name)»: локальные настройки, архив и сохранённая копия подписки будут удалены. Созданные VPN-профили останутся.")
+        }
     }
+
+    private var sourceSummary: some View {
+        let summary = CS01CatalogSummary(rows: session.rows)
+        return Section {
+            DisclosureGroup(isExpanded: $showSourceDetails) {
+                CS01Counts(summary: summary, onFilter: { filter = $0 })
+                Text("\(session.profiles.count) профилей · \(summary.occurrences) вхождений · \(session.technicalProfiles.count) T")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let diagnostics = session.store.identityDiagnostics, !diagnostics.isEmpty {
+                    DisclosureGroup("Сопоставление: \(diagnostics.count) замечаний") {
+                        ForEach(Array(diagnostics.enumerated()), id: \.offset) { _, message in
+                            Text(message).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.font(.caption)
+                }
+                if let changes = session.changes {
+                    Text("Новых \(changes.added) · изменённых \(changes.changed) · вернулись \(changes.returned) · исчезли \(changes.missing)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.ready ? "\(summary.allowed) из \(summary.total) разрешено" : "Каталог не загружен")
+                        .font(.subheadline.weight(.medium))
+                    if let date = session.store.lastSuccessfulUpdate {
+                        Text("Обновлено: \(date.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let message = session.message {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+            if !session.ready, let onRefresh {
+                Button("Загрузить каталог") { Task { await onRefresh() } }
+                    .disabled(session.busy)
+            }
+        }
+    }
+
     // Display filters stay in the list. These actions edit the source policy.
     @ViewBuilder private var catalogActions: some View {
         if let onRefresh {
@@ -691,6 +756,14 @@ struct CS01CatalogView: View {
         Toggle("Сначала новые", isOn: $sortNewest)
         Button { action = .archive } label: {
             Label("Архив узлов (\(session.store.records.filter { $0.missingSince != nil }.count))", systemImage: "archivebox")
+        }
+        if onDelete != nil {
+            Divider()
+            Button("Восстановить встроенную политику", role: .destructive) { confirmReset = true }
+                .disabled(!session.ready || session.busy)
+            Button(role: .destructive) { confirmDelete = true } label: {
+                Label("Удалить подписку", systemImage: "trash")
+            }.disabled(session.busy)
         }
     }
 
@@ -729,8 +802,10 @@ struct CS01CatalogView: View {
     }
 
     private func nodeLink(_ row: CS01Row, variant: Bool, occurrence: Bool = false) -> some View {
-        NavigationLink {
-            CS01NodeView(session: session, rowID: row.id, onChange: onChange)
+        let peers = occurrence ? [row] : session.occurrences(row)
+        let labels = Array(Set(peers.flatMap { $0.labels ?? [] })).sorted()
+        return NavigationLink {
+            CS01NodeView(session: session, rowID: row.id, onChange: onChange, occurrenceOnly: occurrence)
         } label: {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -743,15 +818,22 @@ struct CS01CatalogView: View {
                         if !features.isEmpty { Text(features.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
                         if !row.sni.isEmpty { Text("SNI: \(row.sni)").font(.caption2).foregroundStyle(.secondary) }
                     }
-                    if let labels = row.labels, !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
+                    if !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) }
                     if !occurrence && session.technicalOnly(row) { Text("Только в T-профилях").font(.caption2).foregroundStyle(.secondary) }
                     if !occurrence && session.connectionAvailability(row).partial { Text(session.connectionAvailability(row).title).font(.caption2).foregroundStyle(.secondary) }
                     else if !row.allowed || !row.eligible || !row.technicallySupported { Text(row.statusText).font(.caption2).foregroundStyle(.secondary) }
                     else if let record = session.store.record(row), Date().timeIntervalSince(record.firstSeenAt) < 86400 { Text("Новый").font(.caption2).foregroundStyle(CS01Category.russia.color) }
                 }
                 Spacer(minLength: 2)
-                ForEach(CS01Category.system.filter { $0.matches(row) }) { c in
-                    CS01Badge(category: c, manual: c.manual(session.store.record(row).map { session.store.effectiveManual($0) } ?? .init()) == true)
+                ForEach(CS01Category.system.filter { c in peers.contains { c.matches($0) } }) { c in
+                    CS01Badge(category: c, manual: peers.filter { c.matches($0) }.allSatisfy { peer in
+                        c.manual(session.store.record(peer).map { session.store.effectiveManual($0) } ?? .init()) == true
+                    })
+                }
+                if occurrence ? row.profileTechnical == true : session.technicalOnly(row) {
+                    Text("T").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        .padding(5).background(Color.secondary.opacity(0.12), in: Circle())
+                        .accessibilityLabel("Технический профиль")
                 }
             }.opacity((occurrence ? row.allowed : session.connectionAllowed(row)) ? 1 : 0.55)
         }
