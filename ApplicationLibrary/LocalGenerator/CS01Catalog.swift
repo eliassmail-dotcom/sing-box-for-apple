@@ -88,6 +88,9 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let fallbackRole: String
     // Presentation role is optional to preserve archived B86 occurrence identity.
     var catalogFallbackRole: String? = nil
+    // B88 optional for old catalog and archived passports.
+    var catalogBase: Bool? = nil
+    var generatorPools: [String]? = nil
     var visibleFallbackRole: String { catalogFallbackRole ?? fallbackRole }
     let sourceJSON: String
     let normalizedJSON: String
@@ -106,9 +109,9 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let labels: [String]?
     var allowed: Bool { userAllowed ?? !["manual_exclusion","include_filter","exclude_filter","built_in_name","service_marker"].contains(reason) }
     // Base is a catalog assignment, independent of G and current profile eligibility.
-    var isBase: Bool { allowed && !white && !russia && profileTechnical != true }
+    var isBase: Bool { catalogBase ?? (allowed && !white && !russia && profileTechnical != true) }
     var technicallySupported: Bool { supported ?? (reason != "unsupported_node") }
-    var eligible: Bool { profileEligible ?? (technicallySupported && !["white_disabled","russia_transport_only","no_xhttp","dedup","provider_duplicate"].contains(reason)) }
+    var eligible: Bool { profileEligible ?? (technicallySupported && !["white_disabled","russia_transport_only","no_xhttp","dedup","provider_duplicate","pool_rule"].contains(reason)) }
     var statusText: String {
         if !allowed { return Self.describe(userReason ?? reason) }
         if !technicallySupported { return Self.describe(supportReason ?? reason) }
@@ -119,12 +122,13 @@ struct CS01Row: Codable, Identifiable, Hashable {
         case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, displayName, sourceIdentifier, protocolName = "protocol"
         case profileID, profileTechnical, profilePosition, occurrenceMatch, connectionName, providerProfileName
         case transport, security, server, port, sni, white, russia, gemini
-        case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, catalogFallbackRole, sourceJSON, normalizedJSON, effectiveJSON
+        case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, catalogFallbackRole, catalogBase, generatorPools, sourceJSON, normalizedJSON, effectiveJSON
         case present, userAllowed, userReason, exclusionMatched, supported, supportReason, profileEligible, profileReason, included, logicalRelation, labels
     }
     var reasonText: String { Self.describe(reason) }
     static func describe(_ reason: String) -> String {
         switch reason {
+        case "pool_rule": "Не входит в пул по правилам генератора"
         case "manual_exclusion": "Отключён вручную"
         case "include_filter": "Не прошёл условие включения"
         case "exclude_filter": "Исключён фильтром"
