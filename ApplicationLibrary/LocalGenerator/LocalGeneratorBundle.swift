@@ -1160,7 +1160,7 @@ function csFallbackAlias(name){
 function csLogicalFamily(r){
   const n=r.normalized||r.node;
   if(!n||!n.server||!(n.uuid||n.password))return null;
-  return sha256(JSON.stringify(['family',n.type,n.server,n.uuid||n.password,String(r.catalogName||r.displayName||n.tag||r.sourceTag||'').toLocaleLowerCase('ru-RU')]));
+  return sha256(JSON.stringify(['family',n.type,n.server,n.uuid||n.password,String(r.displayName||n.tag||r.sourceTag||'').toLocaleLowerCase('ru-RU')]));
 }
 function csCountry(r) {
   for(const source of [r.raw,r.profileMeta])if(source&&typeof source==='object'){
@@ -1294,7 +1294,7 @@ function csSourceSnapshot(raw,options){
     const peers=records.filter(p=>{
       if(p===r||p.profileTechnical)return false;
       const m=p.normalized||p.node||{}, name=p.catalogName||p.displayName||m.tag||p.sourceTag||'';
-      return !csFallbackAlias(name)&&!(/^(free|paid|proxy)(?:[-_ ]*\d+)?$/i.test(name))&&
+      return !csFallbackAlias(name)&&(!csFallbackAlias(p.displayName||m.tag||p.sourceTag)||p.logicalRelation==='provider'||!!p.logicalIdentity)&&!(/^(free|paid|proxy)(?:[-_ ]*\d+)?$/i.test(name))&&
         n.type===m.type&&n.server&&n.server===m.server&&(n.uuid||n.password)&&
         (n.uuid||n.password)===(m.uuid||m.password);
     });
@@ -1313,10 +1313,14 @@ function csSourceSnapshot(raw,options){
       r.catalogName='Резервный · '+(n.server||'VLESS');
     }
   }
-  const connectionNames=new Map();
-  for(const r of [...records.filter(r=>!r.profileTechnical),...records.filter(r=>r.profileTechnical)]){
-    const name=String(r.catalogName||r.displayName||r.normalized?.tag||r.node?.tag||r.sourceTag||'Unknown');
-    if(!connectionNames.has(r.fingerprint)||csFallbackAlias(connectionNames.get(r.fingerprint)))connectionNames.set(r.fingerprint,name);
+  const connectionNames=new Map(), nameRank=new Map();
+  for(const r of records){
+    const original=r.displayName||r.normalized?.tag||r.node?.tag||r.sourceTag||'Unknown';
+    const name=String(r.catalogName||original);
+    const rank=(r.profileTechnical?2:0)+(csFallbackAlias(original)?1:0);
+    if(!connectionNames.has(r.fingerprint)||rank<nameRank.get(r.fingerprint)){
+      connectionNames.set(r.fingerprint,name);nameRank.set(r.fingerprint,rank);
+    }
   }
   for(const r of records)r.connectionName=connectionNames.get(r.fingerprint);
   return {records,pairs,legacy,byNode,profiles,profileDocuments};
