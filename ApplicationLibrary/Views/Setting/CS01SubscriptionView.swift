@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import SwiftUI
+import Library
 
 @MainActor
 final class CS01Session: ObservableObject {
@@ -110,6 +111,26 @@ final class CS01Session: ObservableObject {
             message = error.localizedDescription
             return false
         }
+    }
+
+    // The fingerprint is scoped to the target profile's own generator recipe,
+    // not to whichever profile or generator options happen to be selected.
+    func applicationSignature(for recipe: LocalGeneratorView.RefreshRecipe) throws -> String {
+        guard ready, recipe.sourceID == sourceID else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог ещё не загружен.")
+        }
+        let effectiveEnv = recipe.variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }
+            .merging(env.filter { $0.key.hasPrefix("SUBSCRIPTION_") }) { _, new in new }
+        return try CS01GraphEvidence.signature(raw: raw, env: effectiveEnv, query: recipe.query, policy: store.policy)
+    }
+
+    func applyToProfile(_ profileID: Int64, expectedSignature: String, environments: ExtensionEnvironments) async throws {
+        guard !busy, ready else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог занят или ещё не загружен.")
+        }
+        busy = true
+        defer { busy = false }
+        try await LocalGeneratorView.applyCatalogPolicy(profileID: profileID, sourceID: sourceID, raw: raw, expectedSignature: expectedSignature, environments: environments)
     }
 
     func preview(_ candidate: CS01Store) async throws -> [CS01Row] {
@@ -511,6 +532,7 @@ private struct CS01Counts: View {
 
 @MainActor
 struct CS01CatalogView: View {
+    @EnvironmentObject private var environments: ExtensionEnvironments
     @ObservedObject var session: CS01Session
     var initialFilter = "all"
     let onChange: () -> Void
@@ -527,6 +549,19 @@ struct CS01CatalogView: View {
     @AppStorage("cs01.catalog.expanded") private var expanded = ""
     @State private var sortNewest = false
     @State private var showSourceDetails = false
+    @State private var applicationTargets: [ApplicationTarget] = []
+    @State private var applicationProfileID: Int64?
+    @State private var applicationTargetsLoaded = false
+    @State private var applicationLoading = false
+    @State private var applicationError: String?
+    @State private var applyingProfile = false
+    private struct ApplicationTarget: Identifiable {
+        let id: Int64
+        let name: String
+        let signature: String
+        let previouslyApplied: Bool
+        let needsApply: Bool
+    }
     @State private var confirmReset = false
     @State private var confirmDelete = false
 
@@ -661,6 +696,10 @@ struct CS01CatalogView: View {
             if buckets.isEmpty { Text("Нет совпадений").foregroundStyle(.secondary) }
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if onRefresh != nil && session.ready { applicationPanel }
+        }
+        .disabled(applyingProfile)
         .searchable(text: $search, prompt: "Название, сервер, порт, SNI, транспорт")
         .navigationTitle(onRefresh == nil ? "Узлы подписки" : session.store.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -681,6 +720,7 @@ struct CS01CatalogView: View {
         }
         .background { actionLinks }
         .onAppear { if filter == "all" { filter = initialFilter }; if grouping == "logical" || grouping == "flat" { grouping = "source" } }
+        .task(id: applicationRevision) { await refreshApplicationTargets() }
         .confirmationDialog("Восстановить встроенную политику?", isPresented: $confirmReset, titleVisibility: .visible) {
             Button("Восстановить", role: .destructive) {
                 var candidate = session.store
@@ -693,6 +733,111 @@ struct CS01CatalogView: View {
             Button("Отмена", role: .cancel) {}
         } message: {
             Text("«\(session.store.name)»: локальные настройки, архив и сохранённая копия подписки будут удалены. Созданные VPN-профили останутся.")
+        }
+    }
+
+    private var applicationRevision: String {
+        "\(session.sourceID.uuidString)|\(session.ready)|\(session.store.policySignature)|\(session.store.lastSnapshotDigest ?? "")"
+    }
+
+    private func refreshApplicationTargets() async {
+        guard onRefresh != nil, session.ready, !applyingProfile else { return }
+        let revision = applicationRevision
+        applicationLoading = true
+        defer { applicationLoading = false }
+        do {
+            let profiles = try await ProfileManager.list()
+            let selected = await SharedPreferences.selectedProfileID.get()
+            guard !Task.isCancelled, revision == applicationRevision else { return }
+            var targets: [ApplicationTarget] = []
+            for profile in profiles where LocalGeneratorView.isGeneratorOwnedProfile(profile) {
+                guard let recipe = try? LocalGeneratorView.RefreshRecipe.load(for: profile),
+                      recipe.sourceID == session.sourceID, recipe.query["platform"] != "windows" else { continue }
+                let signature = try session.applicationSignature(for: recipe)
+                targets.append(ApplicationTarget(id: profile.mustID, name: profile.name, signature: signature,
+                                                 previouslyApplied: recipe.appliedSignature != nil, needsApply: recipe.needsApply(signature)))
+            }
+            applicationTargets = targets
+            applicationTargetsLoaded = true
+            applicationError = nil
+            if !targets.contains(where: { $0.id == applicationProfileID }) {
+                applicationProfileID = targets.first(where: { $0.id == selected })?.id
+                    ?? (targets.count == 1 ? targets.first?.id : nil)
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            applicationTargets = []
+            applicationTargetsLoaded = false
+            applicationError = error.localizedDescription
+        }
+    }
+
+    @ViewBuilder private var applicationPanel: some View {
+        let target = applicationTargets.first { $0.id == applicationProfileID }
+        if applicationError != nil || applicationLoading ||
+            (applicationTargetsLoaded && (applicationTargets.isEmpty || applicationTargets.contains(where: \.needsApply))) {
+            VStack(alignment: .leading, spacing: 9) {
+                if let applicationError {
+                    Text(applicationError).font(.caption).foregroundStyle(.secondary)
+                }
+                if applicationLoading {
+                    ProgressView("Проверяем профиль…").font(.caption)
+                } else if applicationTargetsLoaded && applicationTargets.isEmpty {
+                    Text("Нет локального профиля, привязанного к этой подписке.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    NavigationLink { LocalGeneratorView(page: .generation) } label: {
+                        Label("Создать / привязать профиль", systemImage: "plus.rectangle.on.folder")
+                            .font(.subheadline)
+                    }
+                } else if !applicationTargets.isEmpty {
+                    if applicationTargets.count > 1 {
+                        Picker("Применить к профилю", selection: $applicationProfileID) {
+                            Text("Выберите профиль").tag(Optional<Int64>.none)
+                            ForEach(applicationTargets) { item in
+                                Text(item.name).tag(Optional(item.id))
+                            }
+                        }
+                    } else if let target {
+                        Text(target.name).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    }
+                    if let target, target.needsApply {
+                        Label(target.previouslyApplied ? "Есть неприменённые изменения" : "Требуется проверить актуальность профиля",
+                              systemImage: "exclamationmark.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button {
+                            Task {
+                                applyingProfile = true
+                                applicationError = nil
+                                do {
+                                    try await session.applyToProfile(target.id, expectedSignature: target.signature, environments: environments)
+                                    applyingProfile = false
+                                    await refreshApplicationTargets()
+                                } catch {
+                                    applyingProfile = false
+                                    applicationError = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if applyingProfile { ProgressView() }
+                                Text(applyingProfile ? "Применяем…" : "Применить изменения")
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(session.busy || applyingProfile || environments.remoteServer != nil)
+                        .accessibilityIdentifier("cs01.catalog.apply")
+                    } else if target != nil {
+                        Label("Изменения применены", systemImage: "checkmark.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial)
         }
     }
 
