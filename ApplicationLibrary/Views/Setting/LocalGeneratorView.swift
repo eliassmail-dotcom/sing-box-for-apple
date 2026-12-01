@@ -319,6 +319,7 @@ public struct LocalGeneratorView: View {
             let generated: LocalGeneratorEngine.Result
             let origin: String
             let evidenceSignature: String
+            let appliedSignature: String
             let sourceKey = sourceID.uuidString
             if CS01Store.exists(sourceKey) {
                 var store = try CS01Store.load(sourceKey)
@@ -338,6 +339,7 @@ public struct LocalGeneratorView: View {
                 _ = store.reconcile(rows, profiles: baseline.profiles ?? [], snapshotDigest: CS01Store.snapshotDigest(raw), documents: baseline.privateDocuments, at: date)
                 try store.save(sourceKey)
                 evidenceSignature = try CS01GraphEvidence.signature(raw: raw, env: env, query: options, policy: store.policy)
+                appliedSignature = try CS01GraphEvidence.applicationSignature(raw: raw, env: env, query: options, policy: store.policy)
                 generated = try await engine.execute(variables: env, subscription: raw, query: options, policy: store.policy)
             } else {
                 throw LocalGeneratorEngine.GeneratorError.invalidInput("Сначала обновите источник в Config Studio.")
@@ -361,7 +363,7 @@ public struct LocalGeneratorView: View {
             }
             resultJSON = json
             resultSignature = inputSignature
-            resultGraphSignature = evidenceSignature
+            resultGraphSignature = appliedSignature
             resultOrigin = origin
             resultNodes = generated.nodeCount ?? 0
             exportURL = url
@@ -578,7 +580,7 @@ public struct LocalGeneratorView: View {
         }
         store.updatePassports(graph)
         let evidence = try CS01GraphEvidence(signature: CS01GraphEvidence.signature(raw: loaded.sourceBody, env: env, query: recipe.query, policy: store.policy), generatedAt: Date(), coreValidated: true, rows: graph)
-        recipe.appliedSignature = evidence.signature
+        recipe.appliedSignature = try CS01GraphEvidence.applicationSignature(raw: loaded.sourceBody, env: env, query: recipe.query, policy: store.policy)
         let snapshot = try LocalGeneratorEngine.freshSnapshotData(loaded, url: url, variables: env)
         let latest = try CS01Settings.load()
         let currentJSON = try await profile.readAsync()
@@ -646,8 +648,8 @@ public struct LocalGeneratorView: View {
         let watched = [storeURL, snapshotURL, recipeURL]
         let before = try watched.map { try savedBytes($0) }
         let store = try CS01Store.load(sourceID.uuidString)
-        let signature = try CS01GraphEvidence.signature(raw: raw, env: env, query: recipe.query, policy: store.policy)
-        guard signature == expectedSignature else {
+        let signature = try CS01GraphEvidence.applicationSignature(raw: raw, env: env, query: recipe.query, policy: store.policy)
+        guard store.lastSnapshotDigest == CS01Store.snapshotDigest(raw), signature == expectedSignature else {
             throw LocalGeneratorEngine.GeneratorError.invalidInput("Настройки изменились. Повторите применение.")
         }
         let previousJSON = try await profile.readAsync()
