@@ -1152,10 +1152,15 @@ function csCanonicalSource(record) {
   return canonicalize(identity);
 }
 function csFingerprint(record) { return sha256(JSON.stringify(csCanonicalSource(record))); }
+// Catalog-only aliases. Never modify normalized executable tags or graph
+// fallback selection merely to repair how a provider connection is displayed.
+function csFallbackAlias(name){
+  return /^(?:fb|fallback)(?:[-_ ]*\d*|\s+#\d+)(?:\s+#\d+)?$/i.test(String(name||'').trim());
+}
 function csLogicalFamily(r){
   const n=r.normalized||r.node;
   if(!n||!n.server||!(n.uuid||n.password))return null;
-  return sha256(JSON.stringify(['family',n.type,n.server,n.uuid||n.password,String(r.displayName||n.tag||r.sourceTag||'').toLocaleLowerCase('ru-RU')]));
+  return sha256(JSON.stringify(['family',n.type,n.server,n.uuid||n.password,String(r.catalogName||r.displayName||n.tag||r.sourceTag||'').toLocaleLowerCase('ru-RU')]));
 }
 function csCountry(r) {
   for(const source of [r.raw,r.profileMeta])if(source&&typeof source==='object'){
@@ -1247,10 +1252,71 @@ function csSourceSnapshot(raw,options){
     projectProfile('leaf:'+r.id,title,'ordinary',[r],r.providerID||csProviderID(r.raw));
     profileDocuments['leaf:'+r.id]=JSON.stringify(r.raw||n);
   }
+  // Resolve exact source-declared fallback relationships independently of the
+  // strict executable leastLoad pair parser. Additional outbounds or a
+  // compound fallback suffix must not expose an internal alias as a node.
+  for(const [index,doc] of docs.entries()){
+    const members=records.filter(r=>r.profileIndex===index&&!r.profileTechnical);
+    const title=String(doc?.remarks||doc?.tag||'').trim();
+    if(!title||csFallbackAlias(title)||/^(free|paid|proxy)(?:[-_ ]*\d+)?$/i.test(title)||!members.length)continue;
+    const balancers=Array.isArray(doc?.routing?.balancers)?doc.routing.balancers:[];
+    const edges=[];
+    for(const b of balancers){
+      if(typeof b?.fallbackTag!=='string'||!Array.isArray(b.selector)||b.selector.length!==1||
+          !Array.isArray(doc.routing.rules)||!doc.routing.rules.some(rule=>rule?.balancerTag===b.tag))continue;
+      const main=members.filter(r=>r.sourceTag===b.selector[0]);
+      const spare=members.filter(r=>r.sourceTag===b.fallbackTag);
+      if(main.length===1&&spare.length===1&&main[0]!==spare[0])edges.push([main[0],spare[0]]);
+    }
+    const primaries=[...new Set(edges.map(e=>e[0]))];
+    if(primaries.length!==1)continue;
+    const main=primaries[0], backups=[...new Set(edges.map(e=>e[1]))];
+    if(backups.includes(main))continue;
+    const linked=[main,...backups];
+    const known=[...new Set(linked.map(r=>r.logicalIdentity).filter(Boolean))];
+    if(known.length>1)continue;
+    const key=known[0]||sha256(JSON.stringify(['catalog-fallback',csProviderID(doc)||title]));
+    for(const r of linked){
+      r.logicalIdentity=key;r.logicalName=title;
+      r.catalogFallbackRole=r===main?'primary':'backup';
+      if(csFallbackAlias(r.displayName||r.node?.tag||r.sourceTag))r.catalogName=title;
+    }
+  }
+  // An alias in another ordinary profile can join a named connection only
+  // with an unambiguous authenticated endpoint (prefer matching SNI).
+  // Never infer a country from list order, server address alone or an alias.
+  for(const r of records){
+    const n=r.normalized||r.node||{}, label=r.catalogName||r.displayName||n.tag||r.sourceTag||'';
+    if(r.profileTechnical||!csFallbackAlias(label))continue;
+    if(r.logicalIdentity&&r.logicalName&&!csFallbackAlias(r.logicalName)){
+      r.catalogName=r.logicalName;continue;
+    }
+    const peers=records.filter(p=>{
+      if(p===r||p.profileTechnical)return false;
+      const m=p.normalized||p.node||{}, name=p.catalogName||p.displayName||m.tag||p.sourceTag||'';
+      return !csFallbackAlias(name)&&!(/^(free|paid|proxy)(?:[-_ ]*\d+)?$/i.test(name))&&
+        n.type===m.type&&n.server&&n.server===m.server&&(n.uuid||n.password)&&
+        (n.uuid||n.password)===(m.uuid||m.password);
+    });
+    const exact=peers.filter(p=>p.fingerprint===r.fingerprint);
+    const sni=peers.filter(p=>n.tls?.server_name&&n.tls.server_name===(p.normalized||p.node)?.tls?.server_name);
+    const matches=exact.length?exact:sni.length?sni:peers;
+    const families=new Set(matches.map(p=>p.logicalIdentity||csLogicalFamily(p)).filter(Boolean));
+    const names=new Set(matches.map(p=>p.logicalName||p.catalogName||p.displayName||(p.normalized||p.node)?.tag).filter(Boolean));
+    if(matches.length&&families.size===1&&names.size===1){
+      r.catalogName=[...names][0];r.logicalName=r.catalogName;
+      // Use the ordinary authenticated family, or the explicit provider
+      // family when the peer has one; the store resolves that stable group.
+      r.catalogFamily=[...families][0];
+      r.catalogFallbackRole='backup';
+    }else{
+      r.catalogName='Резервный · '+(n.server||'VLESS');
+    }
+  }
   const connectionNames=new Map();
   for(const r of [...records.filter(r=>!r.profileTechnical),...records.filter(r=>r.profileTechnical)]){
-    const name=String(r.displayName||r.normalized?.tag||r.node?.tag||r.sourceTag||'Unknown');
-    if(!connectionNames.has(r.fingerprint))connectionNames.set(r.fingerprint,name);
+    const name=String(r.catalogName||r.displayName||r.normalized?.tag||r.node?.tag||r.sourceTag||'Unknown');
+    if(!connectionNames.has(r.fingerprint)||csFallbackAlias(connectionNames.get(r.fingerprint)))connectionNames.set(r.fingerprint,name);
   }
   for(const r of records)r.connectionName=connectionNames.get(r.fingerprint);
   return {records,pairs,legacy,byNode,profiles,profileDocuments};
@@ -1333,7 +1399,7 @@ function csProcess(snapshot,env,options,policy={}) {
     const manualLabels=Array.isArray(o.labels)?o.labels.filter(x=>typeof x==='string'&&x.trim()&&x.length<=64):[];
     const excludedLabels=Array.isArray(o.excludedLabels)?o.excludedLabels:[];
     const assignedLabels=[...new Set([...labels.filter(l=>l.test(fields)&&!excludedLabels.includes(l.name)).map(l=>l.name),...manualLabels])];
-    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:r.profileTechnical??false,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':csLogicalFamily(r)?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
+    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:r.profileTechnical??false,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||r.catalogFamily||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':(r.catalogFamily||csLogicalFamily(r))?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.catalogName||r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||r.catalogName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',catalogFallbackRole:r.catalogFallbackRole||null,sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
   }
   for(const r of records)rows.push(rowMap.get(r));
   return {active,rows,profiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
