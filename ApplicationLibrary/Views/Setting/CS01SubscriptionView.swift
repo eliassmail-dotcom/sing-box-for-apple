@@ -211,6 +211,8 @@ final class CS01Session: ObservableObject {
         policy.services = nil
         policy.topology = nil
         policy.identityRefs = nil
+        policy.resources = nil
+        policy.addressGroups = nil
         let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
         guard let json = result.json, let data = json.data(using: .utf8),
               let graph = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -220,7 +222,7 @@ final class CS01Session: ObservableObject {
             .filter { ($0["type"] as? String) != "vless" }
             .compactMap { $0["tag"] as? String }
         let dns = ((graph["dns"] as? [String: Any])?["servers"] as? [[String: Any]] ?? []).compactMap { $0["tag"] as? String }
-        return (Array(Set(builtins)).sorted(), Array(Set(dns)).sorted())
+        return (Array(Set(builtins)).sorted(), Array(Set(dns + (store.resources?.dnsServers.map(\.tag) ?? []))).sorted())
     }
 
     private func commitConfiguration(_ candidate: CS01Store, source: UUID) async throws {
@@ -1760,7 +1762,7 @@ private struct CS2ServicePoliciesView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(policy.title).foregroundStyle(.primary)
-                                Text(policy.reject ? "Блокировать" : policy.outbound ?? (policy.dnsServers.isEmpty ? "Без назначения" : "Только DNS"))
+                                Text(policy.reject ? "Блокировать" : policy.outbound ?? (policy.dnsServers.isEmpty && policy.dnsSchemeId == nil ? "Без назначения" : "Только DNS"))
                                     .font(.caption).foregroundStyle(.secondary)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.buttonStyle(.plain)
@@ -2560,7 +2562,7 @@ private struct CS2DNSServerEditor: View {
                 }
             }
             if server.type == "group" {
-                Section("Группа") {
+                Section {
                     Picker("Алгоритм", selection: $server.mode) {
                         Text("Устойчивый").tag("stable"); Text("Быстрейший").tag("fastest"); Text("Параллельный").tag("parallel")
                     }
@@ -2572,7 +2574,7 @@ private struct CS2DNSServerEditor: View {
                     }
                     Stepper("Запоминание ошибки: \(server.errorTTLSeconds) с", value: $server.errorTTLSeconds, in: 10...3600, step: 10)
                     if server.mode == "fastest" { Stepper("Запоминание победы: \(server.winTTLSeconds) с", value: $server.winTTLSeconds, in: 10...3600, step: 10) }
-                } footer: { Text("Не объединяйте корпоративные и публичные DNS в одной группе.") }
+                } header: { Text("Группа") } footer: { Text("Не объединяйте корпоративные и публичные DNS в одной группе.") }
             } else if server.type == "fakeip" {
                 Section("Диапазоны") {
                     TextField("IPv4 CIDR", text: optional($server.inet4Range))
@@ -2581,7 +2583,7 @@ private struct CS2DNSServerEditor: View {
             } else if server.type != "local" {
                 Section("Подключение") {
                     TextField("IP или имя сервера", text: $server.server).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("Порт (авто)", text: Binding(get: { server.port.map(String.init) ?? "" }, set: { server.port = Int($0) })).keyboardType(.numberPad)
+                    TextField("Порт (авто)", text: Binding(get: { server.port.map { String($0) } ?? "" }, set: { server.port = Int($0) })).keyboardType(.numberPad)
                     if ["tls","https","quic","h3"].contains(server.type) { TextField("TLS server name", text: optional($server.serverName)).textInputAutocapitalization(.never).autocorrectionDisabled() }
                     if ["https","h3"].contains(server.type) { TextField("/dns-query", text: optional($server.path)).textInputAutocapitalization(.never).autocorrectionDisabled() }
                     Picker("Подключаться через", selection: $server.detour) {
