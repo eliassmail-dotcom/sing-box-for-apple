@@ -202,6 +202,90 @@ struct CS2Template: Codable, Hashable, Identifiable {
     }
 }
 
+
+struct CS2RoutingImport {
+    let template: CS2Template
+    let warnings: [String]
+
+    // Happ/INCY documented JSON subset. Imported rules are an overlay, never
+    // a replacement of xv's protected network rules or DNS bootstrap.
+    static func decode(_ data: Data) throws -> Self {
+        func invalid() -> NSError { NSError(domain: "ConfigStudio", code: 5, userInfo: [NSLocalizedDescriptionKey: "Неверный или неподдерживаемый JSON маршрутизации."]) }
+        guard data.count <= 2_000_000,
+              let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw invalid() }
+        var fields: [String: Any] = [:]
+        for (key, value) in raw {
+            let k = key.lowercased()
+            guard fields[k] == nil else { throw invalid() }
+            fields[k] = value
+        }
+        let routingFields = ["directsites","directip","proxysites","proxyip","blocksites","blockip"]
+        guard routingFields.contains(where: { fields[$0] != nil }) || fields["globalproxy"] != nil else { throw invalid() }
+        var warnings: [String] = ["Правила импортируются поверх xv.Standard. Защищённые правила сетей и встроенные исключения сохраняют приоритет."]
+        let understood = Set(routingFields + ["name","globalproxy","routeorder","domainstrategy"])
+        for key in fields.keys.sorted() where !understood.contains(key) { warnings.append("Не перенесено поле: " + key) }
+        let name = (fields["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var template = CS2Template(title: (name?.isEmpty == false ? name! : "Happ / INCY"), store: CS01Store())
+        let order = (fields["routeorder"] as? String ?? "block-direct-proxy").lowercased().split(separator: "-").map(String.init)
+        guard order.count == 3, Set(order) == Set(["block","direct","proxy"]) else { throw invalid() }
+        let strategy = (fields["domainstrategy"] as? String ?? "IPIfNonMatch").lowercased()
+        guard ["asis","ipifnonmatch","ipondemand"].contains(strategy) else { throw invalid() }
+        if strategy != "ipifnonmatch" { warnings.append("Стратегия разрешения IP в Xray не эквивалентна sing-box; порядок импортирован без переноса DNS-поведения.") }
+        var global = true
+        if let flag = fields["globalproxy"] {
+            if let string = flag as? String {
+                guard ["true","false"].contains(string.lowercased()) else { throw invalid() }
+                global = string.lowercased() == "true"
+            } else if let boolean = flag as? Bool { global = boolean }
+            else { throw invalid() }
+        }
+        template.resources.defaultRoute = global ? "Стратегия" : "direct"
+        func append(_ category: String, _ suffix: String) throws {
+            let field = category + suffix
+            guard let raw = fields[field] else { return }
+            guard let entries = raw as? [String], entries.count <= 10_000 else { throw invalid() }
+            let labels = ["block":"Блокировать","direct":"Напрямую","proxy":"Через VPN"]
+            var buckets: [(kind: String, values: [String])] = []
+            var skipped = 0
+            for entry in entries {
+                let value = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.isEmpty { continue }
+                let kind: String
+                let payload: String
+                if suffix == "ip" {
+                    if value.lowercased().hasPrefix("geoip:") { skipped += 1; continue }
+                    if value.contains(":") && !value.contains("/") && !value.allSatisfy({ $0.isHexDigit || $0 == ":" || $0 == "." }) { skipped += 1; continue }
+                    kind = "ip_cidr"
+                    payload = value.contains("/") ? value : value + (value.contains(":") ? "/128" : "/32")
+                } else {
+                    let pair = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                    if pair.count == 1 { kind = "domain_keyword"; payload = value }
+                    else {
+                        let types = ["domain":"domain_suffix","full":"domain","keyword":"domain_keyword","regexp":"domain_regex"]
+                        guard let target = types[String(pair[0]).lowercased()] else { skipped += 1; continue }
+                        kind = target; payload = String(pair[1])
+                    }
+                }
+                guard !payload.isEmpty, payload.count <= 1024 else { skipped += 1; continue }
+                if let i = buckets.indices.last, buckets[i].kind == kind, buckets[i].values.count < 256 { buckets[i].values.append(payload) }
+                else { buckets.append((kind, [payload])) }
+            }
+            if skipped > 0 { warnings.append("\(field): не перенесено записей — \(skipped) (геоданные или неизвестный синтаксис).") }
+            for bucket in buckets {
+                template.services.append(CS2ServicePolicy(title: (labels[category] ?? category) + " · " + suffix, conditionKind: bucket.kind, values: bucket.values, outbound: category == "block" ? nil : category == "direct" ? "direct" : "Стратегия", reject: category == "block"))
+                guard template.services.count <= 128 else { throw invalid() }
+            }
+        }
+        if strategy == "ipifnonmatch" {
+            for suffix in ["sites","ip"] { for category in order { try append(category, suffix) } }
+        } else {
+            for category in order { for suffix in ["sites","ip"] { try append(category, suffix) } }
+        }
+        try template.validate()
+        return Self(template: template, warnings: warnings)
+    }
+}
+
 struct CS2TemplateLibrary: Codable {
     var templates: [CS2Template] = []
     @MainActor static func load() throws -> Self {

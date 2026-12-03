@@ -2707,6 +2707,8 @@ private struct CS2TemplatesView: View {
     @State private var error: String?
     @State private var applying = false
     @State private var exportName = "config-studio-template"
+    @State private var pendingImport: CS2RoutingImport?
+    @State private var confirmingImport = false
     var body: some View {
         List {
             Section("Сохранить текущую конфигурацию") {
@@ -2755,7 +2757,7 @@ private struct CS2TemplatesView: View {
                         }
                     }
                 }
-                Button { importing = true } label: { Label("Импорт JSON", systemImage: "square.and.arrow.down") }
+                Button { importing = true } label: { Label("Импорт JSON / Happ / INCY", systemImage: "square.and.arrow.down") }
             }
             if applying { ProgressView("Проверка ядром…") }
             if let error { Text(error).foregroundStyle(.red).font(.footnote) }
@@ -2780,9 +2782,24 @@ private struct CS2TemplatesView: View {
                 guard size <= 2_000_000 else { throw CocoaError(.fileReadCorruptFile) }
                 let data = try Data(contentsOf: url)
                 guard data.count <= 2_000_000 else { throw CocoaError(.fileReadCorruptFile) }
-                let template = try JSONDecoder().decode(CS2Template.self, from: data)
-                var next = library; try next.upsert(template); try next.save(); library = next
+                if let template = try? JSONDecoder().decode(CS2Template.self, from: data) {
+                    var next = library; try next.upsert(template); try next.save(); library = next
+                } else {
+                    pendingImport = try CS2RoutingImport.decode(data)
+                    confirmingImport = true
+                }
             } catch { self.error = error.localizedDescription }
+        }
+        .confirmationDialog("Импортировать маршрутизацию?", isPresented: $confirmingImport, titleVisibility: .visible) {
+            Button("Сохранить импортированный шаблон") {
+                guard let imported = pendingImport else { return }
+                do { var next = library; try next.upsert(imported.template); try next.save(); library = next }
+                catch { self.error = error.localizedDescription }
+                pendingImport = nil
+            }
+            Button("Отмена", role: .cancel) { pendingImport = nil }
+        } message: {
+            Text(pendingImport?.warnings.joined(separator: "\n") ?? "")
         }
         .fileExporter(isPresented: $exporting, document: document, contentType: .json, defaultFilename: exportName) { result in
             if case .failure(let error) = result { self.error = error.localizedDescription }

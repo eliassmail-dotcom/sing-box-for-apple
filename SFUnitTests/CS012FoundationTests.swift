@@ -383,6 +383,19 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertEqual(validated, true)
     }
 
+    func testCS2HappRoutingImportPreservesOrderAndReportsUnsupportedFields() throws {
+        let json = """
+        {"Name":"Routing","GlobalProxy":"false","RouteOrder":"block-direct-proxy","DirectSites":["domain:example.org","geosite:ru"],"ProxySites":["full:example.net"],"BlockSites":["keyword:ads"],"BlockIp":["192.0.2.0/24"],"RemoteDNSType":"DoH"}
+        """
+        let imported = try CS2RoutingImport.decode(Data(json.utf8))
+        XCTAssertEqual(imported.template.resources.defaultRoute, "direct")
+        XCTAssertEqual(imported.template.services.map(\.conditionKind), ["domain_keyword","domain_suffix","domain","ip_cidr"])
+        XCTAssertTrue(imported.template.services[0].reject)
+        XCTAssertTrue(imported.warnings.contains(where: { $0.contains("remotednstype") }))
+        XCTAssertTrue(imported.warnings.contains(where: { $0.contains("directsites") }))
+        XCTAssertThrowsError(try CS2RoutingImport.decode(Data("{}".utf8)))
+    }
+
     func testCS2TemplateMergePreservesLocalEditsAndSourceClassification() throws {
         var original = CS01Store()
         let local = CS2ServicePolicy(title: "Local", values: ["local.test"], outbound: "direct")
