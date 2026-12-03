@@ -441,6 +441,12 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         throw sourceError
     }
 
+    static func aggregateSnapshotData(_ loaded: GeneratedSubscription) throws -> Data {
+        guard !loaded.stale else { throw GeneratorError.httpUnavailable }
+        let key = SHA256.hash(data:Data(loaded.sourceBody.utf8)).map{String(format:"%02x",$0)}.joined()
+        return try JSONEncoder().encode(CachedSubscription(key:key,savedAt:loaded.savedAt,body:loaded.sourceBody))
+    }
+
     static func freshSnapshotData(_ loaded: GeneratedSubscription, url: String, variables: [String:String]) throws -> Data {
         guard !loaded.stale else { throw GeneratorError.httpUnavailable }
         return try JSONEncoder().encode(CachedSubscription(key: cacheKey(url, variables: variables), savedAt: loaded.savedAt, body: loaded.sourceBody))
@@ -485,6 +491,34 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
             let result = try await execute(variables: variables, subscription: previous.body, query: query, preview: true, captureDocuments: true)
             return GeneratedSubscription(result: result, origin: "Последняя принятая подписка", sourceBody: previous.body, savedAt: previous.savedAt, stale: true)
         }
+    }
+
+    // Stage a combined response without updating any of the member stores.
+    // All member downloads must succeed; no partly updated graph may commit.
+    func aggregateInput(_ members: [UUID], settings: CS01Settings, variables: [String:String], query: [String:String], fresh: Bool) async throws -> String {
+        guard (2...8).contains(members.count), Set(members).count == members.count else {
+            throw GeneratorError.invalidInput("Выберите от 2 до 8 разных подписок.")
+        }
+        let sources = [settings.active] + settings.otherSources
+        var entries: [[String:String]] = []
+        for id in members {
+            try Task.checkCancellation()
+            guard let source = sources.first(where: { $0.id == id }), source.aggregateSources == nil else {
+                throw GeneratorError.invalidInput("Один из источников отсутствует или сам является объединением.")
+            }
+            let env = variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }.merging(source.fetch) { _, new in new }
+            let body: String
+            if !source.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                body = source.pasted
+            } else {
+                let loaded = try await loadSource(source.url.trimmingCharacters(in: .whitespacesAndNewlines), variables: env, query: query, preview: true, storedOnly: !fresh, sourceID: source.id, freshOnly: fresh)
+                body = loaded.sourceBody
+            }
+            entries.append(["id":id.uuidString,"body":body])
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["cs2_sources":entries], options:[.sortedKeys])
+        guard data.count <= 2 * 1024 * 1024 else { throw GeneratorError.invalidInput("Объединённая подписка превышает 2 МБ.") }
+        return String(decoding:data,as:UTF8.self)
     }
 
     /// This intentionally does not expose the URL or any response body to

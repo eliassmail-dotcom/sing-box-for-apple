@@ -467,8 +467,7 @@ public struct LocalGeneratorView: View {
         }
         func source(in settings: CS01Settings) throws -> CS01SourceDescriptor {
             guard let source = ([settings.active] + settings.otherSources).first(where: { $0.id == sourceID }),
-                  source.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !source.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                  source.aggregateSources != nil || (source.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !source.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) else {
                 throw LocalGeneratorEngine.GeneratorError.invalidInput("У профиля нет доступного URL подписки. Выберите источник в Config Studio и пересохраните профиль.")
             }
             return source
@@ -565,7 +564,14 @@ public struct LocalGeneratorView: View {
         let backups = try backupURLs.map { try savedBytes($0) }
         var store = try CS01Store.load(key)
         // No cache fallback or persistent snapshot changes on a failed download.
-        let loaded = try await engine.loadSource(url, variables: env, query: recipe.query, preview: true, freshOnly: true)
+        let loaded: LocalGeneratorEngine.GeneratedSubscription
+        if let members = source.aggregateSources {
+            let raw = try await engine.aggregateInput(members,settings:settings,variables:env,query:recipe.query,fresh:true)
+            let result = try await engine.execute(variables:env,subscription:raw,query:recipe.query,preview:true,captureDocuments:true)
+            loaded = .init(result:result,origin:"Объединённая подписка",sourceBody:raw,savedAt:Date(),stale:false)
+        } else {
+            loaded = try await engine.loadSource(url, variables: env, query: recipe.query, preview: true, freshOnly: true)
+        }
         guard !loaded.stale, let rows = loaded.result.catalog else {
             throw LocalGeneratorEngine.GeneratorError.generation("CS01_CATALOG_MISSING")
         }
@@ -578,11 +584,12 @@ public struct LocalGeneratorView: View {
         store.updatePassports(graph)
         let evidence = try CS01GraphEvidence(signature: CS01GraphEvidence.signature(raw: loaded.sourceBody, env: env, query: recipe.query, policy: store.policy), generatedAt: Date(), coreValidated: true, rows: graph)
         recipe.appliedSignature = try CS01GraphEvidence.applicationSignature(raw: loaded.sourceBody, env: env, query: recipe.query, policy: store.policy)
-        let snapshot = try LocalGeneratorEngine.freshSnapshotData(loaded, url: url, variables: env)
+        let snapshot = try source.aggregateSources != nil ? LocalGeneratorEngine.aggregateSnapshotData(loaded) : LocalGeneratorEngine.freshSnapshotData(loaded, url: url, variables: env)
         let latest = try CS01Settings.load()
         let currentJSON = try await profile.readAsync()
         try Task.checkCancellation()
         guard try recipe.source(in: latest) == source,
+              (source.aggregateSources == nil || ([settings.active] + settings.otherSources).filter { source.aggregateSources?.contains($0.id) == true } == ([latest.active] + latest.otherSources).filter { source.aggregateSources?.contains($0.id) == true }),
               try backupURLs.map({ try savedBytes($0) }) == backups,
               currentJSON == previousJSON,
               await SharedPreferences.selectedProfileID.get() == profile.mustID else {

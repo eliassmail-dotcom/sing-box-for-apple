@@ -385,6 +385,7 @@ struct CS01WorkspaceView: View {
     }
     #endif
     @State private var editing = false
+    @State private var creatingAggregate = false
     @State private var deletingSource: CS01SourceDescriptor?
     @State private var confirmDelete = false
     @State private var showCatalog = false
@@ -467,6 +468,10 @@ struct CS01WorkspaceView: View {
                         }
                         .disabled(session.busy || openingSource)
                     }
+                    if ([settings.active] + settings.otherSources).filter({ $0.aggregateSources == nil && (!$0.url.isEmpty || !$0.pasted.isEmpty) }).count >= 2 {
+                        Button { creatingAggregate = true } label: { Label("Объединить подписки", systemImage: "square.stack.3d.up") }
+                            .disabled(session.busy || openingSource)
+                    }
                     if openingSource { ProgressView("Открываем подписку…") }
                     if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
                 }
@@ -524,7 +529,7 @@ struct CS01WorkspaceView: View {
                     CS01CatalogView(
                         session: session, onChange: {},
                         onRefresh: { await reload(refresh: true) },
-                        onEdit: { editing = true },
+                        onEdit: { if settings.aggregateSources == nil { editing = true } else { creatingAggregate = true } },
                         variables: settings.variables,
                         onDelete: {
                             if deleteSource(settings.sourceID) { showCatalog = false }
@@ -542,6 +547,30 @@ struct CS01WorkspaceView: View {
                         guard save(draft) else { return }
                         editing = false
                         Task { await reload(refresh: true); session.setName(name) }
+                    }
+                }.navigationViewStyle(.stack)
+            }
+        }
+        .sheet(isPresented: $creatingAggregate) {
+            if let settings {
+                NavigationView {
+                    CS2AggregateEditor(settings:settings) { name, ids in
+                        creatingAggregate = false
+                        openingSource = true
+                        Task {
+                            defer { openingSource = false }
+                            do {
+                                var next = settings
+                                let raw = try await LocalGeneratorEngine().aggregateInput(ids,settings:settings,variables:settings.variables,query:settings.query,fresh:true)
+                                let id = settings.aggregateSources == nil ? UUID() : settings.sourceID
+                                let descriptor = CS01SourceDescriptor(id:id,url:"",pasted:raw,fetch:[:],aggregateSources:ids)
+                                if id == settings.sourceID { next.pastedSubscription = raw; next.aggregateSources = ids }
+                                else { next.select(descriptor) }
+                                guard save(next) else { return }
+                                await reload(refresh:true, preparedAggregate:raw)
+                                if session.ready { session.setName(name); showCatalog = true }
+                            } catch { self.error = error.localizedDescription }
+                        }
                     }
                 }.navigationViewStyle(.stack)
             }
@@ -581,7 +610,7 @@ struct CS01WorkspaceView: View {
         deletingSource = nil
         guard !session.busy, !openingSource, var next = settings else { return false }
         let wasActive = next.sourceID == id
-        guard let removed = next.removeSource(id) else { return false }
+        guard let removed = next.removeSource(id) else { error = "Источник используется в объединённой подписке. Сначала исключите его из объединения."; return false }
         do {
             try next.save()
             settings = next
@@ -607,9 +636,54 @@ struct CS01WorkspaceView: View {
         do { try next.save(); settings = next; error = nil; return true }
         catch { self.error = "Не удалось сохранить настройки источника."; return false }
     }
-    private func reload(refresh: Bool) async {
-        guard let settings else { return }
+    private func reload(refresh: Bool, preparedAggregate: String? = nil) async {
+        guard var settings else { return }
+        if let members = settings.aggregateSources, refresh {
+            do {
+                let raw: String
+                if let preparedAggregate { raw = preparedAggregate }
+                else { raw = try await LocalGeneratorEngine().aggregateInput(members,settings:settings,variables:settings.variables,query:settings.query,fresh:true) }
+                settings.pastedSubscription = raw
+                guard save(settings) else { return }
+            } catch { self.error = error.localizedDescription; return }
+        }
         await session.load(sourceID: settings.sourceID, url: settings.subscriptionURL, pasted: settings.pastedSubscription ?? "", variables: settings.variables, query: settings.query, refresh: refresh)
+    }
+}
+
+
+@MainActor
+private struct CS2AggregateEditor: View {
+    let settings: CS01Settings
+    let onSave: (String,[UUID])->Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = "Объединённая подписка"
+    @State private var selected: [UUID] = []
+    private var sources: [CS01SourceDescriptor] { ([settings.active]+settings.otherSources).filter{ $0.aggregateSources == nil && (!$0.url.isEmpty || !$0.pasted.isEmpty) } }
+    var body: some View {
+        Form {
+            Section("Название") { TextField("Название",text:$name) }
+            Section("Источники по порядку") {
+                ForEach(sources) { source in
+                    let title = (try? CS01Store.load(source.id.uuidString).name) ?? "Подписка"
+                    Toggle(title,isOn:Binding(get:{ selected.contains(source.id) },set:{ value in
+                        if value { if !selected.contains(source.id) && selected.count < 8 { selected.append(source.id) } }
+                        else { selected.removeAll{ $0 == source.id } }
+                    }))
+                }
+            }
+            Section("Порядок") {
+                ForEach(selected,id:\.self) { id in Text((try? CS01Store.load(id.uuidString).name) ?? "Подписка") }.onMove{ selected.move(fromOffsets:$0,toOffset:$1) }
+            }
+        }.navigationTitle("Объединение")
+        .toolbar {
+            ToolbarItem(placement:.cancellationAction){ Button("Отмена"){dismiss()} }
+            ToolbarItem(placement:.confirmationAction){ Button("Сохранить"){onSave(name.trimmingCharacters(in:.whitespacesAndNewlines),selected)}.disabled(!(2...8).contains(selected.count)||name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty) }
+            ToolbarItem(placement:.primaryAction){ EditButton() }
+        }.onAppear{
+            selected = settings.aggregateSources ?? []
+            if settings.aggregateSources != nil { name = (try? CS01Store.load(settings.sourceID.uuidString).name) ?? name }
+        }
     }
 }
 

@@ -7,6 +7,7 @@ struct CS01SourceDescriptor: Codable, Identifiable, Hashable {
     var url: String
     var pasted: String
     var fetch: [String: String]
+    var aggregateSources: [UUID]? = nil
 }
 struct CS01Settings: Codable {
     var sourceID: UUID = UUID()
@@ -16,7 +17,8 @@ struct CS01Settings: Codable {
     var variables: [String: String] = ["EXCLUDED_NODE_NAME_PARTS":"Россия","WHITELIST_NODE_NAME_PARTS":"белый","RUSSIA_CHAIN_NODE_NAME_PARTS":"Россия","GEMINI_NODES":"Gemini"]
     var profileName = "Локальный VPN"
     var otherSources: [CS01SourceDescriptor] = []
-    enum CodingKeys: String, CodingKey { case sourceID, subscriptionURL, pastedSubscription, query, variables, profileName, otherSources }
+    var aggregateSources: [UUID]? = nil
+    enum CodingKeys: String, CodingKey { case sourceID, subscriptionURL, pastedSubscription, query, variables, profileName, otherSources, aggregateSources }
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -28,6 +30,7 @@ struct CS01Settings: Codable {
         variables = try c.decode([String:String].self, forKey: .variables)
         profileName = try c.decode(String.self, forKey: .profileName)
         otherSources = try c.decodeIfPresent([CS01SourceDescriptor].self, forKey: .otherSources) ?? []
+        aggregateSources = try c.decodeIfPresent([UUID].self, forKey: .aggregateSources)
     }
     // The inherited name-part list must not turn arbitrary node numbers into
     // Gemini assignments. Explicit per-source policy rules remain untouched.
@@ -38,7 +41,7 @@ struct CS01Settings: Codable {
         return parts.isEmpty ? "Gemini" : parts.joined(separator: "|")
     }
     var active: CS01SourceDescriptor {
-        CS01SourceDescriptor(id: sourceID, url: subscriptionURL, pasted: pastedSubscription ?? "", fetch: variables.filter { $0.key.hasPrefix("SUBSCRIPTION_") })
+        CS01SourceDescriptor(id: sourceID, url: subscriptionURL, pasted: pastedSubscription ?? "", fetch: variables.filter { $0.key.hasPrefix("SUBSCRIPTION_") }, aggregateSources: aggregateSources)
     }
     @MainActor mutating func select(_ source: CS01SourceDescriptor) {
         guard source.id != sourceID else { return }
@@ -46,6 +49,7 @@ struct CS01Settings: Codable {
         otherSources.removeAll { $0.id == source.id || $0.id == old.id }
         if !old.url.isEmpty || !old.pasted.isEmpty || CS01Store.exists(old.id.uuidString) { otherSources.append(old) }
         sourceID = source.id
+        aggregateSources = source.aggregateSources
         subscriptionURL = source.url
         pastedSubscription = source.pasted
         variables = variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }
@@ -53,6 +57,7 @@ struct CS01Settings: Codable {
     }
     // Removing an active source must not use select(), which archives the old source.
     @MainActor mutating func removeSource(_ id: UUID) -> CS01SourceDescriptor? {
+        guard !([active] + otherSources).contains(where: { $0.aggregateSources?.contains(id) == true }) else { return nil }
         if sourceID != id {
             guard let removed = otherSources.first(where: { $0.id == id }) else { return nil }
             otherSources.removeAll { $0.id == id }
@@ -63,6 +68,7 @@ struct CS01Settings: Codable {
         let replacement = otherSources.first ?? CS01SourceDescriptor(id: UUID(), url: "", pasted: "", fetch: [:])
         otherSources.removeAll { $0.id == replacement.id }
         sourceID = replacement.id
+        aggregateSources = replacement.aggregateSources
         subscriptionURL = replacement.url
         pastedSubscription = replacement.pasted
         variables = variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }

@@ -482,6 +482,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let displayName: String?
     var userFacingName: String { displayName ?? name }
     let sourceIdentifier: String
+    var aggregateSourceID: String? = nil
     let protocolName: String
     let transport: String
     let security: String
