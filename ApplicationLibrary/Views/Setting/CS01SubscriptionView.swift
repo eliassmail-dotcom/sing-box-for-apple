@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 import Library
 
 @MainActor
@@ -252,6 +253,11 @@ final class CS01Session: ObservableObject {
         applicationInputRevision += 1
     }
 
+    func applyTemplate(_ template: CS2Template, replace: Bool, source: UUID) async throws {
+        let candidate = try template.merged(into: store, replace: replace)
+        try await commitConfiguration(candidate, source: source)
+    }
+
     func saveTopology(_ topology: CS2Topology, source: UUID) async throws {
         var next = store
         next.topology = topology.isEmpty ? nil : topology
@@ -497,6 +503,9 @@ struct CS01WorkspaceView: View {
                         .disabled(!session.ready || session.busy || openingSource)
                     NavigationLink { CS2ResourcesView(session: session, page: .defaults) } label: { Label("По умолчанию", systemImage: "arrow.turn.down.right") }
                         .disabled(!session.ready || session.busy || openingSource)
+                }
+                Section {
+                    NavigationLink { CS2TemplatesView(session: session) } label: { Label("Шаблоны", systemImage: "square.stack") }
                 }
                 Section("Генератор") {
                     NavigationLink { LocalGeneratorView(page: .settings) } label: { Label("Параметры генератора", systemImage: "slider.horizontal.3") }
@@ -2666,6 +2675,127 @@ private struct CS2RuleSetEditor: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Готово") { onSave(ruleSet); dismiss() }.disabled(ruleSet.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !ruleSet.url.hasPrefix("https://"))
             }
+        }
+    }
+}
+
+private struct CS2TemplateDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data = Data()
+    init(data: Data = Data()) { self.data = data }
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents, data.count <= 2_000_000 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.data = data
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+@MainActor
+private struct CS2TemplatesView: View {
+    @ObservedObject var session: CS01Session
+    @State private var library = CS2TemplateLibrary()
+    @State private var name = ""
+    @State private var chosen: CS2Template?
+    @State private var confirming = false
+    @State private var importing = false
+    @State private var exporting = false
+    @State private var document = CS2TemplateDocument()
+    @State private var error: String?
+    @State private var applying = false
+    @State private var exportName = "config-studio-template"
+    var body: some View {
+        List {
+            Section("Сохранить текущую конфигурацию") {
+                TextField("Название шаблона", text: $name)
+                Button("Сохранить в библиотеку") {
+                    do {
+                        let template = CS2Template(title: name.trimmingCharacters(in: .whitespacesAndNewlines), store: session.store)
+                        var next = library
+                        try next.upsert(template); try next.save(); library = next; name = ""
+                    } catch { self.error = error.localizedDescription }
+                }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !session.ready || session.busy)
+            }
+            Section("Библиотека") {
+                ForEach(library.templates) { template in
+                    Menu {
+                        Button("Применить…") { chosen = template; confirming = true }.disabled(!session.ready || session.busy)
+                        Button("Сохранить новую редакцию из текущей") {
+                            do {
+                                var updated = CS2Template(title: template.title, store: session.store)
+                                updated.id = template.id; updated.revision = template.revision + 1
+                                var next = library; try next.upsert(updated); try next.save(); library = next
+                            } catch { self.error = error.localizedDescription }
+                        }.disabled(!session.ready || session.busy)
+                        Button("Экспорт JSON") {
+                            do {
+                                let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                                document = CS2TemplateDocument(data: try encoder.encode(template))
+                                exportName = "config-studio-" + template.id.uuidString
+                                exporting = true
+                            } catch { self.error = error.localizedDescription }
+                        }
+                        Button("Удалить", role: .destructive) {
+                            do {
+                                var next = library; next.templates.removeAll { $0.id == template.id }
+                                try next.save(); library = next
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(template.title).foregroundStyle(.primary)
+                                Text("Редакция \(template.revision) · правил: \(template.services.count)").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "ellipsis.circle")
+                        }
+                    }
+                }
+                Button { importing = true } label: { Label("Импорт JSON", systemImage: "square.and.arrow.down") }
+            }
+            if applying { ProgressView("Проверка ядром…") }
+            if let error { Text(error).foregroundStyle(.red).font(.footnote) }
+        }
+        .navigationTitle("Шаблоны")
+        .navigationBarTitleDisplayMode(.inline)
+        .disabled(applying)
+        .task { do { library = try CS2TemplateLibrary.load() } catch { self.error = error.localizedDescription } }
+        .confirmationDialog("Применить шаблон к выбранной подписке?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Добавить недостающие элементы") { apply(false) }
+            Button("Заменить настройки Config Studio", role: .destructive) { apply(true) }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("При добавлении локальные изменения сохраняются. Замена не затрагивает подписку и ручную классификацию узлов. Конфигурация будет проверена ядром перед записью.")
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+            do {
+                let url = try result.get()
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size <= 2_000_000 else { throw CocoaError(.fileReadCorruptFile) }
+                let data = try Data(contentsOf: url)
+                guard data.count <= 2_000_000 else { throw CocoaError(.fileReadCorruptFile) }
+                let template = try JSONDecoder().decode(CS2Template.self, from: data)
+                var next = library; try next.upsert(template); try next.save(); library = next
+            } catch { self.error = error.localizedDescription }
+        }
+        .fileExporter(isPresented: $exporting, document: document, contentType: .json, defaultFilename: exportName) { result in
+            if case .failure(let error) = result { self.error = error.localizedDescription }
+        }
+    }
+    private func apply(_ replace: Bool) {
+        guard let template = chosen else { return }
+        let source = session.sourceID
+        applying = true; error = nil
+        Task {
+            defer { applying = false }
+            do { try await session.applyTemplate(template, replace: replace, source: source) }
+            catch { self.error = error.localizedDescription }
         }
     }
 }

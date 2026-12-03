@@ -152,6 +152,81 @@ struct CS2Resources: Codable, Hashable {
     var isEmpty: Bool { dnsServers.isEmpty && dnsSchemes.isEmpty && ruleSets.isEmpty && defaultRoute == nil && defaultDnsSchemeId == nil }
 }
 
+
+struct CS2Template: Codable, Hashable, Identifiable {
+    var version = 1
+    var id = UUID()
+    var title: String
+    var revision = 1
+    var services: [CS2ServicePolicy] = []
+    var topology = CS2Topology()
+    var presetSelections: [CS2PresetSelection] = []
+    var addressGroups: [CS2AddressGroup] = []
+    var resources = CS2Resources()
+
+    init(title: String, store: CS01Store) {
+        self.title = title
+        services = store.services ?? []
+        topology = store.topology ?? CS2Topology()
+        presetSelections = store.presetSelections ?? []
+        addressGroups = store.addressGroups ?? []
+        resources = store.resources ?? CS2Resources()
+    }
+
+    func validate() throws {
+        guard version == 1, revision > 0, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              title.count <= 160, services.count <= 128, addressGroups.count <= 128 else {
+            throw NSError(domain: "ConfigStudio", code: 2, userInfo: [NSLocalizedDescriptionKey: "Неподдерживаемый шаблон или превышен допустимый размер."])
+        }
+    }
+
+    // A template is independent of the subscription and does not contain its
+    // credentials or manual occurrence policies. Explicit UUID references are
+    // retained; unresolved references must fail validation, not be remapped.
+    func merged(into original: CS01Store, replace: Bool) throws -> CS01Store {
+        try validate()
+        var store = original
+        func merge<T: Identifiable>(_ existing: [T], _ incoming: [T]) -> [T] {
+            if replace { return incoming }
+            var seen = Set(existing.map(\.id))
+            return existing + incoming.filter { seen.insert($0.id).inserted }
+        }
+        store.services = merge(original.services ?? [], services)
+        store.addressGroups = merge(original.addressGroups ?? [], addressGroups)
+        store.presetSelections = merge(original.presetSelections ?? [], presetSelections)
+        let old = original.topology ?? CS2Topology()
+        store.topology = CS2Topology(groups: merge(old.groups, topology.groups), strategies: merge(old.strategies, topology.strategies), chains: merge(old.chains, topology.chains))
+        let current = original.resources ?? CS2Resources()
+        store.resources = CS2Resources(dnsServers: merge(current.dnsServers, resources.dnsServers), dnsSchemes: merge(current.dnsSchemes, resources.dnsSchemes), ruleSets: merge(current.ruleSets, resources.ruleSets), defaultRoute: replace ? resources.defaultRoute : current.defaultRoute ?? resources.defaultRoute, defaultDnsSchemeId: replace ? resources.defaultDnsSchemeId : current.defaultDnsSchemeId ?? resources.defaultDnsSchemeId)
+        return store
+    }
+}
+
+struct CS2TemplateLibrary: Codable {
+    var templates: [CS2Template] = []
+    @MainActor static func load() throws -> Self {
+        let url = try LocalGeneratorEngine.privateStorageURL("cs2-templates.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
+        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+    }
+    @MainActor func save() throws {
+        let url = try LocalGeneratorEngine.privateStorageURL("cs2-templates.json")
+        try JSONEncoder().encode(self).write(to: url, options: [.atomic, .completeFileProtection])
+    }
+    mutating func upsert(_ template: CS2Template) throws {
+        try template.validate()
+        if let index = templates.firstIndex(where: { $0.id == template.id }) {
+            guard template.revision > templates[index].revision else {
+                throw NSError(domain: "ConfigStudio", code: 3, userInfo: [NSLocalizedDescriptionKey: "Эта или более новая редакция шаблона уже сохранена."])
+            }
+            templates[index] = template
+        } else {
+            guard templates.count < 128 else { throw NSError(domain: "ConfigStudio", code: 4, userInfo: [NSLocalizedDescriptionKey: "Достигнут лимит библиотеки шаблонов."]) }
+            templates.append(template)
+        }
+    }
+}
+
 struct CS01Policy: Codable, Hashable {
     var criteria: [String: [CS01Rule]] = [:]
     var filters: [CS01Rule] = []

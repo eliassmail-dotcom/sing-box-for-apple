@@ -383,6 +383,30 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertEqual(validated, true)
     }
 
+    func testCS2TemplateMergePreservesLocalEditsAndSourceClassification() throws {
+        var original = CS01Store()
+        let local = CS2ServicePolicy(title: "Local", values: ["local.test"], outbound: "direct")
+        original.services = [local]
+        original.criteria = ["white": [CS01Rule(value: "local-rule")]]
+        var template = CS2Template(title: "Template", store: original)
+        template.services[0].title = "Changed"
+        template.services.append(CS2ServicePolicy(title: "Added", values: ["added.test"], outbound: "direct"))
+        let merged = try template.merged(into: original, replace: false)
+        XCTAssertEqual(merged.services?.map(\.title), ["Local", "Added"])
+        XCTAssertEqual(merged.criteria, original.criteria)
+        let replaced = try template.merged(into: original, replace: true)
+        XCTAssertEqual(replaced.services?.map(\.title), ["Changed", "Added"])
+        XCTAssertEqual(replaced.criteria, original.criteria)
+        let decoded = try JSONDecoder().decode(CS2Template.self, from: JSONEncoder().encode(template))
+        XCTAssertEqual(decoded, template)
+        var library = CS2TemplateLibrary()
+        try library.upsert(template)
+        XCTAssertThrowsError(try library.upsert(template))
+        template.revision += 1
+        try library.upsert(template)
+        XCTAssertEqual(library.templates.count, 1)
+    }
+
     #if DEBUG
     func testCS012WorkspaceOccurrencePolicy() async throws {
         let raw = try fixture()
