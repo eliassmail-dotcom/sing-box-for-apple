@@ -1182,7 +1182,45 @@ function csFeatures(r,n) {
   return values.map(v=>csRedact(String(v)));
 }
 // SourceSnapshot -> ProcessedCatalog/GeneratorInput. No graph construction here.
+
+function cs2AggregateSnapshot(raw,options){
+  let input; try{input=JSON.parse(raw)}catch(_){return null;}
+  if(!input||Array.isArray(input)||!Object.hasOwn(input,'cs2_sources'))return null;
+  const sources=input.cs2_sources;
+  if(!Array.isArray(sources)||sources.length<2||sources.length>8)throw Error('CS2_SOURCE_COUNT');
+  const ids=new Set(), records=[],pairs=[],legacy=[],byNode=new Map(),profiles=[],profileDocuments={};
+  for(const source of sources){
+    if(typeof source?.id!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(source.id)||ids.has(source.id)||typeof source.body!=='string')throw Error('CS2_SOURCE_INVALID');
+    ids.add(source.id);
+    const prefix=source.id+':';
+    let nested;try{nested=JSON.parse(source.body)}catch(_){}
+    if(nested&&Object.hasOwn(nested,'cs2_sources'))throw Error('CS2_SOURCE_NESTED');
+    const child=csSourceSnapshot(source.body,options);
+    if(!child.legacy.some(n=>n.server!=='0.0.0.0'))throw Error('CS2_SOURCE_EMPTY');
+    const map=new Map(child.records.map(r=>[r.id,prefix+r.id]));
+    for(const record of child.records){
+      record.id=map.get(record.id);
+      record.aggregateSourceID=source.id;
+      record.profileID=prefix+record.profileID;
+      if(record.occurrenceMatch)record.occurrenceMatch=sha256(prefix+record.occurrenceMatch);
+      const provider=record.providerID||csProviderID(record.raw);
+      if(provider)record.providerID=sha256(prefix+provider);
+      if(record.logicalIdentity)record.logicalIdentity=sha256(prefix+record.logicalIdentity);
+      records.push(record);
+    }
+    for(const profile of child.profiles){
+      const id=prefix+profile.id;
+      profiles.push({...profile,id,aggregateSourceID:source.id,providerIdentity:profile.providerIdentity?sha256(prefix+profile.providerIdentity):null,titleTemplate:sha256(prefix+profile.titleTemplate),memberIDs:profile.memberIDs.map(id=>map.get(id))});
+      profileDocuments[id]=child.profileDocuments[profile.id];
+    }
+    legacy.push(...child.legacy);pairs.push(...child.pairs);
+    for(const [node,record] of child.byNode)byNode.set(node,record);
+  }
+  return {records,pairs,legacy,byNode,profiles,profileDocuments};
+}
+
 function csSourceSnapshot(raw,options){
+  const aggregate=cs2AggregateSnapshot(raw,options);if(aggregate)return aggregate;
   const records=[], pairs=[];const legacy=parseSubscription(raw,options.finalMaskExtended===true,options.dedup===true,pairs,records);
   records.sort((a,b)=>(a.ordinal||0)-(b.ordinal||0));
   const counts=new Map(), same=new Map(), seq=new Map();
@@ -1435,7 +1473,7 @@ function csProcess(snapshot,env,options,policy={}) {
     const manualLabels=Array.isArray(o.labels)?o.labels.filter(x=>typeof x==='string'&&x.trim()&&x.length<=64):[];
     const excludedLabels=Array.isArray(o.excludedLabels)?o.excludedLabels:[];
     const assignedLabels=[...new Set([...labels.filter(l=>l.test(fields)&&!excludedLabels.includes(l.name)).map(l=>l.name),...manualLabels])];
-    rowMap.set(r,{id:r.id,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:technical,catalogBase:!userReason&&!w&&!ru&&!technical&&catalogBaseMatch,generatorPools,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||r.catalogFamily||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':(r.catalogFamily||csLogicalFamily(r))?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.catalogName||r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||r.catalogName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',catalogFallbackRole:r.catalogFallbackRole||null,sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
+    rowMap.set(r,{id:r.id,aggregateSourceID:r.aggregateSourceID??null,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:technical,catalogBase:!userReason&&!w&&!ru&&!technical&&catalogBaseMatch,generatorPools,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||r.catalogFamily||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':(r.catalogFamily||csLogicalFamily(r))?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.catalogName||r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||r.catalogName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',catalogFallbackRole:r.catalogFallbackRole||null,sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
   }
   for(const r of records)rows.push(rowMap.get(r));
   return {active,rows,profiles:projectedProfiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};

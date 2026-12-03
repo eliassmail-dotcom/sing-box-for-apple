@@ -2,7 +2,7 @@ name: Config Studio 2.0 policy compiler
 on:
   push:
     branches: [feature/config-studio-2.0]
-    paths: ['ConfigStudio2/**', 'scripts/test_cs2_policy.mjs', 'scripts/test_cs2_topology.mjs', 'scripts/test_cs2_resources.mjs', 'ApplicationLibrary/LocalGenerator/**', 'scripts/test_local_generator_v2.mjs', '.github/workflows/cs2-policy.yml']
+    paths: ['ConfigStudio2/**', 'scripts/test_cs2_policy.mjs', 'scripts/test_cs2_topology.mjs', 'scripts/test_cs2_resources.mjs scripts/test_cs2_aggregate.mjs', 'ApplicationLibrary/LocalGenerator/**', 'scripts/test_local_generator_v2.mjs', '.github/workflows/cs2-policy.yml']
   workflow_dispatch:
 permissions:
   contents: read

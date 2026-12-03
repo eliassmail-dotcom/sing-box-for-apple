@@ -1,0 +1,15 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const swift=fs.readFileSync(new URL('../ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift',import.meta.url),'utf8');
+const js=swift.split('###"""')[1].split('"""###')[0];
+const ctx=vm.createContext({URL,URLSearchParams,TextEncoder,TextDecoder,atob,structuredClone});vm.runInContext(js,ctx);
+const run=(raw,mode='preview',policy={})=>JSON.parse(ctx.__localYcGenerator(JSON.stringify({raw,env:{},query:{core:'lx',white:'true'},mode,policy})));
+const leaf=(tag,server)=>JSON.stringify({outbounds:[{type:'vless',tag,server,server_port:443,uuid:'1b2d5a3e-7f80-4caa-b2d4-68d9876abcde',tls:{enabled:true,server_name:server}}]});
+const a={id:'A',body:leaf('First','a.example.org')},b={id:'B',body:leaf('Second','b.example.org')};
+const pack=(...sources)=>JSON.stringify({cs2_sources:sources});
+test('aggregate has scoped occurrence and provider profile keys',()=>{let r=run(pack(a,b));assert.equal(r.ok,true,r.error);assert.equal(r.catalog.length,2);assert.deepEqual(r.catalog.map(x=>x.aggregateSourceID),['A','B']);assert.equal(new Set(r.catalog.map(x=>x.id)).size,2);assert.ok(r.catalog[0].id.startsWith('A:'));let reordered=run(pack(b,a));assert.deepEqual(reordered.catalog.map(x=>x.id).sort(),r.catalog.map(x=>x.id).sort());});
+test('aggregate duplicates keep distinct occurrences and common technical fingerprint',()=>{let r=run(pack(a,{...a,id:'B'}));assert.equal(r.ok,true,r.error);assert.equal(r.catalog[0].fingerprint,r.catalog[1].fingerprint);assert.notEqual(r.catalog[0].id,r.catalog[1].id);});
+test('aggregate policy targets a source-scoped occurrence',()=>{let r=run(pack(a,b));let p=run(pack(a,b),'preview',{overrides:{[r.catalog[0].id]:{enabled:false}}});assert.equal(p.ok,true,p.error);assert.equal(p.catalog[0].userAllowed,false);assert.equal(p.catalog[1].userAllowed,true);});
+test('aggregate builds and rejects malformed or nested input',()=>{let r=run(pack(a,b),'generate');assert.equal(r.ok,true,r.error);assert.ok(JSON.parse(r.json).outbounds.some(x=>x.server==='a.example.org'));assert.equal(run(pack(a,a)).ok,false);assert.equal(run(pack(a,{id:'C',body:pack(a,b)})).ok,false);});
