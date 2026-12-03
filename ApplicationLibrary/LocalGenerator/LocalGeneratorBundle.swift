@@ -1989,7 +1989,8 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
   const anchor = rules.findIndex((item) =>
     Array.isArray(item.rule_set) && item.rule_set.includes(SRS.proxy[0].tag));
   if (anchor < 0) throw new Error('GEMINI_ROUTE_ANCHOR_MISSING');
-  rules.splice(anchor, 0, ...googleRules);
+  const preset = {id:'google-gemini',routeRules:googleRules,dnsCascades:[]};
+  let presetDnsAnchor=profile.dns.rules.length;
   // R10's GeoSite and GeoIP are independent. Only gmode=true adds them.
   for (const [tag, resource] of [
     ['google-domains', 'geo/geosite/google.srs'],
@@ -2012,10 +2013,9 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
       dnsDoh(primary, '8.8.8.8', 'dns.google', G.selector),
       dnsDoh(reserve, '1.1.1.1', 'cloudflare-dns.com', G.selector),
     );
-    const added = [];
     const inMode = (matcher) => ({ ...structuredClone(matcher), clash_mode: 'G-Gemini' });
     const cascade = (matcher, id, first, second) =>
-      addDnsCascade(added, inMode(matcher), id, first, second);
+      preset.dnsCascades.push({id,scope:inMode(matcher),servers:[first,second]});
     cascade(youtube, 'gemini-youtube-local', DNS_TAGS.proxy.primary, DNS_TAGS.proxy.reserve);
     cascade({ rule_set: ['youtube-domains'] }, 'gemini-youtube-srs', DNS_TAGS.proxy.primary, DNS_TAGS.proxy.reserve);
     cascade({ domain: gmail, domain_suffix: gmailSuffix }, 'gemini-gmail', DNS_TAGS.direct.primary, DNS_TAGS.direct.reserve);
@@ -2023,8 +2023,11 @@ function enableGeminiProfile(profile, subscriptionNodes, env, geminiDns = false,
     cascade({ rule_set: ['google-domains'] }, 'gemini-google-srs', primary, reserve);
     const dnsAnchor = profile.dns.rules.findIndex(rule => rule.tag === 'dns-eval-apple-direct');
     if (dnsAnchor < 0) throw new Error('GEMINI_DNS_ANCHOR_MISSING');
-    profile.dns.rules.splice(dnsAnchor, 0, ...added);
+    presetDnsAnchor=dnsAnchor;
   }
+  const compiledPreset=compilePresetRules(profile,preset,{route:anchor,dns:presetDnsAnchor});
+  profile.route.rules=compiledPreset.route.rules;
+  profile.dns.rules=compiledPreset.dns.rules;
   profile.experimental.clash_api.default_mode = 'G-Smart';
 
   // The stage-2 validator uses this construction context only after emission.
@@ -3429,7 +3432,7 @@ function compileServicePolicies(profile, services, anchors) {
       service.values.some(x=>typeof x!=="string"||!x.trim()||x.length>1024))fail("POLICY_CONDITION_INVALID");
     const scope={[service.conditionKind]:service.values};
     if(service.mode){
-      if(!["Rule","G-Smart","G-Gemini"].includes(service.mode))fail("POLICY_MODE_INVALID");
+      if(!["Rule","G-Smart","G-Direct","G-Proxy","G-Gemini"].includes(service.mode))fail("POLICY_MODE_INVALID");
       scope.clash_mode=service.mode;
     }
     if(service.reject&&service.outbound)fail("POLICY_ACTION_TARGET");
@@ -3448,6 +3451,42 @@ function compileServicePolicies(profile, services, anchors) {
   });
   try{return compilePolicyRules({version:1,profile,baseRuleIds,lockedPrefix,policies});}
   catch(e){const code=String(e.message).split(":")[0];fail(/^[A-Z0-9_]+$/.test(code)?code:"POLICY_COMPILE_FAILED");}
+}
+
+function compilePresetRules(profile,preset,anchors) {
+  if(!preset||typeof preset.id!=="string"||!Array.isArray(preset.routeRules)||!Array.isArray(preset.dnsCascades))throw new Error("CS2_PRESET_INVALID");
+  const baseRuleIds={},lockedPrefix={};
+  for(const layer of ["route","dns"]){
+    const n=profile[layer].rules.length,i=anchors[layer];
+    if(!Number.isInteger(i)||i<0||i>n)throw new Error("CS2_PRESET_ANCHOR_MISSING");
+    baseRuleIds[layer]=profile[layer].rules.map((_,j)=>"base:"+layer+":"+j);
+    lockedPrefix[layer]=i;
+  }
+  const before=layer=>baseRuleIds[layer][anchors[layer]]??null;
+  const rules=preset.routeRules.map((rule,i)=>({id:preset.id+"-route-"+i,layer:"route",before:before("route"),rule}));
+  for(const item of preset.dnsCascades)rules.push({id:item.id,kind:"dnsCascade",layer:"dns",before:before("dns"),scope:item.scope,servers:item.servers,timeout:item.timeout});
+  return compilePolicyRules({version:1,profile,baseRuleIds,lockedPrefix,policies:[{id:"preset:"+preset.id,rules}]});
+}
+
+function resolvePresetOptions(options,selections) {
+  if(selections===undefined||selections===null)return options;
+  if(!Array.isArray(selections)||selections.length>32)throw new Error("CS2_PRESET_SELECTION");
+  const seen=new Set(), result={...options};
+  // The registry adapts old query flags; a preset is not a separate UI mode.
+  const registry={"google-gemini":{enabled:"gmode",dnsEnabled:"geminiDns"}};
+  for(const choice of selections){
+    if(!choice||!Object.hasOwn(registry,choice.id)||seen.has(choice.id))throw new Error("CS2_PRESET_SELECTION");
+    seen.add(choice.id);
+    const fields=registry[choice.id];
+    for(const [field,key] of Object.entries(fields)){
+      if(choice[field]!==undefined&&choice[field]!==null){
+        if(typeof choice[field]!=="boolean")throw new Error("CS2_PRESET_SELECTION");
+        result[key]=choice[field];
+      }
+    }
+    if(result[fields.enabled]!==true)result[fields.dnsEnabled]=false;
+  }
+  return result;
 }
 
 // CS2 topology compiler: exact portable source.
@@ -3672,14 +3711,15 @@ globalThis.__localYcGenerator=function(payload){
   const input=JSON.parse(payload), env=input.env||{}, query=input.query||{};
   const parsed=optionsFor(query);
   if(parsed.status!==200)return JSON.stringify({ok:false,error:parsed.value.error});
-  const studio=csPrepare(input.raw,env,parsed.value,input.policy||{},input.captureDocuments===true);
+  const effectiveOptions=resolvePresetOptions(parsed.value,input.policy?.presetSelections);
+  const studio=csPrepare(input.raw,env,effectiveOptions,input.policy||{},input.captureDocuments===true);
   let nodes=studio.legacy;
   if(input.mode!=='preview'&&input.mode!=='inspect'&&!nodes.some(n=>n.server!=='0.0.0.0'))return JSON.stringify({ok:false,error:'SUBSCRIPTION_NO_USABLE_NODES'});
   if(input.mode==='preview')return JSON.stringify({ok:true,catalog:studio.rows,profiles:studio.profiles,sourceNodeCount:studio.rows.length,privateDocuments:studio.privateDocuments});
   // Build once, then derive inclusion and effective passports from that exact graph.
   // A policy-only preview never reaches this block.
   try{
-    let profile=buildProfile(input.raw,env,{...parsed.value,studio});
+    let profile=buildProfile(input.raw,env,{...effectiveOptions,studio});
     if(input.policy?.topology){
       profile=compileTopology(profile,input.policy.topology,{rows:studio.rows,occurrenceByTag:Object.fromEntries(studio.outboundIDs),identityRefs:input.policy.identityRefs??{}});
     }

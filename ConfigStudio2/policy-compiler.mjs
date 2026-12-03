@@ -142,7 +142,7 @@ export function compileServicePolicies(profile, services, anchors) {
       service.values.some(x=>typeof x!=="string"||!x.trim()||x.length>1024))fail("POLICY_CONDITION_INVALID");
     const scope={[service.conditionKind]:service.values};
     if(service.mode){
-      if(!["Rule","G-Smart","G-Gemini"].includes(service.mode))fail("POLICY_MODE_INVALID");
+      if(!["Rule","G-Smart","G-Direct","G-Proxy","G-Gemini"].includes(service.mode))fail("POLICY_MODE_INVALID");
       scope.clash_mode=service.mode;
     }
     if(service.reject&&service.outbound)fail("POLICY_ACTION_TARGET");
@@ -161,4 +161,40 @@ export function compileServicePolicies(profile, services, anchors) {
   });
   try{return compilePolicyRules({version:1,profile,baseRuleIds,lockedPrefix,policies});}
   catch(e){const code=String(e.message).split(":")[0];fail(/^[A-Z0-9_]+$/.test(code)?code:"POLICY_COMPILE_FAILED");}
+}
+
+export function compilePresetRules(profile,preset,anchors) {
+  if(!preset||typeof preset.id!=="string"||!Array.isArray(preset.routeRules)||!Array.isArray(preset.dnsCascades))throw new Error("CS2_PRESET_INVALID");
+  const baseRuleIds={},lockedPrefix={};
+  for(const layer of ["route","dns"]){
+    const n=profile[layer].rules.length,i=anchors[layer];
+    if(!Number.isInteger(i)||i<0||i>n)throw new Error("CS2_PRESET_ANCHOR_MISSING");
+    baseRuleIds[layer]=profile[layer].rules.map((_,j)=>"base:"+layer+":"+j);
+    lockedPrefix[layer]=i;
+  }
+  const before=layer=>baseRuleIds[layer][anchors[layer]]??null;
+  const rules=preset.routeRules.map((rule,i)=>({id:preset.id+"-route-"+i,layer:"route",before:before("route"),rule}));
+  for(const item of preset.dnsCascades)rules.push({id:item.id,kind:"dnsCascade",layer:"dns",before:before("dns"),scope:item.scope,servers:item.servers,timeout:item.timeout});
+  return compilePolicyRules({version:1,profile,baseRuleIds,lockedPrefix,policies:[{id:"preset:"+preset.id,rules}]});
+}
+
+export function resolvePresetOptions(options,selections) {
+  if(selections===undefined||selections===null)return options;
+  if(!Array.isArray(selections)||selections.length>32)throw new Error("CS2_PRESET_SELECTION");
+  const seen=new Set(), result={...options};
+  // The registry adapts old query flags; a preset is not a separate UI mode.
+  const registry={"google-gemini":{enabled:"gmode",dnsEnabled:"geminiDns"}};
+  for(const choice of selections){
+    if(!choice||!Object.hasOwn(registry,choice.id)||seen.has(choice.id))throw new Error("CS2_PRESET_SELECTION");
+    seen.add(choice.id);
+    const fields=registry[choice.id];
+    for(const [field,key] of Object.entries(fields)){
+      if(choice[field]!==undefined&&choice[field]!==null){
+        if(typeof choice[field]!=="boolean")throw new Error("CS2_PRESET_SELECTION");
+        result[key]=choice[field];
+      }
+    }
+    if(result[fields.enabled]!==true)result[fields.dnsEnabled]=false;
+  }
+  return result;
 }

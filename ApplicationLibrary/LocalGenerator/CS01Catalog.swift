@@ -90,6 +90,11 @@ struct CS2Topology: Codable, Hashable {
     var isEmpty: Bool { groups.isEmpty && strategies.isEmpty && chains.isEmpty }
 }
 
+struct CS2PresetSelection: Codable, Hashable, Identifiable {
+    var id: String
+    var enabled: Bool? = nil
+    var dnsEnabled: Bool? = nil
+}
 struct CS01Policy: Codable, Hashable {
     var criteria: [String: [CS01Rule]] = [:]
     var filters: [CS01Rule] = []
@@ -97,7 +102,8 @@ struct CS01Policy: Codable, Hashable {
     var services: [CS2ServicePolicy]? = nil
     var topology: CS2Topology? = nil
     var identityRefs: [String: [String]]? = nil
-    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) && (services ?? []).isEmpty && (topology?.isEmpty ?? true) }
+    var presetSelections: [CS2PresetSelection]? = nil
+    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) && (services ?? []).isEmpty && (topology?.isEmpty ?? true) && (presetSelections ?? []).isEmpty }
 }
 
 struct CS01ProviderProfile: Codable, Identifiable, Hashable {
@@ -381,6 +387,7 @@ struct CS01Store: Codable {
     var lastSnapshotDigest: String? = nil
     var services: [CS2ServicePolicy]? = nil
     var topology: CS2Topology? = nil
+    var presetSelections: [CS2PresetSelection]? = nil
 
     static func snapshotDigest(_ raw: String) -> String {
         SHA256.hash(data:Data(raw.utf8)).map { String(format:"%02x",$0) }.joined()
@@ -900,7 +907,7 @@ struct CS01Store: Codable {
             let manual = effectiveManual(record)
             if !manual.isEmpty { mapped[record.sourceKey] = manual }
         }
-        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped, services: services, topology: topology, identityRefs: topologyIdentityRefs)
+        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections)
     }
     var policySignature: String {
         var manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
@@ -909,7 +916,7 @@ struct CS01Store: Codable {
             if let legacy = record.legacyInherited, !legacy.isEmpty { manual["legacy:" + record.id.uuidString] = legacy }
         }
         for connection in connections ?? [] where !connection.manual.isEmpty { manual["connection:" + connection.id.uuidString] = connection.manual }
-        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual, services: services, topology: topology, identityRefs: topologyIdentityRefs)
+        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(p).base64EncodedString()) ?? ""
     }

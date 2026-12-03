@@ -1,5 +1,5 @@
 import test from "node:test";
-import {compilePolicyRules,buildDnsCascade,compileServicePolicies} from "../ConfigStudio2/policy-compiler.mjs";
+import {compilePolicyRules,buildDnsCascade,compileServicePolicies,compilePresetRules,resolvePresetOptions} from "../ConfigStudio2/policy-compiler.mjs";
 const fixture=()=>({version:1,profile:{outbounds:[{tag:"direct"},{tag:"main"},{tag:"special"}],endpoints:[{tag:"corp"}],route:{rules:[{action:"hijack-dns",port:53},{action:"route",outbound:"corp",domain_suffix:["corp.test"]},{action:"route",outbound:"main",rule_set:["proxy"]}],rule_set:[{tag:"proxy"}],final:"main"},dns:{servers:[{tag:"primary"},{tag:"special-dns"}],rules:[{action:"route",server:"primary"}],final:"primary"}},baseRuleIds:{route:["system","corporate","general"],dns:["dns-default"]},lockedPrefix:{route:2,dns:0},policies:[]});
 const policy=()=>({id:"policy-1",rules:[{id:"route-1",layer:"route",before:"general",rule:{domain_suffix:["example.test"],action:"route",outbound:"special"}},{id:"dns-1",layer:"dns",before:"dns-default",rule:{domain_suffix:["example.test"],action:"route",server:"special-dns"}}]});
 function expectError(fn, code){try{fn();}catch(e){if(String(e.message).startsWith(code+":"))return;throw e;}throw Error("expected "+code);}
@@ -82,4 +82,17 @@ test("service policy rejects DNS on IP-only conditions",()=>{
 test("removed target is explicit error, disabled service is no-op",()=>{
   const i=fixture();assert.throws(()=>compileServicePolicies(i.profile,[{...service(),outbound:"missing"}],{route:2,dns:0}),/POLICY_TARGET_MISSING/);
   assert.deepEqual(compileServicePolicies(i.profile,[{...service(),enabled:false,outbound:"missing"}],{route:2,dns:0}),i.profile);
+});
+
+test("generic preset compiler preserves order and expands DNS cascade",()=>{
+ const i=fixture();const preset={id:"test-preset",routeRules:[{action:"route",outbound:"special",domain_suffix:["service.test"]}],dnsCascades:[{id:"test-cascade",scope:{domain_suffix:["service.test"]},servers:["primary","special-dns"]}]};
+ const out=compilePresetRules(i.profile,preset,{route:2,dns:0});
+ assert.equal(out.route.rules[2].outbound,"special");assert.equal(out.dns.rules[0].tag,"dns-eval-test-cascade");assert.equal(out.dns.rules[2].response_rcode,"NXDOMAIN");
+});
+test("preset selection migrates legacy options without changing unrelated integrations",()=>{
+ const q={gmode:false,geminiDns:false,corp:true,corpDemo:true,tail:true,localdev:true};
+ assert.equal(resolvePresetOptions(q,undefined),q);
+ assert.deepEqual(resolvePresetOptions(q,[{id:"google-gemini",enabled:true,dnsEnabled:true}]),{...q,gmode:true,geminiDns:true});
+ assert.deepEqual(resolvePresetOptions({...q,gmode:true,geminiDns:true},[{id:"google-gemini",enabled:false}]),q);
+ assert.throws(()=>resolvePresetOptions(q,[{id:"unknown",enabled:true}]),/CS2_PRESET_SELECTION/);
 });

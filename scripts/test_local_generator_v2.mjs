@@ -624,3 +624,16 @@ console.log('CS012_BASELINE_OK',foundationParity,'EXECUTABLE_HAPP_SUCCESSES',exe
   const cfg=JSON.parse(result.json);assert.deepEqual(cfg.outbounds.at(-1).outbounds,[leaf.tag]);assert.ok(cfg.route.rules.some(x=>x.outbound==="cs2-strategy-s"));
   console.log("CS2_TOPOLOGY_OVERLAY_OK");
 }
+
+// The legacy Google/Gemini policy and the generic preset selector emit the same graph.
+{
+  const q={corp:'true',corp_demo:'true',tail:'true',localdev:'true',ruchain:'true'};
+  const legacy=run(raw,env,{...q,gmode:'true',gemini_dns:'true'});
+  const preset=run(raw,env,q,{presetSelections:[{id:"google-gemini",enabled:true,dnsEnabled:true}]});
+  assert.equal(legacy.ok,true,legacy.error);assert.equal(preset.ok,true,preset.error);
+  assert.deepEqual(JSON.parse(preset.json),JSON.parse(legacy.json));
+  const disabled=run(raw,env,{...q,gmode:'true',gemini_dns:'true'},{presetSelections:[{id:"google-gemini",enabled:false}]});
+  assert.equal(disabled.ok,true,disabled.error);
+  assert.deepEqual(JSON.parse(disabled.json),JSON.parse(run(raw,env,q).json));
+  console.log("CS2_PRESET_LEGACY_EQUIVALENCE_OK");
+}

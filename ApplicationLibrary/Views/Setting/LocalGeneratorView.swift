@@ -79,9 +79,6 @@ public struct LocalGeneratorView: View {
         Section("Маршрутизация и сети") {
             flag("white", "Белые списки")
             flag("ruchain", "Цепочки через Россию")
-            flag("gmode", "Google / Gemini")
-            flag("gemini_dns", "Отдельный DNS Gemini")
-                .disabled(query["gmode"] != "true")
             flag("corp", "Корпоративный VPN")
             flag("corp_demo", "Demo VPN")
             Toggle("Динамический корпоративный DNS", isOn: Binding(

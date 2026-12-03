@@ -251,7 +251,11 @@ final class CS01Session: ObservableObject {
         applicationInputRevision += 1
     }
 
-    func saveServicePolicies(_ policies: [CS2ServicePolicy], source: UUID) async throws {
+    var googlePresetSelection: CS2PresetSelection {
+        store.presetSelections?.first(where: { $0.id == "google-gemini" })
+            ?? CS2PresetSelection(id: "google-gemini", enabled: query["gmode"] == "true", dnsEnabled: query["gemini_dns"] == "true")
+    }
+    func saveServicePolicies(_ policies: [CS2ServicePolicy], selections: [CS2PresetSelection]?, source: UUID) async throws {
         guard ready, !busy, source == sourceID else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник изменился или каталог занят.") }
         busy = true
         defer { busy = false }
@@ -260,6 +264,7 @@ final class CS01Session: ObservableObject {
         }
         var next = store
         next.services = policies.isEmpty ? nil : policies
+        next.presetSelections = selections
         let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: next.policy)
         guard let json = result.json, let graph = result.catalog else {
             throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
@@ -1704,6 +1709,9 @@ private struct CS2ServicePoliciesView: View {
     @ObservedObject var session: CS01Session
     @Environment(\.dismiss) private var dismiss
     @State private var draft: [CS2ServicePolicy] = []
+    @State private var selections: [CS2PresetSelection]? = nil
+    @State private var googlePreset = CS2PresetSelection(id: "google-gemini")
+    @State private var presetEdited = false
     @State private var source: UUID?
     @State private var editing: CS2ServicePolicy?
     @State private var outbounds: [String] = []
@@ -1714,6 +1722,12 @@ private struct CS2ServicePoliciesView: View {
 
     var body: some View {
         List {
+            Section("Встроенные политики") {
+                Toggle("Google / Gemini", isOn: Binding(get: { googlePreset.enabled == true }, set: { googlePreset.enabled = $0; presetEdited = true }))
+                if googlePreset.enabled == true {
+                    Toggle("Отдельная DNS-схема", isOn: Binding(get: { googlePreset.dnsEnabled == true }, set: { googlePreset.dnsEnabled = $0; presetEdited = true }))
+                }
+            }.disabled(loading || saving)
             Section {
                 ForEach($draft) { $policy in
                     HStack(spacing: 8) {
@@ -1748,10 +1762,17 @@ private struct CS2ServicePoliciesView: View {
                 Button("Сохранить") {
                     guard let source else { return }
                     let snapshot = draft
+                    var savedSelections = selections
+                    if presetEdited {
+                        var list = selections ?? []
+                        list.removeAll { $0.id == googlePreset.id }
+                        list.append(googlePreset)
+                        savedSelections = list
+                    }
                     saving = true
                     Task {
                         defer { saving = false }
-                        do { try await session.saveServicePolicies(snapshot, source: source); dismiss() }
+                        do { try await session.saveServicePolicies(snapshot, selections: savedSelections, source: source); dismiss() }
                         catch { self.error = error.localizedDescription }
                     }
                 }.disabled(loading || saving || session.busy || source == nil)
@@ -1764,6 +1785,8 @@ private struct CS2ServicePoliciesView: View {
             guard source == nil else { return }
             source = session.sourceID
             draft = session.store.services ?? []
+            selections = session.store.presetSelections
+            googlePreset = session.googlePresetSelection
             defer { loading = false }
             do {
                 let targets = try await session.servicePolicyTargets()
@@ -1831,7 +1854,7 @@ private struct CS2ServicePolicyEditor: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 Picker("Режим", selection: $policy.mode) {
                     Text("Все обычные режимы").tag(nil as String?)
-                    ForEach(["Rule", "G-Smart", "G-Gemini"], id: \.self) { mode in Text(mode).tag(Optional(mode)) }
+                    ForEach(["Rule", "G-Smart", "G-Direct", "G-Proxy", "G-Gemini"], id: \.self) { mode in Text(mode).tag(Optional(mode)) }
                 }
             }
             Section("Маршрут") {
