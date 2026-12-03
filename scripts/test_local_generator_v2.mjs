@@ -595,3 +595,22 @@ assert.equal(new Set(rawUnknown.catalog.map(r=>r.fingerprint)).size,2);
 console.log('CS012_BASELINE_OK',foundationParity,'EXECUTABLE_HAPP_SUCCESSES',executableSuccess,'HAPP_GRAPH_SCOPES_OK PROFILE_METADATA_OK FAIL_CLOSED_OK UNKNOWN_FIELDS_OK');
 
 }
+
+// CS2 service overlay is compiled by the production WebKit entry point.
+{
+  const q={corp:'true',corp_demo:'true',tail:'true',localdev:'true'};
+  const base=run(raw,env,q);assert.equal(base.ok,true);
+  const p=JSON.parse(base.json);
+  const id="cs2-test";
+  const service={id,title:"Test service",enabled:true,conditionKind:"domain_suffix",values:["example.test"],outbound:"direct",reject:false,dnsServers:[p.dns.final]};
+  const result=run(raw,env,q,{services:[service]});assert.equal(result.ok,true,result.error);
+  const changed=JSON.parse(result.json);
+  assert.equal(changed.route.rules.filter(x=>x.domain_suffix?.includes("example.test")&&x.outbound==="direct").length,1);
+  assert.equal(changed.dns.rules.filter(x=>x.domain_suffix?.includes("example.test")).length,1);
+  const strip=(rules)=>rules.filter(x=>!x.domain_suffix?.includes("example.test"));
+  changed.route.rules=strip(changed.route.rules);changed.dns.rules=strip(changed.dns.rules);
+  assert.deepEqual(changed,p,"CS2 must retain every legacy rule, endpoint and group");
+  assert.equal(run(raw,env,q,{services:[{...service,outbound:"nonexistent"}]}).error,"POLICY_TARGET_MISSING");
+  assert.deepEqual(JSON.parse(run(raw,env,q,{services:[{...service,enabled:false}]}).json),p);
+  console.log("CS2_SERVICE_OVERLAY_OK");
+}

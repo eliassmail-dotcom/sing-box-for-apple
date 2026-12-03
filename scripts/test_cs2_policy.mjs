@@ -1,5 +1,5 @@
 import test from "node:test";
-import {compilePolicyRules,buildDnsCascade} from "../ConfigStudio2/policy-compiler.mjs";
+import {compilePolicyRules,buildDnsCascade,compileServicePolicies} from "../ConfigStudio2/policy-compiler.mjs";
 const fixture=()=>({version:1,profile:{outbounds:[{tag:"direct"},{tag:"main"},{tag:"special"}],endpoints:[{tag:"corp"}],route:{rules:[{action:"hijack-dns",port:53},{action:"route",outbound:"corp",domain_suffix:["corp.test"]},{action:"route",outbound:"main",rule_set:["proxy"]}],rule_set:[{tag:"proxy"}],final:"main"},dns:{servers:[{tag:"primary"},{tag:"special-dns"}],rules:[{action:"route",server:"primary"}],final:"primary"}},baseRuleIds:{route:["system","corporate","general"],dns:["dns-default"]},lockedPrefix:{route:2,dns:0},policies:[]});
 const policy=()=>({id:"policy-1",rules:[{id:"route-1",layer:"route",before:"general",rule:{domain_suffix:["example.test"],action:"route",outbound:"special"}},{id:"dns-1",layer:"dns",before:"dns-default",rule:{domain_suffix:["example.test"],action:"route",server:"special-dns"}}]});
 function expectError(fn, code){try{fn();}catch(e){if(String(e.message).startsWith(code+":"))return;throw e;}throw Error("expected "+code);}
@@ -63,4 +63,23 @@ test("WebKit compiler uses the exact portable DNS builder",()=>{
 test("user cascade cannot accidentally become global",()=>{
   const i=fixture();i.policies=[{id:"service",rules:[{id:"cascade",kind:"dnsCascade",layer:"dns",before:"dns-default",scope:{},servers:["primary","special-dns"]}]}];
   expectError(()=>compilePolicyRules(i),"POLICY_DNS_SCOPE");
+});
+
+test("portable service policy and WebKit compiler share identical source",()=>{
+  const moduleSource=fs.readFileSync(new URL("../ConfigStudio2/policy-compiler.mjs",import.meta.url),"utf8");
+  assert.ok(swift.includes(moduleSource.slice(moduleSource.indexOf("export function compilePolicyRules(")).replace(/^export /gm,"")));
+});
+const service=()=>({id:"youtube",title:"Video",enabled:true,conditionKind:"domain_suffix",values:["example.test"],outbound:"special",reject:false,dnsServers:["special-dns","primary"]});
+test("service policy expands route and DNS while retaining fixed precedence",()=>{
+  const i=fixture();const o=compileServicePolicies(i.profile,[service()],{route:2,dns:0});
+  assert.deepEqual(o.route.rules[0],i.profile.route.rules[0]);
+  assert.equal(o.route.rules[2].outbound,"special");
+  assert.equal(o.dns.rules[2].response_rcode,"NXDOMAIN");
+});
+test("service policy rejects DNS on IP-only conditions",()=>{
+  const i=fixture();assert.throws(()=>compileServicePolicies(i.profile,[{...service(),conditionKind:"ip_cidr",values:["192.0.2.1/32"]}],{route:2,dns:0}),/POLICY_DNS_SCOPE/);
+});
+test("removed target is explicit error, disabled service is no-op",()=>{
+  const i=fixture();assert.throws(()=>compileServicePolicies(i.profile,[{...service(),outbound:"missing"}],{route:2,dns:0}),/POLICY_TARGET_MISSING/);
+  assert.deepEqual(compileServicePolicies(i.profile,[{...service(),enabled:false,outbound:"missing"}],{route:2,dns:0}),i.profile);
 });

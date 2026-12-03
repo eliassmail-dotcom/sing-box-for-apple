@@ -118,3 +118,47 @@ export function compilePolicyRules(input) {
   }
   return result;
 }
+
+export function compileServicePolicies(profile, services, anchors) {
+  const fail = code => {throw new Error(code);};
+  if (!Array.isArray(services) || services.length>128) fail("POLICY_SERVICES_INVALID");
+  if (!services.length) return profile;
+  const baseRuleIds={}, lockedPrefix={};
+  for(const layer of ["route","dns"]){
+    const index=anchors[layer], length=profile[layer].rules.length;
+    if(!Number.isInteger(index)||index<0||index>=length)fail("POLICY_ANCHOR_MISSING");
+    baseRuleIds[layer]=profile[layer].rules.map((_,i)=>"base:"+layer+":"+i);
+    lockedPrefix[layer]=index;
+  }
+  const knownKinds=new Set(["domain","domain_suffix","domain_keyword","domain_regex","ip_cidr","rule_set"]);
+  const dnsKinds=new Set(["domain","domain_suffix","domain_keyword","domain_regex","rule_set"]);
+  const policies=services.map(service=>{
+    if(!service||typeof service.id!=="string"||!/^[a-zA-Z0-9_-]{1,100}$/.test(service.id))fail("POLICY_SERVICE_ID");
+    if(typeof service.enabled!=="boolean"||typeof service.reject!=="boolean")fail("POLICY_ENABLED");
+    if(!Array.isArray(service.dnsServers)||service.dnsServers.length>3)fail("POLICY_DNS_MISSING");
+    const policy={id:service.id,enabled:service.enabled,rules:[]};
+    if(!service.enabled)return policy;
+    if(!knownKinds.has(service.conditionKind)||!Array.isArray(service.values)||!service.values.length||service.values.length>256||
+      service.values.some(x=>typeof x!=="string"||!x.trim()||x.length>1024))fail("POLICY_CONDITION_INVALID");
+    const scope={[service.conditionKind]:service.values};
+    if(service.mode){
+      if(!["Rule","G-Smart","G-Gemini"].includes(service.mode))fail("POLICY_MODE_INVALID");
+      scope.clash_mode=service.mode;
+    }
+    if(service.reject&&service.outbound)fail("POLICY_ACTION_TARGET");
+    if(service.outbound||service.reject){
+      policy.rules.push({id:"route-"+service.id,layer:"route",before:baseRuleIds.route[anchors.route],
+        rule:{...scope,action:service.reject?"reject":"route",...(service.reject?{}:{outbound:service.outbound})}});
+    }
+    if(service.dnsServers.length){
+      if(!dnsKinds.has(service.conditionKind))fail("POLICY_DNS_SCOPE");
+      if(service.dnsServers.length===1)policy.rules.push({id:"dns-"+service.id,layer:"dns",before:baseRuleIds.dns[anchors.dns],
+        rule:{...scope,action:"route",server:service.dnsServers[0]}});
+      else policy.rules.push({id:"dns-"+service.id,kind:"dnsCascade",layer:"dns",before:baseRuleIds.dns[anchors.dns],scope,servers:service.dnsServers});
+    }
+    if(!policy.rules.length)fail("POLICY_ACTION_MISSING");
+    return policy;
+  });
+  try{return compilePolicyRules({version:1,profile,baseRuleIds,lockedPrefix,policies});}
+  catch(e){const code=String(e.message).split(":")[0];fail(/^[A-Z0-9_]+$/.test(code)?code:"POLICY_COMPILE_FAILED");}
+}

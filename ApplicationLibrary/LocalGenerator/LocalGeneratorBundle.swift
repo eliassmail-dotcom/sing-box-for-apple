@@ -3303,6 +3303,153 @@ function optionsFor(query) {
 
  return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, torrentDirect, interrupt, tolerance, tail, tailVpn, localdev }};
 }
+// CS2 portable policy overlay; synchronized with ConfigStudio2/policy-compiler.mjs.
+function compilePolicyRules(input) {
+  const copy = value => JSON.parse(JSON.stringify(value));
+  const fail = (code, detail) => { throw new Error(`${code}: ${detail}`); };
+  const validId = id => typeof id === "string" && id.trim().length > 0;
+  if (!input || input.version !== 1) fail("POLICY_VERSION", "expected version 1");
+  const { profile, baseRuleIds, policies } = input;
+  if (!profile || !Array.isArray(profile.route?.rules) || !Array.isArray(profile.dns?.rules) || !Array.isArray(policies)) fail("POLICY_INPUT", "invalid rule arrays");
+  const result = copy(profile);
+  const tags = new Set([...(profile.outbounds || []), ...(profile.endpoints || [])].map(x => x.tag));
+  const dnsTags = new Set((profile.dns.servers || []).map(x => x.tag));
+  const sets = new Set((profile.route.rule_set || []).map(x => x.tag));
+  const allIds = new Set();
+  const register = id => {
+    if (!validId(id) || allIds.has(id)) fail("POLICY_ID", String(id));
+    allIds.add(id);
+  };
+  const base = {};
+  for (const layer of ["route", "dns"]) {
+    const ids = baseRuleIds?.[layer];
+    if (!Array.isArray(ids) || ids.length !== profile[layer].rules.length) fail("POLICY_BASE_IDS", layer);
+    base[layer] = new Map();
+    ids.forEach((id, i) => { register(id); base[layer].set(id, i); });
+  }
+  const locked = input.lockedPrefix ?? {};
+  for (const layer of ["route", "dns"]) {
+    const n = locked[layer] ?? 0;
+    if (!Number.isInteger(n) || n < 0 || n > profile[layer].rules.length) fail("POLICY_LOCKED_PREFIX", layer);
+  }
+  const additions = {route: new Map(), dns: new Map()};
+  const usedDnsRuleTags = new Set(profile.dns.rules.map(r=>r.tag).filter(Boolean));
+  function validateCondition(rule, path) {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) fail("POLICY_RULE", path);
+    if (rule.rule_set !== undefined) {
+      const refs = Array.isArray(rule.rule_set) ? rule.rule_set : [rule.rule_set];
+      for (const ref of refs) if (!sets.has(ref)) fail("POLICY_RULE_SET", `${path}/${ref}`);
+    }
+    if (rule.type === "logical") {
+      if (!["and","or"].includes(rule.mode) || !Array.isArray(rule.rules) || !rule.rules.length) fail("POLICY_LOGIC", path);
+      rule.rules.forEach((child, index) => validateCondition(child, `${path}/${index}`));
+    }
+  }
+  for (const policy of policies) {
+    if (!policy || typeof policy !== "object") fail("POLICY_INPUT", "invalid policy");
+    register(policy.id);
+    if (policy.enabled !== undefined && typeof policy.enabled !== "boolean") fail("POLICY_ENABLED", policy.id);
+    if (!Array.isArray(policy.rules)) fail("POLICY_RULES", policy.id);
+    for (const item of policy.rules) {
+      if (!item || typeof item !== "object") fail("POLICY_RULE", policy.id);
+      register(item.id);
+      if (!["route","dns"].includes(item.layer)) fail("POLICY_LAYER", item.id);
+      if (policy.enabled === false || item.enabled === false) continue;
+      if (item.enabled !== undefined && typeof item.enabled !== "boolean") fail("POLICY_ENABLED", item.id);
+      const layer = item.layer;
+      const anchor = item.before;
+      const index = anchor === null ? profile[layer].rules.length : base[layer].get(anchor);
+      if (index === undefined) fail("POLICY_ANCHOR_MISSING", item.id);
+      if (index < (locked[layer] ?? 0)) fail("POLICY_SYSTEM_PRIORITY", item.id);
+      if (item.kind === "dnsCascade") {
+        if (layer !== "dns" || item.rule !== undefined) fail("POLICY_DNS_CASCADE_LAYER", item.id);
+        validateCondition(item.scope,item.id);
+        if (!Object.keys(item.scope).length) fail("POLICY_DNS_SCOPE",item.id);
+        if (!Array.isArray(item.servers) || item.servers.some(server=>!dnsTags.has(server))) fail("POLICY_DNS_MISSING",item.id);
+        const rules = buildDnsCascade(item.scope,item.id,item.servers,item.timeout);
+        for (const rule of rules) {
+          if (rule.tag) {
+            if (usedDnsRuleTags.has(rule.tag)) fail("POLICY_DNS_TAG_COLLISION",rule.tag);
+            usedDnsRuleTags.add(rule.tag);
+          }
+        }
+        const bucket=additions.dns.get(index)??[];
+        bucket.push(...copy(rules)); additions.dns.set(index,bucket);
+        continue;
+      }
+      if (item.kind !== undefined && item.kind !== "rule") fail("POLICY_KIND_UNSUPPORTED",item.id);
+      const rule = item.rule;
+      validateCondition(rule, item.id);
+      // Only the safe portable action subset is accepted in this first compiler.
+      // More action schemas must be registered explicitly, never silently dropped.
+      const action = rule.action ?? "route";
+      if (layer === "route") {
+        if (!["route","reject"].includes(action)) fail("POLICY_ACTION_UNSUPPORTED", item.id);
+        if (action === "route" && !tags.has(rule.outbound)) fail("POLICY_TARGET_MISSING", item.id);
+        if (action === "reject" && rule.outbound !== undefined) fail("POLICY_ACTION_TARGET", item.id);
+      } else {
+        if (action !== "route") fail("POLICY_ACTION_UNSUPPORTED", item.id);
+        if (!dnsTags.has(rule.server)) fail("POLICY_DNS_MISSING", item.id);
+      }
+      const bucket = additions[layer].get(index) ?? [];
+      bucket.push(copy(rule)); additions[layer].set(index, bucket);
+    }
+  }
+  for (const layer of ["route", "dns"]) {
+    const rules = [];
+    profile[layer].rules.forEach((rule,index) => {
+      rules.push(...(additions[layer].get(index) ?? []), copy(rule));
+    });
+    rules.push(...(additions[layer].get(profile[layer].rules.length) ?? []));
+    result[layer].rules = rules;
+  }
+  return result;
+}
+
+function compileServicePolicies(profile, services, anchors) {
+  const fail = code => {throw new Error(code);};
+  if (!Array.isArray(services) || services.length>128) fail("POLICY_SERVICES_INVALID");
+  if (!services.length) return profile;
+  const baseRuleIds={}, lockedPrefix={};
+  for(const layer of ["route","dns"]){
+    const index=anchors[layer], length=profile[layer].rules.length;
+    if(!Number.isInteger(index)||index<0||index>=length)fail("POLICY_ANCHOR_MISSING");
+    baseRuleIds[layer]=profile[layer].rules.map((_,i)=>"base:"+layer+":"+i);
+    lockedPrefix[layer]=index;
+  }
+  const knownKinds=new Set(["domain","domain_suffix","domain_keyword","domain_regex","ip_cidr","rule_set"]);
+  const dnsKinds=new Set(["domain","domain_suffix","domain_keyword","domain_regex","rule_set"]);
+  const policies=services.map(service=>{
+    if(!service||typeof service.id!=="string"||!/^[a-zA-Z0-9_-]{1,100}$/.test(service.id))fail("POLICY_SERVICE_ID");
+    if(typeof service.enabled!=="boolean"||typeof service.reject!=="boolean")fail("POLICY_ENABLED");
+    if(!Array.isArray(service.dnsServers)||service.dnsServers.length>3)fail("POLICY_DNS_MISSING");
+    const policy={id:service.id,enabled:service.enabled,rules:[]};
+    if(!service.enabled)return policy;
+    if(!knownKinds.has(service.conditionKind)||!Array.isArray(service.values)||!service.values.length||service.values.length>256||
+      service.values.some(x=>typeof x!=="string"||!x.trim()||x.length>1024))fail("POLICY_CONDITION_INVALID");
+    const scope={[service.conditionKind]:service.values};
+    if(service.mode){
+      if(!["Rule","G-Smart","G-Gemini"].includes(service.mode))fail("POLICY_MODE_INVALID");
+      scope.clash_mode=service.mode;
+    }
+    if(service.reject&&service.outbound)fail("POLICY_ACTION_TARGET");
+    if(service.outbound||service.reject){
+      policy.rules.push({id:"route-"+service.id,layer:"route",before:baseRuleIds.route[anchors.route],
+        rule:{...scope,action:service.reject?"reject":"route",...(service.reject?{}:{outbound:service.outbound})}});
+    }
+    if(service.dnsServers.length){
+      if(!dnsKinds.has(service.conditionKind))fail("POLICY_DNS_SCOPE");
+      if(service.dnsServers.length===1)policy.rules.push({id:"dns-"+service.id,layer:"dns",before:baseRuleIds.dns[anchors.dns],
+        rule:{...scope,action:"route",server:service.dnsServers[0]}});
+      else policy.rules.push({id:"dns-"+service.id,kind:"dnsCascade",layer:"dns",before:baseRuleIds.dns[anchors.dns],scope,servers:service.dnsServers});
+    }
+    if(!policy.rules.length)fail("POLICY_ACTION_MISSING");
+    return policy;
+  });
+  try{return compilePolicyRules({version:1,profile,baseRuleIds,lockedPrefix,policies});}
+  catch(e){const code=String(e.message).split(":")[0];fail(/^[A-Z0-9_]+$/.test(code)?code:"POLICY_COMPILE_FAILED");}
+}
+
 globalThis.__localYcGenerator=function(payload){
  try {
   const input=JSON.parse(payload), env=input.env||{}, query=input.query||{};
@@ -3315,7 +3462,13 @@ globalThis.__localYcGenerator=function(payload){
   // Build once, then derive inclusion and effective passports from that exact graph.
   // A policy-only preview never reaches this block.
   try{
-    const profile=buildProfile(input.raw,env,{...parsed.value,studio});
+    let profile=buildProfile(input.raw,env,{...parsed.value,studio});
+    const cs2Services=input.policy?.services;
+    if(cs2Services!==undefined&&(!Array.isArray(cs2Services)||cs2Services.length)){
+      const routeAnchor=profile.route.rules.findIndex(item=>Array.isArray(item.rule_set)&&item.rule_set.includes(SRS.proxy[0].tag));
+      const dnsAnchor=profile.dns.rules.findIndex(item=>item.tag==='dns-eval-proxy-srs');
+      profile=compileServicePolicies(profile,cs2Services,{route:routeAnchor,dns:dnsAnchor});
+    }
     const byID=new Map();
     for(const node of profile.outbounds){
       const id=studio.outboundIDs.get(node.tag);
