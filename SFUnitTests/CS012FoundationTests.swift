@@ -420,6 +420,58 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertEqual(library.templates.count, 1)
     }
 
+
+    func testCS2TemplateRevisionRebaseKeepsLocalChangesAndDeletions() throws {
+        let a = CS2ServicePolicy(title: "A", values: ["a.test"], outbound: "direct")
+        let b = CS2ServicePolicy(title: "B", values: ["b.test"], outbound: "direct")
+        let c = CS2ServicePolicy(title: "C", values: ["c.test"], outbound: "direct")
+        var original = CS01Store()
+        original.services = [a, b, c]
+        let first = CS2Template(title: "Source", store: original)
+        var local = try first.merged(into: CS01Store(), replace: true)
+        local.services?[0].title = "Local A"
+        local.services?.remove(at: 1)
+        var next = first
+        next.revision = 2
+        next.services[0].title = "Remote A"
+        next.services[1].title = "Remote B"
+        next.services[2].title = "Remote C"
+        next.services.append(CS2ServicePolicy(title: "D", values: ["d.test"], outbound: "direct"))
+        let result = try next.merged(into: local, replace: false)
+        XCTAssertEqual(result.services?.map(\.title), ["Local A", "Remote C", "D"])
+        XCTAssertEqual(result.templateBinding, next)
+        XCTAssertEqual(result.templateConflicts?.count, 2)
+        XCTAssertThrowsError(try first.merged(into: result, replace: false))
+        XCTAssertEqual(try next.merged(into: result, replace: false).services, result.services)
+    }
+
+    func testCS2TemplateExportRejectsCredentialURLs() throws {
+        var store = CS01Store()
+        store.resources = CS2Resources(ruleSets: [CS2RuleSet(title: "Private", url: "https://example.org/list?token=secret")])
+        let template = CS2Template(title: "Export", store: store)
+        XCTAssertThrowsError(try template.exportData())
+        store.resources?.ruleSets[0].url = "https://example.org/list"
+        let safe = CS2Template(title: "Export", store: store)
+        XCTAssertEqual(try JSONDecoder().decode(CS2Template.self, from: safe.exportData()), safe)
+    }
+
+    func testCS2TopologyRealCoreValidation() async throws {
+        let raw = try fixture()
+        let engine = Self.graphEngine
+        let group = CS2Group(title: "Base", includeAll: true)
+        let strategy = CS2Strategy(title: "Fast", groupId: group.id, mode: "fastest")
+        let chain = CS2Chain(title: "Chain", hops: [CS2Hop(groupId: group.id), CS2Hop(groupId: group.id)])
+        var policy = CS01Policy()
+        policy.topology = CS2Topology(groups: [group], strategies: [strategy], chains: [chain])
+        policy.services = [CS2ServicePolicy(title: "Use chain", values: ["example.test"], outbound: "cs2-chain-" + chain.id.uuidString)]
+        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
+        let json = try XCTUnwrap(result.json)
+        XCTAssertTrue(json.contains("cs2-strategy-" + strategy.id.uuidString))
+        XCTAssertTrue(json.contains("cs2-chain-" + chain.id.uuidString))
+        let validated = try await LocalGeneratorEngine.validateGraph(json, query: query)
+        XCTAssertEqual(validated, true)
+    }
+
     #if DEBUG
     func testCS012WorkspaceOccurrencePolicy() async throws {
         let raw = try fixture()
