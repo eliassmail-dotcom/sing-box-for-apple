@@ -18,11 +18,13 @@ test("same anchor preserves user order", ()=>{const i=fixture();i.policies=[poli
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import {execFileSync} from "node:child_process";
 const swift = fs.readFileSync(new URL("../ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift",import.meta.url),"utf8");
-const start=swift.indexOf("function addDnsCascade(");
-const end=swift.indexOf("\nfunction buildDnsConfiguration(",start);
+const baseline=execFileSync("git",["show","161a0dfefcb0d4ca32b0c264d61eb62865c1a178:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift"],{encoding:"utf8"});
+const start=baseline.indexOf("function addDnsCascade(");
+const end=baseline.indexOf("\nfunction buildDnsConfiguration(",start);
 assert.ok(start>=0 && end>start);
-const legacy=vm.runInNewContext('const DNS_TIMEOUT="3s";'+swift.slice(start,end)+';addDnsCascade');
+const legacy=vm.runInNewContext('const DNS_TIMEOUT="3s";'+baseline.slice(start,end)+';addDnsCascade');
 for(const count of [2,3]) {
   test("DNS cascade "+count+" tiers preserves exact legacy semantics",()=>{
     const scope={domain_suffix:["example.test"],clash_mode:"G-Gemini"}, servers=["primary","backup","emergency"].slice(0,count);
@@ -48,4 +50,17 @@ test("cascade rejects missing server and duplicate server",()=>{
   const i=fixture();i.policies=[{id:"service",rules:[{id:"cascade",kind:"dnsCascade",layer:"dns",before:"dns-default",scope:{domain_suffix:["service.test"]},servers:["special-dns","unknown"]}]}];
   expectError(()=>compilePolicyRules(i),"POLICY_DNS_MISSING");
   assert.throws(()=>buildDnsCascade({domain:["service.test"]},"id",["primary","primary"]),/POLICY_DNS_CASCADE_SERVERS/);
+});
+
+test("WebKit compiler uses the exact portable DNS builder",()=>{
+  const moduleSource=fs.readFileSync(new URL("../ConfigStudio2/policy-compiler.mjs",import.meta.url),"utf8");
+  const start=moduleSource.indexOf("export function buildDnsCascade(");
+  const end=moduleSource.indexOf("\n\nexport function compilePolicyRules",start);
+  assert.ok(swift.includes(moduleSource.slice(start,end).replace(/^export /,"")));
+  const expected=[];legacy(expected,{},"default", "primary","backup","emergency");
+  assert.equal(JSON.stringify(buildDnsCascade({},"default",["primary","backup","emergency"])),JSON.stringify(expected));
+});
+test("user cascade cannot accidentally become global",()=>{
+  const i=fixture();i.policies=[{id:"service",rules:[{id:"cascade",kind:"dnsCascade",layer:"dns",before:"dns-default",scope:{},servers:["primary","special-dns"]}]}];
+  expectError(()=>compilePolicyRules(i),"POLICY_DNS_SCOPE");
 });

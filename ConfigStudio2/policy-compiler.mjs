@@ -1,7 +1,7 @@
 // Shared pure CS2 policy overlay; independent of Apple/Windows/cloud I/O.
 // A caller must supply stable persisted base rule IDs and validate the result with the actual core.
 export function buildDnsCascade(scope, id, servers, timeout = "3s") {
-  if (!scope || typeof scope !== "object" || Array.isArray(scope) || !Object.keys(scope).length) throw new Error("POLICY_DNS_SCOPE");
+  if (!scope || typeof scope !== "object" || Array.isArray(scope)) throw new Error("POLICY_DNS_SCOPE");
   const forbidden = ["action","server","tag","timeout","match_response","response_rcode"];
   if (forbidden.some(key=>Object.hasOwn(scope,key))) throw new Error("POLICY_DNS_SCOPE");
   if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new Error("POLICY_DNS_CASCADE_ID");
@@ -77,6 +77,7 @@ export function compilePolicyRules(input) {
       if (item.kind === "dnsCascade") {
         if (layer !== "dns" || item.rule !== undefined) fail("POLICY_DNS_CASCADE_LAYER", item.id);
         validateCondition(item.scope,item.id);
+        if (!Object.keys(item.scope).length) fail("POLICY_DNS_SCOPE",item.id);
         if (!Array.isArray(item.servers) || item.servers.some(server=>!dnsTags.has(server))) fail("POLICY_DNS_MISSING",item.id);
         const rules = buildDnsCascade(item.scope,item.id,item.servers,item.timeout);
         for (const rule of rules) {

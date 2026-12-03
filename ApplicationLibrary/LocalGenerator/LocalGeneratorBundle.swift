@@ -1507,28 +1507,27 @@ function uniqueOutboundTag(value, usedTags) {
   return tag;
 }
 
+// CS2 portable DNS builder; exact source checked by scripts/test_cs2_policy.mjs.
+function buildDnsCascade(scope, id, servers, timeout = "3s") {
+  if (!scope || typeof scope !== "object" || Array.isArray(scope)) throw new Error("POLICY_DNS_SCOPE");
+  const forbidden = ["action","server","tag","timeout","match_response","response_rcode"];
+  if (forbidden.some(key=>Object.hasOwn(scope,key))) throw new Error("POLICY_DNS_SCOPE");
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new Error("POLICY_DNS_CASCADE_ID");
+  if (!Array.isArray(servers) || servers.length < 2 || servers.length > 3 || servers.some(x=>typeof x!=="string"||!x.trim()) || new Set(servers).size!==servers.length) throw new Error("POLICY_DNS_CASCADE_SERVERS");
+  if (typeof timeout!=="string"||!/^[1-9]\d*(ms|s|m)$/.test(timeout)) throw new Error("POLICY_DNS_CASCADE_TIMEOUT");
+  const result=[];
+  for(let i=0;i<servers.length-1;i++){
+    const tag="dns-eval-"+id+(i===0?"":"-reserve");
+    result.push({...scope,action:"evaluate",server:servers[i],tag,timeout});
+    for(const rcode of ["NOERROR","NXDOMAIN"])result.push({...scope,match_response:tag,response_rcode:rcode,action:"respond"});
+  }
+  result.push({...scope,action:"route",server:servers[servers.length-1],timeout});
+  return result;
+}
+
 function addDnsCascade(rules, scope, id, primaryServer, reserveServer, emergencyServer) {
-  const evaluationTag = 'dns-eval-' + id;
-  rules.push({ ...scope, action: 'evaluate', server: primaryServer, tag: evaluationTag, timeout: DNS_TIMEOUT });
-  // NXDOMAIN is a valid DNS answer and must not trigger a different provider.
-  for (const rcode of ['NOERROR', 'NXDOMAIN']) {
-    rules.push({ ...scope, match_response: evaluationTag, response_rcode: rcode, action: 'respond' });
-  }
-
-  if (emergencyServer) {
-    // Optional third tier: evaluate the reserve before using the emergency
-    // route, so direct DNS is reached only when both Proxy tiers fail.
-    const reserveEvaluationTag = evaluationTag + '-reserve';
-    rules.push({ ...scope, action: 'evaluate', server: reserveServer, tag: reserveEvaluationTag, timeout: DNS_TIMEOUT });
-    for (const rcode of ['NOERROR', 'NXDOMAIN']) {
-      rules.push({ ...scope, match_response: reserveEvaluationTag, response_rcode: rcode, action: 'respond' });
-    }
-    rules.push({ ...scope, action: 'route', server: emergencyServer, timeout: DNS_TIMEOUT });
-    return;
-  }
-
-  // Without an emergency tier, the reserve remains the terminal route.
-  rules.push({ ...scope, action: 'route', server: reserveServer, timeout: DNS_TIMEOUT });
+  const servers = emergencyServer ? [primaryServer, reserveServer, emergencyServer] : [primaryServer, reserveServer];
+  rules.push(...buildDnsCascade(scope, id, servers, DNS_TIMEOUT));
 }
 
 function buildDnsConfiguration(bootstrapDomains = [], includeRussiaChain = false, includeCorp = false, includeDemo = false, corpDnsDynamic = false, includeTailscale = false) {
