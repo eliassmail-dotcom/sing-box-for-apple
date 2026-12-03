@@ -341,6 +341,29 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertEqual(validated, true)
     }
 
+    func testCS2LogicalAddressGroupAndCascadeCoreValidation() async throws {
+        let raw = try fixture()
+        let engine = LocalGeneratorEngine()
+        let base = try await engine.execute(variables: env, subscription: raw, query: query)
+        let baseJSON = try XCTUnwrap(base.json)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(baseJSON.utf8)) as? [String: Any])
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+        let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        let tags = servers.compactMap { $0["tag"] as? String }
+        XCTAssertGreaterThan(tags.count, 1)
+        let group = CS2AddressGroup(title: "Example", logic: "and", conditions: [
+            CS2AddressCondition(kind: "domain_suffix", values: ["example.test"]),
+            CS2AddressCondition(kind: "domain", values: ["login.example.test"], negated: true),
+        ])
+        var policy = CS01Policy()
+        policy.addressGroups = [group]
+        policy.services = [CS2ServicePolicy(title: "Example", addressGroupId: group.id, outbound: "direct", dnsServers: Array(tags.prefix(2)))]
+        let generated = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
+        let json = try XCTUnwrap(generated.json)
+        let validated = try await LocalGeneratorEngine.validateGraph(json, query: query)
+        XCTAssertEqual(validated, true)
+    }
+
     #if DEBUG
     func testCS012WorkspaceOccurrencePolicy() async throws {
         let raw = try fixture()

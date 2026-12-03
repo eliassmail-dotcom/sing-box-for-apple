@@ -223,48 +223,11 @@ final class CS01Session: ObservableObject {
         return (Array(Set(builtins)).sorted(), Array(Set(dns)).sorted())
     }
 
-    func saveTopology(_ topology: CS2Topology, source: UUID) async throws {
+    private func commitConfiguration(_ candidate: CS01Store, source: UUID) async throws {
         guard ready, !busy, source == sourceID else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник изменился или каталог занят.") }
         busy = true
         defer { busy = false }
-        var next = store
-        next.topology = topology.isEmpty ? nil : topology
-        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: next.policy)
-        guard let json = result.json, let graph = result.catalog else {
-            throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
-        }
-        guard try await LocalGeneratorEngine.validateGraph(json, query: query) == true else {
-            throw LocalGeneratorEngine.GeneratorError.invalidInput("Для сохранения необходима проверка ядром iOS.")
-        }
-        try Task.checkCancellation()
-        let signature = try CS01GraphEvidence.signature(raw: raw, env: env, query: query, policy: next.policy)
-        next.updatePassports(graph)
-        try next.save(key)
-        store = next
-        rows = graph
-        profiles = result.profiles ?? profiles
-        coreValidated = true
-        graphDate = Date()
-        generationError = nil
-        message = nil
-        try? CS01GraphEvidence(signature: signature, generatedAt: Date(), coreValidated: true, rows: graph).save(sourceID: source)
-        applicationInputRevision += 1
-    }
-
-    var googlePresetSelection: CS2PresetSelection {
-        store.presetSelections?.first(where: { $0.id == "google-gemini" })
-            ?? CS2PresetSelection(id: "google-gemini", enabled: query["gmode"] == "true", dnsEnabled: query["gemini_dns"] == "true")
-    }
-    func saveServicePolicies(_ policies: [CS2ServicePolicy], selections: [CS2PresetSelection]?, source: UUID) async throws {
-        guard ready, !busy, source == sourceID else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник изменился или каталог занят.") }
-        busy = true
-        defer { busy = false }
-        guard policies.count <= 128, policies.allSatisfy({ !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
-            throw LocalGeneratorEngine.GeneratorError.invalidInput("Укажите название каждой политики.")
-        }
-        var next = store
-        next.services = policies.isEmpty ? nil : policies
-        next.presetSelections = selections
+        var next = candidate
         let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: next.policy)
         guard let json = result.json, let graph = result.catalog else {
             throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
@@ -283,9 +246,35 @@ final class CS01Session: ObservableObject {
         graphDate = Date()
         generationError = nil
         message = nil
-        // Evidence is a reconstructible cache, not the transaction's authority.
         try? CS01GraphEvidence(signature: signature, generatedAt: Date(), coreValidated: true, rows: graph).save(sourceID: source)
         applicationInputRevision += 1
+    }
+
+    func saveTopology(_ topology: CS2Topology, source: UUID) async throws {
+        var next = store
+        next.topology = topology.isEmpty ? nil : topology
+        try await commitConfiguration(next, source: source)
+    }
+
+    func saveAddressGroups(_ groups: [CS2AddressGroup], source: UUID) async throws {
+        var next = store
+        next.addressGroups = groups.isEmpty ? nil : groups
+        try await commitConfiguration(next, source: source)
+    }
+
+    var googlePresetSelection: CS2PresetSelection {
+        store.presetSelections?.first(where: { $0.id == "google-gemini" })
+            ?? CS2PresetSelection(id: "google-gemini", enabled: query["gmode"] == "true", dnsEnabled: query["gemini_dns"] == "true")
+    }
+
+    func saveServicePolicies(_ policies: [CS2ServicePolicy], selections: [CS2PresetSelection]?, source: UUID) async throws {
+        guard policies.count <= 128, policies.allSatisfy({ !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Укажите название каждой политики.")
+        }
+        var next = store
+        next.services = policies.isEmpty ? nil : policies
+        next.presetSelections = selections
+        try await commitConfiguration(next, source: source)
     }
 
     func setName(_ name: String) {
@@ -458,6 +447,8 @@ struct CS01WorkspaceView: View {
                             Text("\(session.store.services?.count ?? 0)").foregroundStyle(.secondary)
                         }
                     }.disabled(!session.ready || session.busy || openingSource)
+                    NavigationLink { CS2AddressGroupsView(session: session) } label: { Label("Группы адресов", systemImage: "list.bullet.rectangle") }
+                        .disabled(!session.ready || session.busy || openingSource)
                 }
                 Section {
                     ForEach(CS2TopologyPage.allCases) { page in
@@ -1796,7 +1787,7 @@ private struct CS2ServicePoliciesView: View {
         }
         .sheet(item: $editing) { policy in
             NavigationView {
-                CS2ServicePolicyEditor(policy: policy, outbounds: outbounds, dns: dns) { updated in
+                CS2ServicePolicyEditor(policy: policy, outbounds: outbounds, dns: dns, addressGroups: session.store.addressGroups ?? [], topology: session.store.topology ?? CS2Topology()) { updated in
                     if let index = draft.firstIndex(where: { $0.id == updated.id }) { draft[index] = updated }
                     else { draft.append(updated) }
                 }
@@ -1813,14 +1804,18 @@ private struct CS2ServicePolicyEditor: View {
     @State private var routeAction: String
     let outbounds: [String]
     let dns: [String]
+    let addressGroups: [CS2AddressGroup]
+    let topology: CS2Topology
     let onSave: (CS2ServicePolicy) -> Void
 
-    init(policy: CS2ServicePolicy, outbounds: [String], dns: [String], onSave: @escaping (CS2ServicePolicy) -> Void) {
+    init(policy: CS2ServicePolicy, outbounds: [String], dns: [String], addressGroups: [CS2AddressGroup], topology: CS2Topology, onSave: @escaping (CS2ServicePolicy) -> Void) {
         _policy = State(initialValue: policy)
         _values = State(initialValue: policy.values.joined(separator: "\n"))
         _routeAction = State(initialValue: policy.reject ? "reject" : policy.outbound == nil ? "none" : "route")
         self.outbounds = outbounds
         self.dns = dns
+        self.addressGroups = addressGroups
+        self.topology = topology
         self.onSave = onSave
     }
     private var parsedValues: [String] {
@@ -1828,12 +1823,17 @@ private struct CS2ServicePolicyEditor: View {
     }
     private var valid: Bool {
         !policy.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !parsedValues.isEmpty && parsedValues.count <= 256 &&
+        (policy.addressGroupId.map { id in addressGroups.contains { $0.id == id } } ?? (!parsedValues.isEmpty && parsedValues.count <= 256)) &&
         (routeAction != "route" || (policy.outbound.map { outbounds.contains($0) } ?? false)) &&
         (routeAction != "none" || !policy.dnsServers.isEmpty) &&
-        (policy.conditionKind != "ip_cidr" || policy.dnsServers.isEmpty) &&
+        (policy.addressGroupId != nil || policy.conditionKind != "ip_cidr" || policy.dnsServers.isEmpty) &&
         policy.dnsServers.allSatisfy { dns.contains($0) } &&
         Set(policy.dnsServers).count == policy.dnsServers.count
+    }
+    private func targetTitle(_ tag: String) -> String {
+        if let item = topology.strategies.first(where: { "cs2-strategy-" + $0.id.uuidString == tag }) { return item.title }
+        if let item = topology.chains.first(where: { "cs2-chain-" + $0.id.uuidString == tag }) { return item.title }
+        return tag
     }
     var body: some View {
         Form {
@@ -1842,6 +1842,12 @@ private struct CS2ServicePolicyEditor: View {
                 Toggle("Включено", isOn: $policy.enabled)
             }
             Section("Условия") {
+                Picker("Группа адресов", selection: $policy.addressGroupId) {
+                    Text("Свои условия").tag(nil as UUID?)
+                    ForEach(addressGroups) { Text($0.title).tag(Optional($0.id)) }
+                    if let id = policy.addressGroupId, !addressGroups.contains(where: { $0.id == id }) { Text("Группа недоступна").tag(Optional(id)) }
+                }
+                if policy.addressGroupId == nil {
                 Picker("Тип", selection: $policy.conditionKind) {
                     Text("Домен и поддомены").tag("domain_suffix")
                     Text("Точный домен").tag("domain")
@@ -1852,6 +1858,7 @@ private struct CS2ServicePolicyEditor: View {
                 }
                 TextEditor(text: $values).frame(minHeight: 80)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
                 Picker("Режим", selection: $policy.mode) {
                     Text("Все обычные режимы").tag(nil as String?)
                     ForEach(["Rule", "G-Smart", "G-Direct", "G-Proxy", "G-Gemini"], id: \.self) { mode in Text(mode).tag(Optional(mode)) }
@@ -1867,7 +1874,7 @@ private struct CS2ServicePolicyEditor: View {
                     Picker("Назначение", selection: $policy.outbound) {
                         Text("Выбрать").tag(nil as String?)
                         if let target = policy.outbound, !outbounds.contains(target) { Text("Недоступно: " + target).tag(Optional(target)) }
-                        ForEach(outbounds, id: \.self) { Text($0).tag(Optional($0)) }
+                        ForEach(outbounds, id: \.self) { Text(targetTitle($0)).tag(Optional($0)) }
                     }
                 }
             }
@@ -2244,6 +2251,114 @@ private struct CS2ChainEditor: View {
                 Button("Готово") { onSave(chain); dismiss() }
                     .disabled(chain.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chain.hops.count < 2 || chain.hops.contains { hop in !groups.contains { $0.id == hop.groupId } })
             }
+            ToolbarItem(placement: .bottomBar) { EditButton() }
+        }
+    }
+}
+
+@MainActor
+private struct CS2AddressGroupsView: View {
+    @ObservedObject var session: CS01Session
+    @Environment(\.dismiss) private var dismiss
+    @State private var groups: [CS2AddressGroup] = []
+    @State private var source: UUID?
+    @State private var editing: CS2AddressGroup?
+    @State private var saving = false
+    @State private var error: String?
+    var body: some View {
+        List {
+            ForEach(groups) { group in
+                Button { editing = group } label: {
+                    HStack { Text(group.title).foregroundStyle(.primary); Spacer(); Text("\(group.conditions.count)").foregroundStyle(.secondary); Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
+                }.buttonStyle(.plain)
+            }.onDelete { groups.remove(atOffsets: $0) }
+            Button { editing = CS2AddressGroup() } label: { Label("Добавить группу адресов", systemImage: "plus") }
+            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+        }
+        .navigationTitle("Группы адресов")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) { Button("Отменить") { dismiss() }.disabled(saving) }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Сохранить") {
+                    guard let source else { return }
+                    let snapshot = groups
+                    saving = true
+                    Task {
+                        defer { saving = false }
+                        do { try await session.saveAddressGroups(snapshot, source: source); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }.disabled(saving || source == nil || session.busy)
+            }
+        }
+        .navigationBarBackButtonHidden(saving)
+        .disabled(saving)
+        .onAppear {
+            guard source == nil else { return }
+            source = session.sourceID
+            groups = session.store.addressGroups ?? []
+        }
+        .sheet(item: $editing) { group in
+            NavigationView {
+                CS2AddressGroupEditor(group: group, others: groups.filter { $0.id != group.id }) { updated in
+                    if let i = groups.firstIndex(where: { $0.id == updated.id }) { groups[i] = updated }
+                    else { groups.append(updated) }
+                }
+            }.navigationViewStyle(.stack)
+        }
+    }
+}
+@MainActor
+private struct CS2AddressGroupEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var group: CS2AddressGroup
+    let others: [CS2AddressGroup]
+    let onSave: (CS2AddressGroup) -> Void
+    init(group: CS2AddressGroup, others: [CS2AddressGroup], onSave: @escaping (CS2AddressGroup) -> Void) {
+        _group = State(initialValue: group); self.others = others; self.onSave = onSave
+    }
+    private var valid: Bool {
+        !group.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !group.conditions.isEmpty &&
+        group.conditions.allSatisfy { condition in
+            condition.kind == "group" ? others.contains { $0.id == condition.groupId } :
+            !condition.values.isEmpty && condition.values.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+    }
+    var body: some View {
+        List {
+            Section {
+                TextField("Название", text: $group.title)
+                Picker("Совпадение", selection: $group.logic) { Text("Любое (ИЛИ)").tag("or"); Text("Все (И)").tag("and") }
+            }
+            Section("Условия") {
+                ForEach($group.conditions) { $condition in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("Тип", selection: $condition.kind) {
+                            ForEach([("domain_suffix","Домен и поддомены"),("domain","Точный домен"),("domain_keyword","Часть домена"),("domain_regex","Regex"),("ip_cidr","IP / CIDR"),("source_ip_cidr","IP источника"),("rule_set","Набор правил"),("port","Порт"),("port_range","Диапазон портов"),("protocol","Протокол"),("network","Сеть"),("group","Группа адресов")], id: \.0) { Text($0.1).tag($0.0) }
+                        }
+                        if condition.kind == "group" {
+                            Picker("Группа", selection: $condition.groupId) {
+                                Text("Выбрать").tag(nil as UUID?)
+                                ForEach(others) { Text($0.title).tag(Optional($0.id)) }
+                            }
+                        } else {
+                            TextField("Значения через запятую", text: Binding(
+                                get: { condition.values.joined(separator: ", ") },
+                                set: { condition.values = $0.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) } }
+                            )).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        }
+                        Toggle("НЕ", isOn: $condition.negated)
+                    }
+                }.onDelete { group.conditions.remove(atOffsets: $0) }.onMove { group.conditions.move(fromOffsets: $0, toOffset: $1) }
+                Button { group.conditions.append(CS2AddressCondition()) } label: { Label("Добавить условие", systemImage: "plus") }
+            }
+        }
+        .navigationTitle("Группа адресов")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) { Button("Готово") { onSave(group); dismiss() }.disabled(!valid) }
             ToolbarItem(placement: .bottomBar) { EditButton() }
         }
     }

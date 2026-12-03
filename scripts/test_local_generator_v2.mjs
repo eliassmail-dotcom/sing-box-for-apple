@@ -637,3 +637,13 @@ console.log('CS012_BASELINE_OK',foundationParity,'EXECUTABLE_HAPP_SUCCESSES',exe
   assert.deepEqual(JSON.parse(disabled.json),JSON.parse(run(raw,env,q).json));
   console.log("CS2_PRESET_LEGACY_EQUIVALENCE_OK");
 }
+
+{
+ const base=run(raw,env,{});const p=JSON.parse(base.json);const tags=p.dns.servers.slice(0,2).map(x=>x.tag);
+ const group={id:"named",title:"Example",logic:"and",conditions:[{kind:"domain_suffix",values:["example.test"]},{kind:"domain",values:["login.example.test"],negated:true}]};
+ const service={id:"logic",title:"Test",enabled:true,addressGroupId:"named",outbound:"direct",reject:false,dnsServers:tags};
+ const result=run(raw,env,{}, {addressGroups:[group],services:[service]});assert.equal(result.ok,true,result.error);
+ const cfg=JSON.parse(result.json);assert.ok(cfg.route.rules.some(x=>x.type==="logical"&&x.outbound==="direct"&&x.mode==="and"));
+ assert.ok(cfg.dns.rules.some(x=>x.tag==="dns-eval-dns-logic"&&x.type==="logical"));
+ console.log("CS2_ADDRESS_GROUP_OVERLAY_OK");
+}
