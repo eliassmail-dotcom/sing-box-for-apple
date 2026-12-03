@@ -180,11 +180,93 @@ struct CS2Template: Codable, Hashable, Identifiable {
         }
     }
 
+
+    // Three-way merge: the previously bound revision is the common ancestor.
+    // A local edit or deletion wins; conflicting remote edits are visible.
+    func rebased(onto original: CS01Store, previous: CS2Template) throws -> CS01Store {
+        try validate()
+        try previous.validate()
+        guard id == previous.id, revision >= previous.revision else {
+            throw NSError(domain: "ConfigStudio", code: 6, userInfo: [NSLocalizedDescriptionKey: "Нельзя обновить шаблон другой или более старой редакцией."])
+        }
+        if revision == previous.revision {
+            guard self == previous else { throw NSError(domain: "ConfigStudio", code: 7, userInfo: [NSLocalizedDescriptionKey: "Содержимое шаблона изменено без новой редакции."]) }
+            return original
+        }
+        var store = original
+        var conflicts: [String] = []
+        func merge<T: Identifiable & Equatable>(_ base: [T], _ local: [T], _ incoming: [T], _ section: String) throws -> [T] {
+            guard Set(base.map(\.id)).count == base.count, Set(local.map(\.id)).count == local.count, Set(incoming.map(\.id)).count == incoming.count else {
+                throw NSError(domain: "ConfigStudio", code: 8, userInfo: [NSLocalizedDescriptionKey: "Повторяющиеся ID: " + section])
+            }
+            let old = Dictionary(uniqueKeysWithValues: base.map { ($0.id, $0) })
+            let current = Dictionary(uniqueKeysWithValues: local.map { ($0.id, $0) })
+            let remote = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+            var resolved: [T.ID: T] = [:]
+            for key in Set(old.keys).union(current.keys).union(remote.keys) {
+                let a = old[key], b = current[key], c = remote[key]
+                if b == a { resolved[key] = c }
+                else {
+                    resolved[key] = b
+                    if c != a && c != b { conflicts.append(section + ": " + String(describing: key)) }
+                }
+            }
+            let baseIDs = base.map(\.id)
+            let localIDs = local.map(\.id)
+            let remoteIDs = incoming.map(\.id)
+            let localOrder = localIDs.filter { old[$0] != nil }
+            let priorOrder = baseIDs.filter { current[$0] != nil }
+            let remoteOrder = remoteIDs.filter { old[$0] != nil }
+            let priorRemoteOrder = baseIDs.filter { remote[$0] != nil }
+            let reordered = localOrder != priorOrder
+            if reordered && remoteOrder != priorRemoteOrder && localOrder != remoteOrder {
+                conflicts.append(section + ": порядок сохранён локальный")
+            }
+            let order = reordered ? localIDs + remoteIDs : remoteIDs + localIDs
+            var seen = Set<T.ID>()
+            return order.compactMap { key in seen.insert(key).inserted ? resolved[key] : nil }
+        }
+        func scalar<T: Equatable>(_ base: T, _ local: T, _ remote: T, _ name: String) -> T {
+            if local == base { return remote }
+            if remote != base && remote != local { conflicts.append(name) }
+            return local
+        }
+        store.services = try merge(previous.services, original.services ?? [], services, "Маршрутизация")
+        store.addressGroups = try merge(previous.addressGroups, original.addressGroups ?? [], addressGroups, "Группы адресов")
+        store.presetSelections = try merge(previous.presetSelections, original.presetSelections ?? [], presetSelections, "Политики")
+        let local = original.topology ?? CS2Topology()
+        store.topology = try CS2Topology(groups: merge(previous.topology.groups, local.groups, topology.groups, "Группы"), strategies: merge(previous.topology.strategies, local.strategies, topology.strategies, "Стратегии"), chains: merge(previous.topology.chains, local.chains, topology.chains, "Цепочки"))
+        let dns = original.resources ?? CS2Resources()
+        store.resources = try CS2Resources(dnsServers: merge(previous.resources.dnsServers, dns.dnsServers, resources.dnsServers, "DNS-серверы"), dnsSchemes: merge(previous.resources.dnsSchemes, dns.dnsSchemes, resources.dnsSchemes, "DNS-схемы"), ruleSets: merge(previous.resources.ruleSets, dns.ruleSets, resources.ruleSets, "Наборы правил"), defaultRoute: scalar(previous.resources.defaultRoute, dns.defaultRoute, resources.defaultRoute, "Маршрут по умолчанию"), defaultDnsSchemeId: scalar(previous.resources.defaultDnsSchemeId, dns.defaultDnsSchemeId, resources.defaultDnsSchemeId, "DNS по умолчанию"))
+        store.templateBinding = self
+        store.templateConflicts = conflicts.sorted()
+        return store
+    }
+
+    // No source credentials, raw nodes, or account identity enter an export.
+    // Refuse potentially credential-bearing URL parameters instead of
+    // silently editing a URL that might be essential for a rule-set.
+    func exportData() throws -> Data {
+        try validate()
+        let urls = resources.ruleSets.map(\.url) + topology.strategies.map(\.probeURL)
+        for raw in urls {
+            guard let url = URLComponents(string: raw), url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
+                throw NSError(domain: "ConfigStudio", code: 9, userInfo: [NSLocalizedDescriptionKey: "Экспорт остановлен: URL содержит параметры или учётные данные."])
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(self)
+    }
+
     // A template is independent of the subscription and does not contain its
     // credentials or manual occurrence policies. Explicit UUID references are
     // retained; unresolved references must fail validation, not be remapped.
     func merged(into original: CS01Store, replace: Bool) throws -> CS01Store {
         try validate()
+        if !replace, let previous = original.templateBinding, previous.id == id {
+            return try rebased(onto: original, previous: previous)
+        }
         var store = original
         func merge<T: Identifiable>(_ existing: [T], _ incoming: [T]) -> [T] {
             if replace { return incoming }
@@ -198,6 +280,8 @@ struct CS2Template: Codable, Hashable, Identifiable {
         store.topology = CS2Topology(groups: merge(old.groups, topology.groups), strategies: merge(old.strategies, topology.strategies), chains: merge(old.chains, topology.chains))
         let current = original.resources ?? CS2Resources()
         store.resources = CS2Resources(dnsServers: merge(current.dnsServers, resources.dnsServers), dnsSchemes: merge(current.dnsSchemes, resources.dnsSchemes), ruleSets: merge(current.ruleSets, resources.ruleSets), defaultRoute: replace ? resources.defaultRoute : current.defaultRoute ?? resources.defaultRoute, defaultDnsSchemeId: replace ? resources.defaultDnsSchemeId : current.defaultDnsSchemeId ?? resources.defaultDnsSchemeId)
+        store.templateBinding = self
+        store.templateConflicts = []
         return store
     }
 }
@@ -286,8 +370,43 @@ struct CS2RoutingImport {
     }
 }
 
+struct CS2RemoteTemplate: Codable, Identifiable, Hashable {
+    var id: UUID
+    var urls: [String]
+    var updatedAt: Date
+}
+
 struct CS2TemplateLibrary: Codable {
     var templates: [CS2Template] = []
+    var remoteSources: [CS2RemoteTemplate]? = nil
+
+    @MainActor static func fetchRemote(_ urls: [String], expected: UUID? = nil, minimumRevision: Int? = nil) async throws -> CS2Template {
+        guard !urls.isEmpty, urls.count <= 4 else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Укажите от 1 до 4 HTTPS URL.") }
+        for url in urls {
+            try Task.checkCancellation()
+            do {
+                let raw = try await LocalGeneratorEngine.fetchSubscription(from: url, headers: ["Accept": "application/json"])
+                let template = try JSONDecoder().decode(CS2Template.self, from: Data(raw.utf8))
+                try template.validate()
+                guard expected == nil || expected == template.id,
+                      minimumRevision == nil || template.revision >= (minimumRevision ?? 0) else { continue }
+                return template
+            } catch is CancellationError { throw CancellationError() }
+            catch { continue }
+        }
+        throw LocalGeneratorEngine.GeneratorError.invalidInput("Ни один URL не вернул совместимую редакцию шаблона. Текущая сохранённая редакция не изменена.")
+    }
+
+    mutating func attachRemote(_ template: CS2Template, urls: [String]) throws {
+        try template.validate()
+        if let old = templates.first(where: { $0.id == template.id }), old.revision == template.revision {
+            guard old == template else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Одинаковая редакция содержит разные данные.") }
+        } else { try upsert(template) }
+        var sources = remoteSources ?? []
+        sources.removeAll { $0.id == template.id }
+        sources.append(.init(id: template.id, urls: urls, updatedAt: Date()))
+        remoteSources = sources
+    }
     @MainActor static func load() throws -> Self {
         let url = try LocalGeneratorEngine.privateStorageURL("cs2-templates.json")
         guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
@@ -608,6 +727,8 @@ struct CS01Store: Codable {
     var presetSelections: [CS2PresetSelection]? = nil
     var addressGroups: [CS2AddressGroup]? = nil
     var resources: CS2Resources? = nil
+    var templateBinding: CS2Template? = nil
+    var templateConflicts: [String]? = nil
 
     static func snapshotDigest(_ raw: String) -> String {
         SHA256.hash(data:Data(raw.utf8)).map { String(format:"%02x",$0) }.joined()

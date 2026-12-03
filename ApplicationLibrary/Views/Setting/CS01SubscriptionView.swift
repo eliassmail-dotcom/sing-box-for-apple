@@ -2707,6 +2707,7 @@ private struct CS2TemplatesView: View {
     @State private var error: String?
     @State private var applying = false
     @State private var exportName = "config-studio-template"
+    @State private var remoteURLs = ""
     @State private var pendingImport: CS2RoutingImport?
     @State private var confirmingImport = false
     var body: some View {
@@ -2721,10 +2722,31 @@ private struct CS2TemplatesView: View {
                     } catch { self.error = error.localizedDescription }
                 }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !session.ready || session.busy)
             }
+            if let binding = session.store.templateBinding {
+                Section("Шаблон выбранной подписки") {
+                    Text(binding.title + " · редакция " + String(binding.revision))
+                    ForEach(session.store.templateConflicts ?? [], id: \.self) { Text("Локальное изменение: " + $0).font(.caption).foregroundStyle(.orange) }
+                    if let latest = library.templates.first(where: { $0.id == binding.id && $0.revision > binding.revision }) {
+                        Button("Обновить с сохранением правок") { chosen = latest; apply(false) }.disabled(session.busy)
+                    }
+                }
+            }
+            Section("Шаблон по HTTPS") {
+                TextEditor(text: $remoteURLs).frame(minHeight: 70)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Text("Основной и до трёх резервных URL, каждый на новой строке.").font(.caption).foregroundStyle(.secondary)
+                Button("Загрузить шаблон") {
+                    let urls = remoteURLs.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    refreshRemote(urls, existing: nil)
+                }.disabled(remoteURLs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
             Section("Библиотека") {
                 ForEach(library.templates) { template in
                     Menu {
                         Button("Применить…") { chosen = template; confirming = true }.disabled(!session.ready || session.busy)
+                        if let remote = library.remoteSources?.first(where: { $0.id == template.id }) {
+                            Button("Проверить обновление") { refreshRemote(remote.urls, existing: template) }
+                        }
                         Button("Сохранить новую редакцию из текущей") {
                             do {
                                 var updated = CS2Template(title: template.title, store: session.store)
@@ -2734,15 +2756,14 @@ private struct CS2TemplatesView: View {
                         }.disabled(!session.ready || session.busy)
                         Button("Экспорт JSON") {
                             do {
-                                let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                                document = CS2TemplateDocument(data: try encoder.encode(template))
+                                document = CS2TemplateDocument(data: try template.exportData())
                                 exportName = "config-studio-" + template.id.uuidString
                                 exporting = true
                             } catch { self.error = error.localizedDescription }
                         }
                         Button("Удалить", role: .destructive) {
                             do {
-                                var next = library; next.templates.removeAll { $0.id == template.id }
+                                var next = library; next.templates.removeAll { $0.id == template.id }; next.remoteSources?.removeAll { $0.id == template.id }
                                 try next.save(); library = next
                             } catch { self.error = error.localizedDescription }
                         }
@@ -2803,6 +2824,19 @@ private struct CS2TemplatesView: View {
         }
         .fileExporter(isPresented: $exporting, document: document, contentType: .json, defaultFilename: exportName) { result in
             if case .failure(let error) = result { self.error = error.localizedDescription }
+        }
+    }
+    private func refreshRemote(_ urls: [String], existing: CS2Template?) {
+        applying = true; error = nil
+        Task {
+            defer { applying = false }
+            do {
+                let template = try await CS2TemplateLibrary.fetchRemote(urls, expected: existing?.id, minimumRevision: existing?.revision)
+                var next = library
+                try next.attachRemote(template, urls: urls)
+                try next.save()
+                library = next; remoteURLs = ""
+            } catch { self.error = error.localizedDescription }
         }
     }
     private func apply(_ replace: Bool) {

@@ -489,7 +489,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
 
     /// This intentionally does not expose the URL or any response body to
     /// analytics, crash reports, console messages, or UIAlert errors.
-    private static func fetchSubscription(
+    static func fetchSubscription(
         from rawURL: String, headers: [String: String]
     ) async throws -> String {
         guard let url = URL(string: rawURL),
