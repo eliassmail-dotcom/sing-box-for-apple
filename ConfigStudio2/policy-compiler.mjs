@@ -11,7 +11,7 @@ export function buildDnsCascade(scope, id, servers, timeout = "3s") {
   for(let i=0;i<servers.length-1;i++){
     const tag="dns-eval-"+id+(i===0?"":"-reserve");
     result.push({...scope,action:"evaluate",server:servers[i],tag,timeout});
-    for(const rcode of ["NOERROR","NXDOMAIN"])result.push({...scope,match_response:tag,response_rcode:rcode,action:"respond"});
+    for(const rcode of ["NOERROR","NXDOMAIN"])result.push({...(scope.type==="logical"||scope.invert?{}:scope),match_response:tag,response_rcode:rcode,action:"respond"});
   }
   result.push({...scope,action:"route",server:servers[servers.length-1],timeout});
   return result;
@@ -119,9 +119,57 @@ export function compilePolicyRules(input) {
   return result;
 }
 
-export function compileServicePolicies(profile, services, anchors) {
+export function resolveAddressGroups(groups) {
+  const fail=code=>{throw new Error(code);};
+  if(groups===undefined||groups===null)return new Map();
+  if(!Array.isArray(groups)||groups.length>128)fail("CS2_ADDRESS_GROUP_SIZE");
+  const registry=new Map(), memo=new Map(), active=new Set();
+  for(const group of groups){
+    if(!group||typeof group.id!=="string"||!group.id.trim()||registry.has(group.id)||typeof group.title!=="string"||!group.title.trim()||!["and","or"].includes(group.logic)||!Array.isArray(group.conditions)||!group.conditions.length||group.conditions.length>64)fail("CS2_ADDRESS_GROUP_INVALID");
+    registry.set(group.id,group);
+  }
+  const routeFields=new Set(["domain","domain_suffix","domain_keyword","domain_regex","ip_cidr","source_ip_cidr","rule_set","port","port_range","protocol","network"]);
+  const dnsFields=new Set(["domain","domain_suffix","domain_keyword","domain_regex","rule_set"]);
+  function resolve(id){
+    if(active.has(id))fail("CS2_ADDRESS_GROUP_CYCLE");
+    if(memo.has(id))return memo.get(id);
+    const group=registry.get(id);if(!group)fail("CS2_ADDRESS_GROUP_MISSING");
+    active.add(id);
+    let dnsCompatible=true;
+    const rules=group.conditions.map(condition=>{
+      if(!condition||typeof (condition.negated??false)!=="boolean")fail("CS2_ADDRESS_CONDITION");
+      let scope;
+      if(condition.kind==="group"){
+        const child=resolve(condition.groupId);
+        dnsCompatible=dnsCompatible&&child.dnsCompatible;
+        scope=JSON.parse(JSON.stringify(child.scope));
+      }else{
+        const kind=condition.kind,values=condition.values;
+        if(!routeFields.has(kind)||!Array.isArray(values)||!values.length||values.length>256||values.some(x=>typeof x!=="string"||!x.trim()||x.length>1024))fail("CS2_ADDRESS_CONDITION");
+        dnsCompatible=dnsCompatible&&dnsFields.has(kind);
+        let normalized=values;
+        if(kind==="port"){
+          normalized=values.map(x=>Number(x));
+          if(normalized.some(x=>!Number.isInteger(x)||x<1||x>65535))fail("CS2_ADDRESS_PORT");
+        }
+        if(kind==="network"&&values.some(x=>!["tcp","udp","icmp"].includes(x)))fail("CS2_ADDRESS_NETWORK");
+        scope={[kind]:normalized};
+      }
+      if(condition.negated)scope.invert=!scope.invert;
+      return scope;
+    });
+    const scope=rules.length===1?rules[0]:{type:"logical",mode:group.logic,rules};
+    const result={scope,dnsCompatible};
+    active.delete(id);memo.set(id,result);return result;
+  }
+  for(const id of registry.keys())resolve(id);
+  return memo;
+}
+
+export function compileServicePolicies(profile, services, anchors, addressGroups) {
   const fail = code => {throw new Error(code);};
   if (!Array.isArray(services) || services.length>128) fail("POLICY_SERVICES_INVALID");
+  const addressRegistry=resolveAddressGroups(addressGroups);
   if (!services.length) return profile;
   const baseRuleIds={}, lockedPrefix={};
   for(const layer of ["route","dns"]){
@@ -138,12 +186,20 @@ export function compileServicePolicies(profile, services, anchors) {
     if(!Array.isArray(service.dnsServers)||service.dnsServers.length>3)fail("POLICY_DNS_MISSING");
     const policy={id:service.id,enabled:service.enabled,rules:[]};
     if(!service.enabled)return policy;
-    if(!knownKinds.has(service.conditionKind)||!Array.isArray(service.values)||!service.values.length||service.values.length>256||
-      service.values.some(x=>typeof x!=="string"||!x.trim()||x.length>1024))fail("POLICY_CONDITION_INVALID");
-    const scope={[service.conditionKind]:service.values};
+    let scope, dnsCompatible;
+    if(service.addressGroupId){
+      const group=addressRegistry.get(service.addressGroupId);
+      if(!group)fail("CS2_ADDRESS_GROUP_MISSING");
+      scope=JSON.parse(JSON.stringify(group.scope));dnsCompatible=group.dnsCompatible;
+    }else{
+      if(!knownKinds.has(service.conditionKind)||!Array.isArray(service.values)||!service.values.length||service.values.length>256||
+        service.values.some(x=>typeof x!=="string"||!x.trim()||x.length>1024))fail("POLICY_CONDITION_INVALID");
+      scope={[service.conditionKind]:service.values};dnsCompatible=dnsKinds.has(service.conditionKind);
+    }
     if(service.mode){
       if(!["Rule","G-Smart","G-Direct","G-Proxy","G-Gemini"].includes(service.mode))fail("POLICY_MODE_INVALID");
-      scope.clash_mode=service.mode;
+      if(scope.type==="logical"||scope.invert)scope={type:"logical",mode:"and",rules:[scope,{clash_mode:service.mode}]};
+      else scope.clash_mode=service.mode;
     }
     if(service.reject&&service.outbound)fail("POLICY_ACTION_TARGET");
     if(service.outbound||service.reject){
@@ -151,7 +207,7 @@ export function compileServicePolicies(profile, services, anchors) {
         rule:{...scope,action:service.reject?"reject":"route",...(service.reject?{}:{outbound:service.outbound})}});
     }
     if(service.dnsServers.length){
-      if(!dnsKinds.has(service.conditionKind))fail("POLICY_DNS_SCOPE");
+      if(!dnsCompatible)fail("POLICY_DNS_SCOPE");
       if(service.dnsServers.length===1)policy.rules.push({id:"dns-"+service.id,layer:"dns",before:baseRuleIds.dns[anchors.dns],
         rule:{...scope,action:"route",server:service.dnsServers[0]}});
       else policy.rules.push({id:"dns-"+service.id,kind:"dnsCascade",layer:"dns",before:baseRuleIds.dns[anchors.dns],scope,servers:service.dnsServers});

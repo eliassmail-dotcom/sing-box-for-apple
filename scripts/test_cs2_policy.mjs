@@ -1,5 +1,5 @@
 import test from "node:test";
-import {compilePolicyRules,buildDnsCascade,compileServicePolicies,compilePresetRules,resolvePresetOptions} from "../ConfigStudio2/policy-compiler.mjs";
+import {compilePolicyRules,buildDnsCascade,compileServicePolicies,compilePresetRules,resolvePresetOptions,resolveAddressGroups} from "../ConfigStudio2/policy-compiler.mjs";
 const fixture=()=>({version:1,profile:{outbounds:[{tag:"direct"},{tag:"main"},{tag:"special"}],endpoints:[{tag:"corp"}],route:{rules:[{action:"hijack-dns",port:53},{action:"route",outbound:"corp",domain_suffix:["corp.test"]},{action:"route",outbound:"main",rule_set:["proxy"]}],rule_set:[{tag:"proxy"}],final:"main"},dns:{servers:[{tag:"primary"},{tag:"special-dns"}],rules:[{action:"route",server:"primary"}],final:"primary"}},baseRuleIds:{route:["system","corporate","general"],dns:["dns-default"]},lockedPrefix:{route:2,dns:0},policies:[]});
 const policy=()=>({id:"policy-1",rules:[{id:"route-1",layer:"route",before:"general",rule:{domain_suffix:["example.test"],action:"route",outbound:"special"}},{id:"dns-1",layer:"dns",before:"dns-default",rule:{domain_suffix:["example.test"],action:"route",server:"special-dns"}}]});
 function expectError(fn, code){try{fn();}catch(e){if(String(e.message).startsWith(code+":"))return;throw e;}throw Error("expected "+code);}
@@ -95,4 +95,27 @@ test("preset selection migrates legacy options without changing unrelated integr
  assert.deepEqual(resolvePresetOptions(q,[{id:"google-gemini",enabled:true,dnsEnabled:true}]),{...q,gmode:true,geminiDns:true});
  assert.deepEqual(resolvePresetOptions({...q,gmode:true,geminiDns:true},[{id:"google-gemini",enabled:false}]),q);
  assert.throws(()=>resolvePresetOptions(q,[{id:"unknown",enabled:true}]),/CS2_PRESET_SELECTION/);
+});
+
+const addressGroup=(id,conditions,logic="or")=>({id,title:id,logic,conditions});
+test("named address group supports nested AND/OR and negation",()=>{
+ const groups=[addressGroup("one",[{kind:"domain_suffix",values:["example.test"]}]),addressGroup("two",[{kind:"group",groupId:"one"},{kind:"domain",values:["login.example.test"],negated:true}],"and")];
+ const g=resolveAddressGroups(groups).get("two");
+ assert.deepEqual(g.scope,{type:"logical",mode:"and",rules:[{domain_suffix:["example.test"]},{domain:["login.example.test"],invert:true}]});
+ assert.equal(g.dnsCompatible,true);
+});
+test("route-only address group is rejected for DNS policy",()=>{
+ const groups=[addressGroup("ip",[{kind:"ip_cidr",values:["192.0.2.1/32"]}])];
+ const i=fixture();assert.throws(()=>compileServicePolicies(i.profile,[{...service(),addressGroupId:"ip"}],{route:2,dns:0},groups),/POLICY_DNS_SCOPE/);
+});
+test("named groups cannot reference themselves or missing groups",()=>{
+ assert.throws(()=>resolveAddressGroups([addressGroup("x",[{kind:"group",groupId:"x"}])]),/CS2_ADDRESS_GROUP_CYCLE/);
+ assert.throws(()=>resolveAddressGroups([addressGroup("x",[{kind:"group",groupId:"missing"}])]),/CS2_ADDRESS_GROUP_MISSING/);
+});
+test("logical DNS cascade only responds to its evaluated tagged answer",()=>{
+ const groups=[addressGroup("named",[{kind:"domain_suffix",values:["example.test"]},{kind:"domain",values:["login.example.test"],negated:true}],"and")];
+ const i=fixture(),out=compileServicePolicies(i.profile,[{...service(),addressGroupId:"named",mode:"G-Gemini"}],{route:2,dns:0},groups);
+ assert.equal(out.route.rules[2].type,"logical");assert.equal(out.dns.rules[0].type,"logical");
+ assert.deepEqual(out.dns.rules[1],{match_response:"dns-eval-dns-youtube",response_rcode:"NOERROR",action:"respond"});
+ assert.equal(out.dns.rules[3].type,"logical");
 });
