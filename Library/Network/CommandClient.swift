@@ -146,7 +146,7 @@ public class CommandClient: ObservableObject {
 
     public init(_ connectionTypes: [ConnectionType], logMaxLines: Int = 3000, localOnly: Bool = false) {
         self.connectionTypes = connectionTypes
-        self.logMaxLines = logMaxLines
+        self.logMaxLines = min(3000, max(1, logMaxLines))
         self.localOnly = localOnly
         clashModeList = []
         clashMode = ""
@@ -489,10 +489,20 @@ public class CommandClient: ObservableObject {
 
             // Collect new logs
             var newLogs: [LogEntry] = []
+            // The core iterator is a foreign-code boundary. A malformed or
+            // interrupted iterator must not crash the app. Bound the retained
+            // backlog before enqueueing UI work, even if a core sends a huge batch.
+            let cap = max(1, commandClient.logMaxLines)
             while messageList.hasNext() {
-                let logEntry = messageList.next()!
-                newLogs.append(LogEntry(level: Int(logEntry.level), message: logEntry.message))
+                guard let logEntry = messageList.next() else { break }
+                let message = logEntry.message
+                let bounded = String(decoding: message.utf8.prefix(4096), as: UTF8.self)
+                newLogs.append(LogEntry(level: Int(logEntry.level), message: bounded))
+                if newLogs.count >= cap * 2 {
+                    newLogs.removeFirst(newLogs.count - cap)
+                }
             }
+            if newLogs.count > cap { newLogs.removeFirst(newLogs.count - cap) }
 
             DispatchQueue.main.async { [self] in
                 guard isActiveConnection() else { return }
@@ -501,6 +511,9 @@ public class CommandClient: ObservableObject {
                 }
                 guard !newLogs.isEmpty else { return }
                 commandClient.pendingLogs.append(contentsOf: newLogs)
+                if commandClient.pendingLogs.count > cap {
+                    commandClient.pendingLogs.removeFirst(commandClient.pendingLogs.count - cap)
+                }
                 if commandClient.logBatchTimer == nil {
                     if commandClient.logBuffer.entries.isEmpty {
                         // First batch after connect: paint the backlog immediately

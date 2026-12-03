@@ -17,6 +17,8 @@ public struct DiagnosticsExportButton: View {
 
     @State private var shareItem: ShareItem?
     @State private var failureText: String?
+    @State private var dnsCacheStatus: String?
+    @State private var clearingDNSCache = false
     @AppStorage(VPNColdStartDiagnostics.disableRecoveryKey) private var disableRecovery = false
 
     public init() {}
@@ -44,6 +46,25 @@ public struct DiagnosticsExportButton: View {
                 ShareSheet(url: item.url)
             }
         #endif
+        Button {
+            clearingDNSCache = true
+            Task {
+                let succeeded = await Task.detached {
+                    do {
+                        try CommandTarget.standaloneClient().clearDNSCache()
+                        return true
+                    } catch { return false }
+                }.value
+                dnsCacheStatus = succeeded ? "DNS-кэш очищен" : "Не удалось очистить DNS-кэш. Проверьте подключение VPN."
+                clearingDNSCache = false
+            }
+        } label: {
+            Label("Очистить DNS-кэш", systemImage: "arrow.clockwise")
+        }
+        .disabled(clearingDNSCache)
+        if let dnsCacheStatus {
+            Text(dnsCacheStatus).font(.footnote).foregroundStyle(.secondary)
+        }
         #if os(iOS)
         Toggle(isOn: $disableRecovery) {
             VStack(alignment: .leading, spacing: 3) {

@@ -4,9 +4,7 @@ import Network
 import NetworkExtension
 import os
 import UserNotifications
-#if os(iOS)
-    import Darwin
-#endif
+import Darwin
 #if os(macOS)
     import CoreWLAN
 #endif
@@ -47,8 +45,8 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         let systemProxyEnabled = prefs.systemProxyEnabled
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        settings.mtu = NSNumber(value: options.getMTU())
         if options.getAutoRoute() {
-            settings.mtu = NSNumber(value: options.getMTU())
 
             var dnsSettings: NEDNSSettings?
             if options.getDNSMode()!.value != LibboxDNSModeDisabled {
@@ -175,6 +173,32 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
                 dnsSettings?.matchDomainsNoSearch = true
             }
             settings.dnsSettings = dnsSettings
+        } else {
+            // SagerNet f2c23a80: interface addresses and MTU are independent of
+            // automatic routing. Install connected networks only, no default route
+            // or automatic DNS, while retaining the existing reuse signature.
+            var addresses: [String] = []
+            var masks: [String] = []
+            let v4 = options.getInet4Address()!
+            while v4.hasNext(), let prefix = v4.next() {
+                addresses.append(prefix.address())
+                masks.append(prefix.mask())
+            }
+            if !addresses.isEmpty {
+                let ipv4 = NEIPv4Settings(addresses: addresses, subnetMasks: masks)
+                ipv4.includedRoutes = Self.connectedIPv4Routes(addresses: addresses, masks: masks)
+                settings.ipv4Settings = ipv4
+            }
+            var v6Addresses: [String] = []
+            var v6Prefixes: [NSNumber] = []
+            let v6 = options.getInet6Address()!
+            while v6.hasNext(), let prefix = v6.next() {
+                v6Addresses.append(prefix.address())
+                v6Prefixes.append(NSNumber(value: prefix.prefix()))
+            }
+            if !v6Addresses.isEmpty {
+                settings.ipv6Settings = NEIPv6Settings(addresses: v6Addresses, networkPrefixLengths: v6Prefixes)
+            }
         }
 
         if options.isHTTPProxyEnabled() {
@@ -253,6 +277,26 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
             throw NSError(domain: "ExtensionPlatformInterface", code: 0, userInfo: [NSLocalizedDescriptionKey: String(localized: "Missing file descriptor")])
         }
         ret0_.pointee = tunFdFromLoop
+    }
+
+    // Internal for native regression tests; never synthesize a default route.
+    static func connectedIPv4Routes(addresses: [String], masks: [String]) -> [NEIPv4Route] {
+        zip(addresses, masks).compactMap { address, mask in
+            var ip = in_addr()
+            var subnet = in_addr()
+            guard inet_pton(AF_INET, address, &ip) == 1,
+                  inet_pton(AF_INET, mask, &subnet) == 1,
+                  subnet.s_addr != 0, subnet.s_addr != UInt32.max else { return nil }
+            let hostMask = UInt32(bigEndian: subnet.s_addr)
+            let inverse = ~hostMask
+            guard inverse & (inverse &+ 1) == 0 else { return nil }
+            var network = in_addr(s_addr: ip.s_addr & subnet.s_addr)
+            return withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(INET_ADDRSTRLEN)) { buffer in
+                guard let base = buffer.baseAddress,
+                      inet_ntop(AF_INET, &network, base, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+                return NEIPv4Route(destinationAddress: String(cString: base), subnetMask: mask)
+            }
+        }
     }
 
     public func usePlatformAutoDetectControl() -> Bool {
