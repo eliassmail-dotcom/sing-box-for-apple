@@ -183,6 +183,58 @@ final class CS01Session: ObservableObject {
             message = error.localizedDescription
         }
     }
+    // CS2 policy edits are staged and validated as a complete graph before
+    // any durable write. They never mutate the running tunnel by themselves.
+    func servicePolicyTargets() async throws -> (outbounds: [String], dns: [String]) {
+        guard ready, !busy else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог занят или ещё не загружен.") }
+        busy = true
+        defer { busy = false }
+        var policy = store.policy
+        policy.services = nil
+        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
+        guard let json = result.json, let data = json.data(using: .utf8),
+              let graph = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
+        }
+        func tags(_ items: Any?) -> [String] {
+            (items as? [[String: Any]] ?? []).compactMap { $0["tag"] as? String }
+        }
+        let targets = tags(graph["outbounds"]) + tags(graph["endpoints"])
+        return (Array(Set(targets)).sorted(), Array(Set(tags((graph["dns"] as? [String: Any])?["servers"]))).sorted())
+    }
+
+    func saveServicePolicies(_ policies: [CS2ServicePolicy], source: UUID) async throws {
+        guard ready, !busy, source == sourceID else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник изменился или каталог занят.") }
+        busy = true
+        defer { busy = false }
+        guard policies.count <= 128, policies.allSatisfy({ !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Укажите название каждой политики.")
+        }
+        var next = store
+        next.services = policies.isEmpty ? nil : policies
+        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: next.policy)
+        guard let json = result.json, let graph = result.catalog else {
+            throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
+        }
+        guard try await LocalGeneratorEngine.validateGraph(json, query: query) == true else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Для сохранения необходима проверка конфигурации ядром iOS.")
+        }
+        try Task.checkCancellation()
+        let signature = try CS01GraphEvidence.signature(raw: raw, env: env, query: query, policy: next.policy)
+        next.updatePassports(graph)
+        try next.save(key)
+        store = next
+        rows = graph
+        profiles = result.profiles ?? profiles
+        coreValidated = true
+        graphDate = Date()
+        generationError = nil
+        message = nil
+        // Evidence is a reconstructible cache, not the transaction's authority.
+        try? CS01GraphEvidence(signature: signature, generatedAt: Date(), coreValidated: true, rows: graph).save(sourceID: source)
+        applicationInputRevision += 1
+    }
+
     func setName(_ name: String) {
         guard !key.isEmpty, !busy else { return }
         var candidate = store
@@ -342,6 +394,17 @@ struct CS01WorkspaceView: View {
                     }
                     if openingSource { ProgressView("Открываем подписку…") }
                     if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
+                }
+                Section("Конфигурация") {
+                    NavigationLink {
+                        CS2ServicePoliciesView(session: session)
+                    } label: {
+                        HStack {
+                            Label("Маршрутизация", systemImage: "arrow.triangle.branch")
+                            Spacer()
+                            Text("\(session.store.services?.count ?? 0)").foregroundStyle(.secondary)
+                        }
+                    }.disabled(!session.ready || session.busy || openingSource)
                 }
                 Section("Генератор") {
                     NavigationLink { LocalGeneratorView(page: .settings) } label: { Label("Параметры генератора", systemImage: "slider.horizontal.3") }
@@ -1570,6 +1633,190 @@ private struct CS01ArchiveView: View {
             }.foregroundStyle(.secondary)
             }
         }.navigationTitle("Архив").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// User policies use the same persisted UUID and generator path as refresh.
+// This screen edits a draft, validates on save and offers a non-mutating cancel.
+@MainActor
+private struct CS2ServicePoliciesView: View {
+    @ObservedObject var session: CS01Session
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: [CS2ServicePolicy] = []
+    @State private var source: UUID?
+    @State private var editing: CS2ServicePolicy?
+    @State private var outbounds: [String] = []
+    @State private var dns: [String] = []
+    @State private var loading = true
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        List {
+            Section {
+                ForEach($draft) { $policy in
+                    HStack(spacing: 8) {
+                        Button {
+                            editing = policy
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(policy.title).foregroundStyle(.primary)
+                                Text(policy.reject ? "Блокировать" : policy.outbound ?? (policy.dnsServers.isEmpty ? "Без назначения" : "Только DNS"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.plain)
+                        Toggle("Включено", isOn: $policy.enabled).labelsHidden()
+                    }
+                }.onDelete { draft.remove(atOffsets: $0) }
+                 .onMove { draft.move(fromOffsets: $0, toOffset: $1) }
+                Button {
+                    editing = CS2ServicePolicy()
+                } label: { Label("Добавить политику", systemImage: "plus") }
+                    .disabled(loading || saving)
+            } header: { Text("Пользовательские правила") }
+            if loading { ProgressView() }
+            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+        }
+        .navigationTitle("Маршрутизация")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button("Отменить") { dismiss() }.disabled(saving)
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Сохранить") {
+                    guard let source else { return }
+                    let snapshot = draft
+                    saving = true
+                    Task {
+                        defer { saving = false }
+                        do { try await session.saveServicePolicies(snapshot, source: source); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }.disabled(loading || saving || session.busy || source == nil)
+            }
+            ToolbarItem(placement: .bottomBar) { EditButton().disabled(saving || loading) }
+        }
+        .navigationBarBackButtonHidden(saving)
+        .disabled(saving)
+        .task {
+            guard source == nil else { return }
+            source = session.sourceID
+            draft = session.store.services ?? []
+            defer { loading = false }
+            do {
+                let targets = try await session.servicePolicyTargets()
+                outbounds = targets.outbounds
+                dns = targets.dns
+            } catch { self.error = error.localizedDescription }
+        }
+        .sheet(item: $editing) { policy in
+            NavigationView {
+                CS2ServicePolicyEditor(policy: policy, outbounds: outbounds, dns: dns) { updated in
+                    if let index = draft.firstIndex(where: { $0.id == updated.id }) { draft[index] = updated }
+                    else { draft.append(updated) }
+                }
+            }.navigationViewStyle(.stack)
+        }
+    }
+}
+
+@MainActor
+private struct CS2ServicePolicyEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var policy: CS2ServicePolicy
+    @State private var values: String
+    @State private var routeAction: String
+    let outbounds: [String]
+    let dns: [String]
+    let onSave: (CS2ServicePolicy) -> Void
+
+    init(policy: CS2ServicePolicy, outbounds: [String], dns: [String], onSave: @escaping (CS2ServicePolicy) -> Void) {
+        _policy = State(initialValue: policy)
+        _values = State(initialValue: policy.values.joined(separator: "\n"))
+        _routeAction = State(initialValue: policy.reject ? "reject" : policy.outbound == nil ? "none" : "route")
+        self.outbounds = outbounds
+        self.dns = dns
+        self.onSave = onSave
+    }
+    private var parsedValues: [String] {
+        values.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+    private var valid: Bool {
+        !policy.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !parsedValues.isEmpty && parsedValues.count <= 256 &&
+        (routeAction != "route" || (policy.outbound.map { outbounds.contains($0) } ?? false)) &&
+        (routeAction != "none" || !policy.dnsServers.isEmpty) &&
+        (policy.conditionKind != "ip_cidr" || policy.dnsServers.isEmpty) &&
+        policy.dnsServers.allSatisfy { dns.contains($0) } &&
+        Set(policy.dnsServers).count == policy.dnsServers.count
+    }
+    var body: some View {
+        Form {
+            Section {
+                TextField("Название", text: $policy.title)
+                Toggle("Включено", isOn: $policy.enabled)
+            }
+            Section("Условия") {
+                Picker("Тип", selection: $policy.conditionKind) {
+                    Text("Домен и поддомены").tag("domain_suffix")
+                    Text("Точный домен").tag("domain")
+                    Text("Часть домена").tag("domain_keyword")
+                    Text("Регулярное выражение").tag("domain_regex")
+                    Text("IP / CIDR").tag("ip_cidr")
+                    Text("Набор правил").tag("rule_set")
+                }
+                TextEditor(text: $values).frame(minHeight: 80)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                Picker("Режим", selection: $policy.mode) {
+                    Text("Все обычные режимы").tag(nil as String?)
+                    ForEach(["Rule", "G-Smart", "G-Gemini"], id: \.self) { mode in Text(mode).tag(Optional(mode)) }
+                }
+            }
+            Section("Маршрут") {
+                Picker("Действие", selection: $routeAction) {
+                    Text("Не менять").tag("none")
+                    Text("Направить").tag("route")
+                    Text("Блокировать").tag("reject")
+                }
+                if routeAction == "route" {
+                    Picker("Назначение", selection: $policy.outbound) {
+                        Text("Выбрать").tag(nil as String?)
+                        if let target = policy.outbound, !outbounds.contains(target) { Text("Недоступно: " + target).tag(Optional(target)) }
+                        ForEach(outbounds, id: \.self) { Text($0).tag(Optional($0)) }
+                    }
+                }
+            }
+            Section("DNS") {
+                ForEach(policy.dnsServers.indices, id: \.self) { index in
+                    Picker(index == 0 ? "Основной" : "Резервный \(index)", selection: $policy.dnsServers[index]) {
+                        if !dns.contains(policy.dnsServers[index]) { Text("Недоступно: " + policy.dnsServers[index]).tag(policy.dnsServers[index]) }
+                        ForEach(dns, id: \.self) { Text($0).tag($0) }
+                    }
+                }.onDelete { policy.dnsServers.remove(atOffsets: $0) }
+                if policy.dnsServers.count < 3, let next = dns.first(where: { !policy.dnsServers.contains($0) }) {
+                    Button { policy.dnsServers.append(next) } label: { Label("Добавить DNS", systemImage: "plus") }
+                }
+                if !policy.dnsServers.isEmpty {
+                    Button("Не менять DNS") { policy.dnsServers = [] }
+                }
+            }
+        }
+        .navigationTitle("Политика")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Готово") {
+                    policy.values = parsedValues
+                    policy.title = policy.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    policy.reject = routeAction == "reject"
+                    if routeAction != "route" { policy.outbound = nil }
+                    onSave(policy)
+                    dismiss()
+                }.disabled(!valid)
+            }
+        }
     }
 }
 #endif

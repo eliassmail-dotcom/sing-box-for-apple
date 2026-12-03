@@ -319,6 +319,28 @@ final class CS012FoundationTests: XCTestCase {
         ] { XCTAssertNil(CS01GraphEvidence.load(sourceID:source,signature:other)) }
     }
 
+    func testCS2ServicePolicyPersistenceAndGraph() async throws {
+        let raw = try fixture()
+        let engine = LocalGeneratorEngine()
+        let base = try await engine.execute(variables: env, subscription: raw, query: query)
+        let baseJSON = try XCTUnwrap(base.json)
+        var store = CS01Store()
+        let legacy = try JSONEncoder().encode(store)
+        XCTAssertNil(try JSONDecoder().decode(CS01Store.self, from: legacy).services)
+        let service = CS2ServicePolicy(title: "Test", values: ["example.test"], outbound: "direct")
+        store.services = [service]
+        let restored = try JSONDecoder().decode(CS01Store.self, from: JSONEncoder().encode(store))
+        XCTAssertEqual(restored.services, [service])
+        XCTAssertEqual(restored.policy.services, [service])
+        XCTAssertNotEqual(restored.policySignature, CS01Store().policySignature)
+        let generated = try await engine.execute(variables: env, subscription: raw, query: query, policy: restored.policy)
+        let json = try XCTUnwrap(generated.json)
+        XCTAssertNotEqual(json, baseJSON)
+        XCTAssertTrue(json.contains("example.test"))
+        let validated = try await LocalGeneratorEngine.validateGraph(json, query: query)
+        XCTAssertEqual(validated, true)
+    }
+
     #if DEBUG
     func testCS012WorkspaceOccurrencePolicy() async throws {
         let raw = try fixture()
