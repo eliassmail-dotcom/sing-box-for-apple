@@ -256,6 +256,31 @@ final class CS01Session: ObservableObject {
         try await commitConfiguration(next, source: source)
     }
 
+    func resourceTargets() async throws -> (outbounds: [String], dns: [String]) {
+        guard ready, !busy else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог занят или ещё не загружен.") }
+        busy = true
+        defer { busy = false }
+        var policy = store.policy
+        policy.services = nil; policy.topology = nil; policy.identityRefs = nil
+        policy.resources = nil; policy.addressGroups = nil
+        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
+        guard let json = result.json, let data = json.data(using: .utf8),
+              let graph = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
+        }
+        let targets = ((graph["outbounds"] as? [[String: Any]] ?? []) + (graph["endpoints"] as? [[String: Any]] ?? [])).compactMap { $0["tag"] as? String }
+        let dns = ((graph["dns"] as? [String: Any])?["servers"] as? [[String: Any]] ?? []).compactMap { $0["tag"] as? String }
+        let topology = store.topology ?? CS2Topology()
+        let custom = topology.strategies.map { "cs2-strategy-" + $0.id.uuidString } + topology.chains.map { "cs2-chain-" + $0.id.uuidString }
+        return (Array(Set(targets + custom)).sorted(), Array(Set(dns)).sorted())
+    }
+
+    func saveResources(_ resources: CS2Resources, source: UUID) async throws {
+        var next = store
+        next.resources = resources.isEmpty ? nil : resources
+        try await commitConfiguration(next, source: source)
+    }
+
     func saveAddressGroups(_ groups: [CS2AddressGroup], source: UUID) async throws {
         var next = store
         next.addressGroups = groups.isEmpty ? nil : groups
@@ -462,6 +487,14 @@ struct CS01WorkspaceView: View {
                             }
                         }.disabled(!session.ready || session.busy || openingSource)
                     }
+                }
+                Section {
+                    NavigationLink { CS2ResourcesView(session: session, page: .dns) } label: { Label("DNS", systemImage: "network") }
+                        .disabled(!session.ready || session.busy || openingSource)
+                    NavigationLink { CS2ResourcesView(session: session, page: .rules) } label: { Label("Наборы правил", systemImage: "list.bullet") }
+                        .disabled(!session.ready || session.busy || openingSource)
+                    NavigationLink { CS2ResourcesView(session: session, page: .defaults) } label: { Label("По умолчанию", systemImage: "arrow.turn.down.right") }
+                        .disabled(!session.ready || session.busy || openingSource)
                 }
                 Section("Генератор") {
                     NavigationLink { LocalGeneratorView(page: .settings) } label: { Label("Параметры генератора", systemImage: "slider.horizontal.3") }
@@ -1787,7 +1820,7 @@ private struct CS2ServicePoliciesView: View {
         }
         .sheet(item: $editing) { policy in
             NavigationView {
-                CS2ServicePolicyEditor(policy: policy, outbounds: outbounds, dns: dns, addressGroups: session.store.addressGroups ?? [], topology: session.store.topology ?? CS2Topology()) { updated in
+                CS2ServicePolicyEditor(policy: policy, outbounds: outbounds, dns: dns, addressGroups: session.store.addressGroups ?? [], topology: session.store.topology ?? CS2Topology(), resources: session.store.resources ?? CS2Resources()) { updated in
                     if let index = draft.firstIndex(where: { $0.id == updated.id }) { draft[index] = updated }
                     else { draft.append(updated) }
                 }
@@ -1806,9 +1839,10 @@ private struct CS2ServicePolicyEditor: View {
     let dns: [String]
     let addressGroups: [CS2AddressGroup]
     let topology: CS2Topology
+    let resources: CS2Resources
     let onSave: (CS2ServicePolicy) -> Void
 
-    init(policy: CS2ServicePolicy, outbounds: [String], dns: [String], addressGroups: [CS2AddressGroup], topology: CS2Topology, onSave: @escaping (CS2ServicePolicy) -> Void) {
+    init(policy: CS2ServicePolicy, outbounds: [String], dns: [String], addressGroups: [CS2AddressGroup], topology: CS2Topology, resources: CS2Resources, onSave: @escaping (CS2ServicePolicy) -> Void) {
         _policy = State(initialValue: policy)
         _values = State(initialValue: policy.values.joined(separator: "\n"))
         _routeAction = State(initialValue: policy.reject ? "reject" : policy.outbound == nil ? "none" : "route")
@@ -1816,6 +1850,7 @@ private struct CS2ServicePolicyEditor: View {
         self.dns = dns
         self.addressGroups = addressGroups
         self.topology = topology
+        self.resources = resources
         self.onSave = onSave
     }
     private var parsedValues: [String] {
@@ -1825,10 +1860,9 @@ private struct CS2ServicePolicyEditor: View {
         !policy.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         (policy.addressGroupId.map { id in addressGroups.contains { $0.id == id } } ?? (!parsedValues.isEmpty && parsedValues.count <= 256)) &&
         (routeAction != "route" || (policy.outbound.map { outbounds.contains($0) } ?? false)) &&
-        (routeAction != "none" || !policy.dnsServers.isEmpty) &&
-        (policy.addressGroupId != nil || policy.conditionKind != "ip_cidr" || policy.dnsServers.isEmpty) &&
-        policy.dnsServers.allSatisfy { dns.contains($0) } &&
-        Set(policy.dnsServers).count == policy.dnsServers.count
+        (routeAction != "none" || !policy.dnsServers.isEmpty || policy.dnsSchemeId != nil) &&
+        (policy.addressGroupId != nil || policy.conditionKind != "ip_cidr" || (policy.dnsServers.isEmpty && policy.dnsSchemeId == nil)) &&
+        (policy.dnsSchemeId.map { id in resources.dnsSchemes.contains { $0.id == id } } ?? (policy.dnsServers.allSatisfy { dns.contains($0) } && Set(policy.dnsServers).count == policy.dnsServers.count))
     }
     private func targetTitle(_ tag: String) -> String {
         if let item = topology.strategies.first(where: { "cs2-strategy-" + $0.id.uuidString == tag }) { return item.title }
@@ -1879,10 +1913,16 @@ private struct CS2ServicePolicyEditor: View {
                 }
             }
             Section("DNS") {
+                Picker("Схема", selection: $policy.dnsSchemeId) {
+                    Text("Свои серверы").tag(nil as UUID?)
+                    ForEach(resources.dnsSchemes) { Text($0.title).tag(Optional($0.id)) }
+                    if let id = policy.dnsSchemeId, !resources.dnsSchemes.contains(where: { $0.id == id }) { Text("Схема недоступна").tag(Optional(id)) }
+                }
+                if policy.dnsSchemeId == nil {
                 ForEach(policy.dnsServers.indices, id: \.self) { index in
                     Picker(index == 0 ? "Основной" : "Резервный \(index)", selection: $policy.dnsServers[index]) {
                         if !dns.contains(policy.dnsServers[index]) { Text("Недоступно: " + policy.dnsServers[index]).tag(policy.dnsServers[index]) }
-                        ForEach(dns, id: \.self) { Text($0).tag($0) }
+                        ForEach(dns, id: \.self) { tag in Text(resources.dnsServers.first(where: { $0.tag == tag })?.title ?? tag).tag(tag) }
                     }
                 }.onDelete { policy.dnsServers.remove(atOffsets: $0) }
                 if policy.dnsServers.count < 3, let next = dns.first(where: { !policy.dnsServers.contains($0) }) {
@@ -1890,6 +1930,7 @@ private struct CS2ServicePolicyEditor: View {
                 }
                 if !policy.dnsServers.isEmpty {
                     Button("Не менять DNS") { policy.dnsServers = [] }
+                }
                 }
             }
         }
@@ -2360,6 +2401,269 @@ private struct CS2AddressGroupEditor: View {
             ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) { Button("Готово") { onSave(group); dismiss() }.disabled(!valid) }
             ToolbarItem(placement: .bottomBar) { EditButton() }
+        }
+    }
+}
+
+private enum CS2ResourcePage {
+    case dns, rules, defaults
+    var title: String {
+        switch self { case .dns: "DNS"; case .rules: "Наборы правил"; case .defaults: "По умолчанию" }
+    }
+}
+private enum CS2ResourceEdit: Identifiable {
+    case server(CS2DNSServer), scheme(CS2DNSScheme), ruleSet(CS2RuleSet)
+    var id: UUID { switch self { case .server(let x): x.id; case .scheme(let x): x.id; case .ruleSet(let x): x.id } }
+}
+@MainActor
+private struct CS2ResourcesView: View {
+    @ObservedObject var session: CS01Session
+    let page: CS2ResourcePage
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = CS2Resources()
+    @State private var source: UUID?
+    @State private var editing: CS2ResourceEdit?
+    @State private var outbounds: [String] = []
+    @State private var builtinDNS: [String] = []
+    @State private var loading = true
+    @State private var saving = false
+    @State private var error: String?
+    private var dns: [String] { Array(Set(builtinDNS + draft.dnsServers.map(\.tag))).sorted() }
+    private func dnsTitle(_ tag: String) -> String { draft.dnsServers.first(where: { $0.tag == tag })?.title ?? tag }
+    private func row(_ title: String, _ detail: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.primary)
+            Spacer()
+            Text(detail).font(.caption).foregroundStyle(.secondary)
+            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+        }
+    }
+    var body: some View {
+        List {
+            switch page {
+            case .dns:
+                Section("Серверы и группы") {
+                    ForEach(draft.dnsServers) { item in
+                        Button { editing = .server(item) } label: { row(item.title, item.type) }.buttonStyle(.plain)
+                    }.onDelete { draft.dnsServers.remove(atOffsets: $0) }
+                    Button { editing = .server(CS2DNSServer()) } label: { Label("Добавить DNS", systemImage: "plus") }
+                    DisclosureGroup("Встроенные серверы · \(builtinDNS.count)") {
+                        ForEach(builtinDNS, id: \.self) { tag in Label(tag, systemImage: "lock").foregroundStyle(.secondary) }
+                    }
+                }
+                Section("DNS-схемы") {
+                    ForEach(draft.dnsSchemes) { item in
+                        Button { editing = .scheme(item) } label: { row(item.title, "\(item.servers.count) ступени") }.buttonStyle(.plain)
+                    }.onDelete { draft.dnsSchemes.remove(atOffsets: $0) }
+                    Button { editing = .scheme(CS2DNSScheme()) } label: { Label("Добавить схему", systemImage: "plus") }
+                }
+            case .rules:
+                Section("Удалённые списки") {
+                    ForEach(draft.ruleSets) { item in
+                        Button { editing = .ruleSet(item) } label: { row(item.title, item.format) }.buttonStyle(.plain)
+                    }.onDelete { draft.ruleSets.remove(atOffsets: $0) }
+                    Button { editing = .ruleSet(CS2RuleSet()) } label: { Label("Добавить набор", systemImage: "plus") }
+                }
+            case .defaults:
+                Section {
+                    Picker("Остальной трафик", selection: $draft.defaultRoute) {
+                        Text("Встроенное назначение").tag(nil as String?)
+                        if let target = draft.defaultRoute, !outbounds.contains(target) { Text("Недоступно: " + target).tag(Optional(target)) }
+                        ForEach(outbounds, id: \.self) { Text($0).tag(Optional($0)) }
+                    }
+                    Picker("DNS", selection: $draft.defaultDnsSchemeId) {
+                        Text("Встроенная схема").tag(nil as UUID?)
+                        ForEach(draft.dnsSchemes) { Text($0.title).tag(Optional($0.id)) }
+                    }
+                }
+            }
+            if loading { ProgressView() }
+            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+        }
+        .navigationTitle(page.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) { Button("Отменить") { dismiss() }.disabled(saving) }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Сохранить") {
+                    guard let source else { return }
+                    let snapshot = draft
+                    saving = true
+                    Task {
+                        defer { saving = false }
+                        do { try await session.saveResources(snapshot, source: source); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }.disabled(saving || loading || session.busy || source == nil)
+            }
+        }
+        .navigationBarBackButtonHidden(saving)
+        .disabled(saving || loading)
+        .task {
+            guard source == nil else { return }
+            source = session.sourceID
+            draft = session.store.resources ?? CS2Resources()
+            defer { loading = false }
+            do { let targets = try await session.resourceTargets(); outbounds = targets.outbounds; builtinDNS = targets.dns }
+            catch { self.error = error.localizedDescription }
+        }
+        .sheet(item: $editing) { item in
+            NavigationView {
+                switch item {
+                case .server(let server):
+                    CS2DNSServerEditor(server: server, dns: dns.filter { $0 != server.tag }, outbounds: outbounds, titleForDNS: dnsTitle) { updated in
+                        if let i = draft.dnsServers.firstIndex(where: { $0.id == updated.id }) { draft.dnsServers[i] = updated }
+                        else { draft.dnsServers.append(updated) }
+                    }
+                case .scheme(let scheme):
+                    CS2DNSSchemeEditor(scheme: scheme, dns: dns, titleForDNS: dnsTitle) { updated in
+                        if let i = draft.dnsSchemes.firstIndex(where: { $0.id == updated.id }) { draft.dnsSchemes[i] = updated }
+                        else { draft.dnsSchemes.append(updated) }
+                    }
+                case .ruleSet(let ruleSet):
+                    CS2RuleSetEditor(ruleSet: ruleSet) { updated in
+                        if let i = draft.ruleSets.firstIndex(where: { $0.id == updated.id }) { draft.ruleSets[i] = updated }
+                        else { draft.ruleSets.append(updated) }
+                    }
+                }
+            }.navigationViewStyle(.stack)
+        }
+    }
+}
+@MainActor
+private struct CS2DNSServerEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var server: CS2DNSServer
+    let dns: [String]
+    let outbounds: [String]
+    let titleForDNS: (String) -> String
+    let onSave: (CS2DNSServer) -> Void
+    init(server: CS2DNSServer, dns: [String], outbounds: [String], titleForDNS: @escaping (String) -> String, onSave: @escaping (CS2DNSServer) -> Void) {
+        _server = State(initialValue: server); self.dns = dns; self.outbounds = outbounds; self.titleForDNS = titleForDNS; self.onSave = onSave
+    }
+    private func optional(_ value: Binding<String?>) -> Binding<String> { Binding(get: { value.wrappedValue ?? "" }, set: { value.wrappedValue = $0.isEmpty ? nil : $0 }) }
+    private var valid: Bool {
+        guard !server.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        switch server.type {
+        case "group": return !server.members.isEmpty && Set(server.members).count == server.members.count
+        case "local": return true
+        case "fakeip": return server.inet4Range != nil || server.inet6Range != nil
+        default: return !server.server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+    var body: some View {
+        List {
+            Section {
+                TextField("Название", text: $server.title)
+                Picker("Тип", selection: $server.type) {
+                    ForEach([("udp","UDP"),("tcp","TCP"),("tls","DoT"),("https","DoH"),("quic","DoQ"),("h3","HTTP/3"),("group","Группа"),("local","Системный"),("fakeip","FakeIP")], id: \.0) { Text($0.1).tag($0.0) }
+                }
+            }
+            if server.type == "group" {
+                Section("Группа") {
+                    Picker("Алгоритм", selection: $server.mode) {
+                        Text("Устойчивый").tag("stable"); Text("Быстрейший").tag("fastest"); Text("Параллельный").tag("parallel")
+                    }
+                    ForEach(server.members.indices, id: \.self) { i in
+                        Picker("Сервер", selection: $server.members[i]) { ForEach(dns, id: \.self) { Text(titleForDNS($0)).tag($0) } }
+                    }.onDelete { server.members.remove(atOffsets: $0) }
+                    if let next = dns.first(where: { !server.members.contains($0) }) {
+                        Button { server.members.append(next) } label: { Label("Добавить сервер", systemImage: "plus") }
+                    }
+                    Stepper("Запоминание ошибки: \(server.errorTTLSeconds) с", value: $server.errorTTLSeconds, in: 10...3600, step: 10)
+                    if server.mode == "fastest" { Stepper("Запоминание победы: \(server.winTTLSeconds) с", value: $server.winTTLSeconds, in: 10...3600, step: 10) }
+                } footer: { Text("Не объединяйте корпоративные и публичные DNS в одной группе.") }
+            } else if server.type == "fakeip" {
+                Section("Диапазоны") {
+                    TextField("IPv4 CIDR", text: optional($server.inet4Range))
+                    TextField("IPv6 CIDR", text: optional($server.inet6Range))
+                }
+            } else if server.type != "local" {
+                Section("Подключение") {
+                    TextField("IP или имя сервера", text: $server.server).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("Порт (авто)", text: Binding(get: { server.port.map(String.init) ?? "" }, set: { server.port = Int($0) })).keyboardType(.numberPad)
+                    if ["tls","https","quic","h3"].contains(server.type) { TextField("TLS server name", text: optional($server.serverName)).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                    if ["https","h3"].contains(server.type) { TextField("/dns-query", text: optional($server.path)).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                    Picker("Подключаться через", selection: $server.detour) {
+                        Text("Напрямую").tag(nil as String?)
+                        ForEach(outbounds.filter { $0 != "direct" }, id: \.self) { Text($0).tag(Optional($0)) }
+                    }
+                    Picker("Резолвер имени сервера", selection: $server.resolver) {
+                        Text("Не задан").tag(nil as String?)
+                        ForEach(dns, id: \.self) { Text(titleForDNS($0)).tag(Optional($0)) }
+                    }
+                }
+            }
+        }
+        .navigationTitle("DNS-сервер")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) { Button("Готово") { onSave(server); dismiss() }.disabled(!valid) }
+        }
+    }
+}
+@MainActor
+private struct CS2DNSSchemeEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var scheme: CS2DNSScheme
+    let dns: [String]
+    let titleForDNS: (String) -> String
+    let onSave: (CS2DNSScheme) -> Void
+    init(scheme: CS2DNSScheme, dns: [String], titleForDNS: @escaping (String) -> String, onSave: @escaping (CS2DNSScheme) -> Void) {
+        _scheme = State(initialValue: scheme); self.dns = dns; self.titleForDNS = titleForDNS; self.onSave = onSave
+    }
+    var body: some View {
+        List {
+            Section { TextField("Название", text: $scheme.title) }
+            Section("Порядок разрешения") {
+                ForEach(scheme.servers.indices, id: \.self) { i in
+                    Picker(i == 0 ? "Основной" : "Резервный \(i)", selection: $scheme.servers[i]) {
+                        if !dns.contains(scheme.servers[i]) { Text("Недоступно").tag(scheme.servers[i]) }
+                        ForEach(dns, id: \.self) { Text(titleForDNS($0)).tag($0) }
+                    }
+                }.onDelete { scheme.servers.remove(atOffsets: $0) }.onMove { scheme.servers.move(fromOffsets: $0, toOffset: $1) }
+                if scheme.servers.count < 3, let next = dns.first(where: { !scheme.servers.contains($0) }) {
+                    Button { scheme.servers.append(next) } label: { Label("Добавить ступень", systemImage: "plus") }
+                }
+            }
+        }
+        .navigationTitle("DNS-схема")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Готово") { onSave(scheme); dismiss() }.disabled(scheme.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || scheme.servers.isEmpty || Set(scheme.servers).count != scheme.servers.count)
+            }
+            ToolbarItem(placement: .bottomBar) { EditButton() }
+        }
+    }
+}
+@MainActor
+private struct CS2RuleSetEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var ruleSet: CS2RuleSet
+    let onSave: (CS2RuleSet) -> Void
+    init(ruleSet: CS2RuleSet, onSave: @escaping (CS2RuleSet) -> Void) {
+        _ruleSet = State(initialValue: ruleSet); self.onSave = onSave
+    }
+    var body: some View {
+        Form {
+            TextField("Название", text: $ruleSet.title)
+            TextField("HTTPS URL", text: $ruleSet.url).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Picker("Формат", selection: $ruleSet.format) { Text("SRS").tag("binary"); Text("JSON").tag("source") }
+            Picker("Обновление", selection: $ruleSet.updateSeconds) {
+                ForEach([3600, 21600, 43200, 86400], id: \.self) { value in Text("\(value / 3600) ч").tag(value) }
+            }
+            HStack { Text("Тег"); Spacer(); Text(ruleSet.tag).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+        }
+        .navigationTitle("Набор правил")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Готово") { onSave(ruleSet); dismiss() }.disabled(ruleSet.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !ruleSet.url.hasPrefix("https://"))
+            }
         }
     }
 }

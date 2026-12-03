@@ -364,6 +364,25 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertEqual(validated, true)
     }
 
+    func testCS2CustomResourcesAndDefaultCoreValidation() async throws {
+        let raw = try fixture()
+        let engine = LocalGeneratorEngine()
+        let base = try await engine.execute(variables: env, subscription: raw, query: query)
+        let baseJSON = try XCTUnwrap(base.json)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(baseJSON.utf8)) as? [String: Any])
+        let dns = try XCTUnwrap(root["dns"] as? [String: Any])
+        let final = try XCTUnwrap(dns["final"] as? String)
+        let server = CS2DNSServer(title: "Custom DoH", server: "1.1.1.1", serverName: "cloudflare-dns.com")
+        let scheme = CS2DNSScheme(title: "Custom", servers: [server.tag, final])
+        var policy = CS01Policy()
+        policy.resources = CS2Resources(dnsServers: [server], dnsSchemes: [scheme], defaultDnsSchemeId: scheme.id)
+        policy.services = [CS2ServicePolicy(title: "Example", values: ["example.test"], outbound: "direct", dnsSchemeId: scheme.id)]
+        let generated = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
+        let json = try XCTUnwrap(generated.json)
+        let validated = try await LocalGeneratorEngine.validateGraph(json, query: query)
+        XCTAssertEqual(validated, true)
+    }
+
     #if DEBUG
     func testCS012WorkspaceOccurrencePolicy() async throws {
         let raw = try fixture()
