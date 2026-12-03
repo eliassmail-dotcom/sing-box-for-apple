@@ -647,3 +647,12 @@ console.log('CS012_BASELINE_OK',foundationParity,'EXECUTABLE_HAPP_SUCCESSES',exe
  assert.ok(cfg.dns.rules.some(x=>x.tag==="dns-eval-dns-logic"&&x.type==="logical"));
  console.log("CS2_ADDRESS_GROUP_OVERLAY_OK");
 }
+
+{
+ const legacy=run(raw,env,{});assert.equal(legacy.ok,true);const base=JSON.parse(legacy.json);
+ const resources={version:1,dnsServers:[{id:"custom",title:"Custom",type:"https",server:"1.1.1.1",serverName:"cloudflare-dns.com"}],dnsSchemes:[{id:"scheme",title:"Custom scheme",servers:["cs2-dns-custom",base.dns.final]}],ruleSets:[{id:"r",title:"List",format:"binary",url:"https://example.test/list.srs"}],defaultDnsSchemeId:"scheme",defaultRoute:"direct"};
+ const services=[{id:"s",title:"Custom",enabled:true,conditionKind:"rule_set",values:["cs2-rules-r"],outbound:"direct",reject:false,dnsServers:[],dnsSchemeId:"scheme"}];
+ const result=run(raw,env,{}, {resources,services});assert.equal(result.ok,true,result.error);
+ const cfg=JSON.parse(result.json);assert.equal(cfg.route.final,"direct");assert.equal(cfg.dns.final,"cs2-dns-custom");assert.ok(cfg.dns.rules.some(x=>x.tag==="dns-eval-dns-s"));assert.ok(cfg.route.rule_set.some(x=>x.tag==="cs2-rules-r"));
+ console.log("CS2_RESOURCES_OVERLAY_OK");
+}

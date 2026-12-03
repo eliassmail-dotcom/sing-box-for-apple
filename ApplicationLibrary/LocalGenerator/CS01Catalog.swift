@@ -49,6 +49,7 @@ struct CS2ServicePolicy: Codable, Hashable, Identifiable {
     var outbound: String? = nil
     var reject = false
     var dnsServers: [String] = []
+    var dnsSchemeId: UUID? = nil
 }
 
 struct CS2Reference: Codable, Hashable, Identifiable {
@@ -109,6 +110,48 @@ struct CS2PresetSelection: Codable, Hashable, Identifiable {
     var enabled: Bool? = nil
     var dnsEnabled: Bool? = nil
 }
+struct CS2DNSServer: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var title = ""
+    var type = "https"
+    var server = ""
+    var port: Int? = nil
+    var serverName: String? = nil
+    var path: String? = nil
+    var detour: String? = nil
+    var resolver: String? = nil
+    var members: [String] = []
+    var mode = "fastest"
+    var errorTTLSeconds = 120
+    var winTTLSeconds = 300
+    var inet4Range: String? = nil
+    var inet6Range: String? = nil
+    var tag: String { "cs2-dns-" + id.uuidString }
+}
+struct CS2DNSScheme: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var title = ""
+    var servers: [String] = []
+}
+struct CS2RuleSet: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var title = ""
+    var format = "binary"
+    var url = ""
+    var updateSeconds = 86400
+    var httpClient: String? = nil
+    var tag: String { "cs2-rules-" + id.uuidString }
+}
+struct CS2Resources: Codable, Hashable {
+    var version = 1
+    var dnsServers: [CS2DNSServer] = []
+    var dnsSchemes: [CS2DNSScheme] = []
+    var ruleSets: [CS2RuleSet] = []
+    var defaultRoute: String? = nil
+    var defaultDnsSchemeId: UUID? = nil
+    var isEmpty: Bool { dnsServers.isEmpty && dnsSchemes.isEmpty && ruleSets.isEmpty && defaultRoute == nil && defaultDnsSchemeId == nil }
+}
+
 struct CS01Policy: Codable, Hashable {
     var criteria: [String: [CS01Rule]] = [:]
     var filters: [CS01Rule] = []
@@ -118,7 +161,8 @@ struct CS01Policy: Codable, Hashable {
     var identityRefs: [String: [String]]? = nil
     var presetSelections: [CS2PresetSelection]? = nil
     var addressGroups: [CS2AddressGroup]? = nil
-    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) && (services ?? []).isEmpty && (topology?.isEmpty ?? true) && (presetSelections ?? []).isEmpty && (addressGroups ?? []).isEmpty }
+    var resources: CS2Resources? = nil
+    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) && (services ?? []).isEmpty && (topology?.isEmpty ?? true) && (presetSelections ?? []).isEmpty && (addressGroups ?? []).isEmpty && (resources?.isEmpty ?? true) }
 }
 
 struct CS01ProviderProfile: Codable, Identifiable, Hashable {
@@ -404,6 +448,7 @@ struct CS01Store: Codable {
     var topology: CS2Topology? = nil
     var presetSelections: [CS2PresetSelection]? = nil
     var addressGroups: [CS2AddressGroup]? = nil
+    var resources: CS2Resources? = nil
 
     static func snapshotDigest(_ raw: String) -> String {
         SHA256.hash(data:Data(raw.utf8)).map { String(format:"%02x",$0) }.joined()
@@ -923,7 +968,7 @@ struct CS01Store: Codable {
             let manual = effectiveManual(record)
             if !manual.isEmpty { mapped[record.sourceKey] = manual }
         }
-        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections, addressGroups: addressGroups)
+        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections, addressGroups: addressGroups, resources: resources)
     }
     var policySignature: String {
         var manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
@@ -932,7 +977,7 @@ struct CS01Store: Codable {
             if let legacy = record.legacyInherited, !legacy.isEmpty { manual["legacy:" + record.id.uuidString] = legacy }
         }
         for connection in connections ?? [] where !connection.manual.isEmpty { manual["connection:" + connection.id.uuidString] = connection.manual }
-        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections, addressGroups: addressGroups)
+        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections, addressGroups: addressGroups, resources: resources)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(p).base64EncodedString()) ?? ""
     }

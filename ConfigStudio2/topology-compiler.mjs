@@ -161,7 +161,8 @@ export function compileTopology(profile, topology, context={}) {
               if(n.tls?.enabled){n.tls.record_fragment=true;delete n.tls.finalmask_fragment;}
               // Source extended FinalMask can be represented outside TLS.
               // Detour copies must not inherit a direct-only extension.
-              delete n.finalmask;
+              delete n.finalmask;delete n.finalmask_tcp;
+              if(n.transport){delete n.transport.finalmask_udp;delete n.transport.quic_params;}
             }
             if(overrides.recordFragment!==undefined){
               if(typeof overrides.recordFragment!=="boolean"||!n.tls?.enabled)fail("CS2_HOP_FRAGMENT");
