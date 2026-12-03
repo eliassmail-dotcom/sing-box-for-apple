@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import CryptoKit
 
 public extension Notification.Name {
     static let lxResilienceSettingsChanged = Notification.Name("lxResilienceSettingsChanged")
@@ -159,6 +160,7 @@ public struct LXProfileSettings: Codable, Equatable {
 }
 public struct LXOverridesStore: Codable, Equatable {
     public var profiles: [String: LXProfileSettings] = [:]
+    public var studioEdits: [String: [LXStudioEdit]]? = nil
     public init() {}
 
     public static func decode(_ json: String) throws -> Self {
@@ -532,13 +534,14 @@ public enum LXProfileOverrides {
     public static func apply(_ source: String, profileID: Int64, storedJSON: String) throws -> String {
         let store = try LXOverridesStore.decode(storedJSON)
         let settings = store.profiles[String(profileID)] ?? LXProfileSettings()
+        let studioEdits = store.studioEdits?[String(profileID)] ?? []
         // No user overrides and no compatible base/white groups: byte-identical.
         // The fallback group's presence no longer depends on a separate toggle.
         let injectFallback = supportsWhiteFallback(source)
         let injectGemini = LXGeminiBuilder.hasSource(source)
         if settings.isEmpty && !injectFallback && !injectGemini {
             // Preserve the exact bytes of already compatible profiles.
-            return try normalizeWireGuardIdleForLX36(source)
+            return try LXStudioConfiguration.apply(normalizeWireGuardIdleForLX36(source), edits: studioEdits)
         }
 
         var root = try document(source)
@@ -764,7 +767,224 @@ public enum LXProfileOverrides {
             changed = true
         }
 
-        guard changed else { return source }
-        return try encodeDocument(root)
+        let base = changed ? try encodeDocument(root) : source
+        return try LXStudioConfiguration.apply(base, edits: studioEdits)
+    }
+}
+
+
+// CS2.1: lossless profile-bound edits. This is a post-compiler projection,
+// not a replacement for the shared Yandex/CS2 compiler or LX controls.
+public struct LXStudioEdit: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let expected: [String]
+    public let value: [String]
+    public let referenceIdentities: [String: String]
+}
+
+public struct LXStudioField: Identifiable, Sendable {
+    public let id: String
+    public let section: String
+    public let title: String
+    public let detail: String
+    public let value: [String]
+    public let choices: [String]
+    public let multiple: Bool
+    public let allowsEmpty: Bool
+    public let emptyLabel: String
+    fileprivate let identities: [String: String]
+
+    public func edit(value: [String]) -> LXStudioEdit? {
+        guard value != self.value else { return nil }
+        return LXStudioEdit(id: id, expected: self.value, value: value,
+                            referenceIdentities: Dictionary(uniqueKeysWithValues:
+                                Set(value).compactMap { tag in identities[tag].map { (tag, $0) } }))
+    }
+
+    public func resolvedValue(for edit: LXStudioEdit) throws -> [String] {
+        var target = edit.value
+        var check = target
+        // Pool edits that only remove members and append new ones can be
+        // rebased over newly downloaded membership. Never rebase chain order.
+        let removed = Set(edit.expected).subtracting(edit.value)
+        let added = edit.value.filter { !edit.expected.contains($0) }
+        let retained = edit.expected.filter { !removed.contains($0) }
+        if section == "Группы", multiple, edit.value == retained + added {
+            target = value.filter { !removed.contains($0) }
+            target += added.filter { !target.contains($0) }
+            check = added
+        } else if value != edit.expected && value != edit.value {
+            throw LXProfileOverrides.OverrideError.invalidOption("источник изменил значение «\(title)»; требуется согласовать изменение")
+        }
+        guard (allowsEmpty || !target.isEmpty), (multiple || target.count <= 1),
+              Set(target).count == target.count,
+              target.allSatisfy({ identities[$0] != nil }),
+              check.allSatisfy({ identities[$0] == edit.referenceIdentities[$0] }) else {
+            throw LXProfileOverrides.OverrideError.invalidOption("цель настройки «\(title)» изменилась или недоступна")
+        }
+        return target
+    }
+}
+
+public enum LXStudioConfiguration {
+    private enum Location {
+        case scalar(String, String)
+        case item(String, String?, Int, String)
+    }
+    private struct Located {
+        let field: LXStudioField
+        let location: Location
+    }
+    private static func digest(_ value: Any) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    private static func parse(_ json: String) throws -> [String: Any] {
+        guard let root = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+            throw LXProfileOverrides.OverrideError.invalidJSON
+        }
+        return root
+    }
+    private static func references(_ objects: [[String: Any]]) throws -> [String: String] {
+        var result: [String: String] = [:]
+        var duplicates = Set<String>()
+        for item in objects {
+            guard let tag = item["tag"] as? String, !tag.isEmpty else { continue }
+            if result[tag] != nil { duplicates.insert(tag); continue }
+            let kind = item["type"] as? String ?? ""
+            // A named strategy/group retains its identity when its pool rotates.
+            // A leaf must not silently become a different connection with the same tag.
+            let identity: [String: Any] = ["selector", "urltest", "chain", "group", "direct"].contains(kind)
+                ? ["tag": tag, "type": kind] : item
+            result[tag] = try digest(identity)
+        }
+        for tag in duplicates { result.removeValue(forKey: tag) }
+        return result
+    }
+    private static func collect(_ root: [String: Any]) throws -> [Located] {
+        let outputs = root["outbounds"] as? [[String: Any]] ?? []
+        let endpoints = root["endpoints"] as? [[String: Any]] ?? []
+        let dns = root["dns"] as? [String: Any] ?? [:]
+        let route = root["route"] as? [String: Any] ?? [:]
+        let servers = dns["servers"] as? [[String: Any]] ?? []
+        let outRefs = try references(outputs + endpoints)
+        let dnsRefs = try references(servers)
+        var list: [Located] = []
+        func add(_ section: String, _ title: String, _ detail: String,
+                 _ identity: [String], _ location: Location, _ value: [String],
+                 _ refs: [String: String], multiple: Bool = false,
+                 allowsEmpty: Bool = false, emptyLabel: String = "Не задано") throws {
+            let field = LXStudioField(id: try digest(identity), section: section, title: title,
+                detail: detail, value: value, choices: refs.keys.sorted(),
+                multiple: multiple, allowsEmpty: allowsEmpty, emptyLabel: emptyLabel, identities: refs)
+            list.append(Located(field: field, location: location))
+        }
+        if let final = route["final"] as? String {
+            try add("Маршрутизация", "Маршрут по умолчанию", "Если ни одно правило не подошло",
+                    ["route", "final"], .scalar("route", "final"), [final], outRefs)
+        }
+        if let final = dns["final"] as? String {
+            try add("DNS", "Резервный DNS", "Если ни одно DNS-правило не подошло",
+                    ["dns", "final"], .scalar("dns", "final"), [final], dnsRefs)
+        }
+        for (rootKey, rules, target, refs, section) in [
+            ("route", route["rules"] as? [[String: Any]] ?? [], "outbound", outRefs, "Маршрутизация"),
+            ("dns", dns["rules"] as? [[String: Any]] ?? [], "server", dnsRefs, "DNS")
+        ] {
+            for (index, rule) in rules.enumerated() {
+                guard let value = rule[target] as? String,
+                      rule["action"] == nil || rule["action"] as? String == "route" else { continue }
+                var condition = rule
+                condition.removeValue(forKey: target)
+                let hint = ["rule_set", "domain", "domain_suffix", "ip_cidr", "inbound", "network", "protocol"]
+                    .compactMap { key -> String? in
+                        if let values = condition[key] as? [String] {
+                            return values.prefix(3).joined(separator: ", ")
+                        }
+                        return condition[key] as? String
+                    }.filter { !$0.isEmpty }.prefix(2).joined(separator: " · ")
+                let title = rule["tag"] as? String ?? "Правило \(index + 1)"
+                try add(section, title, hint, [rootKey, "rule", try digest(condition), target],
+                        .item(rootKey, "rules", index, target), [value], refs)
+            }
+        }
+        let providerPairs = GroupPresentationSettings.providerPairTags(inConfigOutbounds: outputs)
+        for (index, item) in outputs.enumerated() {
+            guard let tag = item["tag"] as? String, let kind = item["type"] as? String,
+                  let members = item["outbounds"] as? [String],
+                  ["selector", "urltest", "chain"].contains(kind) else { continue }
+            // Generated smart fallback and provider failover pairs are owned by
+            // the generator/LX policy. Do not make a competing membership editor.
+            if tag == LXProfileOverrides.preferredFallbackTag || tag == "Авто · База → Белые" || tag.hasPrefix("cs2-hop-") ||
+                providerPairs.contains(tag) { continue }
+            var choices = outRefs
+            choices.removeValue(forKey: tag)
+            let section = kind == "chain" ? "Цепочки" : "Группы"
+            try add(section, tag, kind == "chain" ? "Хопы по порядку" : "Участники группы",
+                    ["outbounds", tag, kind, "outbounds"], .item("outbounds", nil, index, "outbounds"),
+                    members, choices, multiple: true)
+        }
+        for (index, item) in servers.enumerated() {
+            guard let tag = item["tag"] as? String, item["type"] as? String == "group",
+                  let members = item["servers"] as? [String] else { continue }
+            var choices = dnsRefs
+            choices.removeValue(forKey: tag)
+            try add("DNS", tag, "Серверы группы по порядку", ["dns", tag, "group", "servers"],
+                    .item("dns", "servers", index, "servers"), members, choices, multiple: true)
+        }
+        for (index, item) in endpoints.enumerated() {
+            guard let tag = item["tag"] as? String, item["type"] as? String == "tailscale" else { continue }
+            let values = (item["detour"] as? String).map { [$0] } ?? []
+            var choices = outRefs
+            choices.removeValue(forKey: tag)
+            try add("Локальные сети", tag, "Транспорт Tailscale", ["endpoints", tag, "tailscale", "detour"],
+                    .item("endpoints", nil, index, "detour"), values, choices,
+                    allowsEmpty: true, emptyLabel: "Напрямую")
+        }
+        // Identical conditions without distinct tags are ambiguous. A refresh
+        // must never attach an edit to an arbitrary occurrence.
+        let counts = Dictionary(grouping: list, by: { $0.field.id })
+        return list.filter { counts[$0.field.id]?.count == 1 }
+    }
+    public static func fields(_ json: String) throws -> [LXStudioField] {
+        try collect(parse(json)).map(\.field)
+    }
+    public static func apply(_ json: String, edits: [LXStudioEdit]) throws -> String {
+        guard !edits.isEmpty else { return json }
+        var root = try parse(json)
+        let locations = Dictionary(uniqueKeysWithValues: try collect(root).map { ($0.field.id, $0) })
+        var seen = Set<String>()
+        var changed = false
+        for edit in edits {
+            guard seen.insert(edit.id).inserted, let item = locations[edit.id] else {
+                throw LXProfileOverrides.OverrideError.invalidOption("настройка профиля исчезла или неоднозначна; сбросьте конфликтующее изменение")
+            }
+            let field = item.field
+            let target = try field.resolvedValue(for: edit)
+            if field.value == target { continue }
+            let value: Any?
+            if field.multiple { value = target } else { value = target.first }
+            switch item.location {
+            case let .scalar(key, fieldKey):
+                var object = root[key] as! [String: Any]
+                object[fieldKey] = value
+                root[key] = object
+            case let .item(key, nested, index, fieldKey):
+                if let nested {
+                    var object = root[key] as! [String: Any]
+                    var items = object[nested] as! [[String: Any]]
+                    items[index][fieldKey] = value
+                    object[nested] = items
+                    root[key] = object
+                } else {
+                    var items = root[key] as! [[String: Any]]
+                    items[index][fieldKey] = value
+                    root[key] = items
+                }
+            }
+            changed = true
+        }
+        guard changed else { return json }
+        return String(decoding: try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]), as: UTF8.self)
     }
 }

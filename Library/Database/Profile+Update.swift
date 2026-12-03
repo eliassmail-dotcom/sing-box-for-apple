@@ -11,6 +11,17 @@ public extension Profile {
             LibboxCheckConfig(try LXProfileOverrides.normalizeWireGuardIdleForLX36(remoteContent), &error)
             if let error { throw error }
         }
+        // Do not accept a new source which invalidates profile-specific edits.
+        // This also covers inactive remote profiles, not just the active tunnel.
+        if let profileID = id {
+            let overrides = await SharedPreferences.lxOverridesJSON.get()
+            let effective = try LXProfileOverrides.apply(remoteContent, profileID: profileID, storedJSON: overrides)
+            try await BlockingIO.run {
+                var error: NSError?
+                LibboxCheckConfig(effective, &error)
+                if let error { throw error }
+            }
+        }
         // Save the source too: a syntactically valid profile may fail to start.
         let previousContent = try await readAsync()
         if previousContent != remoteContent {

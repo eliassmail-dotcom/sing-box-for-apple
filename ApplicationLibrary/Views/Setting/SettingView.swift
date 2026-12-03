@@ -203,7 +203,7 @@ public struct SettingView: View {
                     FormNavigationLink {
                         ConfigStudioView()
                     } label: {
-                        Label("Config Studio · просмотр", systemImage: "square.stack.3d.up")
+                        Label("Настройки VPN-профиля", systemImage: "slider.horizontal.3")
                     }
                 #endif
                 Tabs.app.navigationLink
@@ -213,9 +213,10 @@ public struct SettingView: View {
                 #endif
                 Tabs.onDemandRules.navigationLink
                 Tabs.profileOverride.navigationLink
-                Tabs.lxFeatures.navigationLink
+                #if !os(iOS)
+                    Tabs.lxFeatures.navigationLink
+                #endif
                 #if os(iOS)
-                    Tabs.localGenerator.navigationLink
                     FormNavigationLink {
                         IOSOTAUpdateView()
                     } label: {

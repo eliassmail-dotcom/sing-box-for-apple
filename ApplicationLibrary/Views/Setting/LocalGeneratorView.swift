@@ -581,6 +581,7 @@ public struct LocalGeneratorView: View {
               try await LocalGeneratorEngine.validateGraph(json, query: recipe.query) == true else {
             throw LocalGeneratorEngine.GeneratorError.generation("CORE_CONFIG_VALIDATION_FAILED")
         }
+        try await Self.validateProfileSettings(json, profileID: profile.mustID)
         store.updatePassports(graph)
         let evidence = try CS01GraphEvidence(signature: CS01GraphEvidence.signature(raw: loaded.sourceBody, env: env, query: recipe.query, policy: store.policy), generatedAt: Date(), coreValidated: true, rows: graph)
         recipe.appliedSignature = try CS01GraphEvidence.applicationSignature(raw: loaded.sourceBody, env: env, query: recipe.query, policy: store.policy)
@@ -688,7 +689,18 @@ public struct LocalGeneratorView: View {
         environments.profileUpdate.send()
     }
 
+    private static func validateProfileSettings(_ json: String, profileID: Int64) async throws {
+        let overrides = await SharedPreferences.lxOverridesJSON.get()
+        let effective = try LXProfileOverrides.apply(json, profileID: profileID, storedJSON: overrides)
+        try await BlockingIO.run {
+            var error: NSError?
+            LibboxCheckConfig(effective, &error)
+            if let error { throw error }
+        }
+    }
+
     private static func replaceGeneratedProfile(_ profile: Profile, json: String, start: Bool, environments: ExtensionEnvironments) async throws {
+        try await validateProfileSettings(json, profileID: profile.mustID)
         let configFile = FilePath.sharedDirectory.appendingPathComponent(profile.path)
         let oldData = try await BlockingIO.run { try Data(contentsOf: configFile) }
         let selected = await SharedPreferences.selectedProfileID.get() == profile.mustID

@@ -4,12 +4,353 @@ import Libbox
 import Library
 import SwiftUI
 
-/// Config Studio 1.0: an immutable, lossless *reader* of the profile JSON.
-/// Never writes to ProfileManager, subscription storage or NetworkExtension.
+/// The selected profile is the source of truth. No subscription fetch on open.
 @MainActor
 public struct ConfigStudioView: View {
     public init() {}
-    public var body: some View { CS01WorkspaceView() }
+    public var body: some View { StudioProfileSettingsView() }
+}
+
+@MainActor
+private struct StudioProfileSettingsView: View {
+    @EnvironmentObject private var environments: ExtensionEnvironments
+    @State private var profileID: Int64?
+    @State private var profileName = ""
+    @State private var updatedAt: Date?
+    @State private var sourceJSON = ""
+    @State private var originalStoreJSON = ""
+    @State private var fields: [LXStudioField] = []
+    @State private var saved: [LXStudioEdit] = []
+    @State private var draft: [LXStudioEdit] = []
+    @State private var busy = false
+    @State private var errorText: String?
+    @State private var conflictText: String?
+
+    private var hasChanges: Bool { draft != saved }
+
+    var body: some View {
+        Form {
+            Section {
+                if busy && profileID == nil {
+                    ProgressView("Читаем профиль…")
+                } else if profileID != nil {
+                    Text(profileName).font(.headline)
+                    if let updatedAt {
+                        HStack {
+                            Text("Обновлён")
+                            Spacer()
+                            Text(updatedAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text(hasChanges ? "Есть неприменённые изменения" : "Настройки сохранённого профиля")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Text("Выберите VPN-профиль")
+                }
+                if let errorText {
+                    Text(errorText).font(.footnote).foregroundStyle(.red)
+                }
+                if let conflictText {
+                    Text(conflictText).font(.footnote).foregroundStyle(.orange)
+                }
+            }
+            if profileID != nil {
+                Section("Настройки VPN") {
+                    ForEach(["Маршрутизация", "DNS", "Группы", "Цепочки", "Локальные сети"], id: \.self) { name in
+                        let items = fields.filter { $0.section == name }
+                        if !items.isEmpty {
+                            NavigationLink {
+                                StudioProfileSectionView(title: name, fields: items, edits: draft) { edited in
+                                    let ids = Set(items.map(\.id))
+                                    draft.removeAll { ids.contains($0.id) }
+                                    draft += edited.filter { ids.contains($0.id) }
+                                    draft.sort { $0.id < $1.id }
+                                    errorText = nil
+                                }
+                            } label: {
+                                HStack {
+                                    Text(name)
+                                    Spacer()
+                                    Text("\(items.count)").foregroundStyle(.secondary)
+                                }
+                            }.disabled(busy)
+                        }
+                    }
+                }
+                Section("Подключение") {
+                    NavigationLink {
+                        LXRuntimeSettingsView()
+                    } label: { Label("Стратегии и устойчивость LX", systemImage: "bolt.shield") }
+                    .disabled(hasChanges)
+                }
+                Section {
+                    Button("Применить изменения") { Task { await apply() } }
+                        .disabled(!hasChanges || busy)
+                    if hasChanges {
+                        Button("Отменить неприменённые изменения") { draft = saved; errorText = nil }
+                            .disabled(busy)
+                    }
+                    if !draft.isEmpty {
+                        Button("Вернуть настройки источника", role: .destructive) { draft = [] }
+                            .disabled(busy)
+                    }
+                    if busy { ProgressView() }
+                }
+            }
+            Section("Расширенные настройки") {
+                NavigationLink {
+                    CS01WorkspaceView()
+                } label: { Label("Источники, узлы и политики", systemImage: "square.stack.3d.up") }
+                .disabled(hasChanges || busy)
+                NavigationLink {
+                    LocalGeneratorView()
+                } label: { Label("Локальная генерация", systemImage: "slider.horizontal.3") }
+                .disabled(hasChanges || busy)
+                NavigationLink {
+                    StudioTechnicalConfigView()
+                } label: { Label("Конфигурация и состояние ядра", systemImage: "curlybraces") }
+            }
+        }
+        .navigationTitle("Настройки профиля")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    Task { await load() }
+                } label: { Image(systemName: "arrow.clockwise") }
+                .disabled(busy || hasChanges)
+                .accessibilityLabel("Перечитать профиль")
+            }
+        }
+        .task {
+            if !hasChanges { await load() }
+        }
+        .onReceive(environments.profileUpdate) { _ in
+            if !hasChanges && !busy { Task { await load() } }
+        }
+        .onReceive(environments.selectedProfileUpdate) { _ in
+            if !hasChanges && !busy { Task { await load() } }
+            else if hasChanges { errorText = "Проверьте выбранный профиль перед применением изменений." }
+        }
+    }
+
+    private func load() async {
+        guard !busy, !hasChanges else { return }
+        busy = true
+        defer { busy = false }
+        errorText = nil; conflictText = nil
+        do {
+            let id = await SharedPreferences.selectedProfileID.get()
+            guard let profile = try await ProfileManager.get(id) else {
+                profileID = nil; fields = []; saved = []; draft = []; return
+            }
+            let source = try await profile.readAsync()
+            let persisted = await SharedPreferences.lxOverridesJSON.get()
+            var store = try LXOverridesStore.decode(persisted)
+            let edits = (store.studioEdits?[String(id)] ?? []).sorted { $0.id < $1.id }
+            store.studioEdits = nil
+            let baseline = try LXProfileOverrides.apply(source, profileID: id, storedJSON: store.encode())
+            let projected = try await BlockingIO.run { try LXStudioConfiguration.fields(baseline) }
+            guard await SharedPreferences.selectedProfileID.get() == id else {
+                throw NSError(domain: "ConfigStudio", code: 10, userInfo: [NSLocalizedDescriptionKey: "Выбранный профиль изменился."])
+            }
+            profileID = id; profileName = profile.name; updatedAt = profile.lastUpdated
+            sourceJSON = source; originalStoreJSON = persisted; fields = projected
+            saved = edits; draft = edits
+            do { _ = try LXStudioConfiguration.apply(baseline, edits: edits) }
+            catch { conflictText = error.localizedDescription }
+        } catch {
+            profileID = nil; fields = []; saved = []; draft = []
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func apply() async {
+        guard !busy, hasChanges, let id = profileID else { return }
+        busy = true
+        defer { busy = false }
+        errorText = nil
+        let previous = originalStoreJSON
+        do {
+            guard environments.remoteServer == nil,
+                  await SharedPreferences.selectedProfileID.get() == id,
+                  let profile = try await ProfileManager.get(id),
+                  try await profile.readAsync() == sourceJSON,
+                  await SharedPreferences.lxOverridesJSON.get() == previous else {
+                throw NSError(domain: "ConfigStudio", code: 11, userInfo: [NSLocalizedDescriptionKey: "Профиль или настройки изменились. Отмените черновик и перечитайте профиль."])
+            }
+            var store = try LXOverridesStore.decode(previous)
+            var edits = store.studioEdits ?? [:]
+            if draft.isEmpty { edits.removeValue(forKey: String(id)) } else { edits[String(id)] = draft }
+            store.studioEdits = edits.isEmpty ? nil : edits
+            let desired = try store.encode()
+            let candidate = try LXProfileOverrides.apply(sourceJSON, profileID: id, storedJSON: desired)
+            try await BlockingIO.run {
+                var error: NSError?
+                LibboxCheckConfig(candidate, &error)
+                if let error { throw error }
+            }
+            guard await SharedPreferences.selectedProfileID.get() == id,
+                  try await profile.readAsync() == sourceJSON,
+                  await SharedPreferences.lxOverridesJSON.get() == previous else {
+                throw NSError(domain: "ConfigStudio", code: 12, userInfo: [NSLocalizedDescriptionKey: "Профиль изменился во время проверки."])
+            }
+            await SharedPreferences.lxOverridesJSON.set(desired)
+            do {
+                guard await SharedPreferences.lxOverridesJSON.get() == desired else {
+                    throw NSError(domain: "ConfigStudio", code: 13, userInfo: [NSLocalizedDescriptionKey: "Не удалось сохранить настройки."])
+                }
+                try await profile.onProfileUpdated()
+                guard await SharedPreferences.selectedProfileID.get() == id else {
+                    throw NSError(domain: "ConfigStudio", code: 14, userInfo: [NSLocalizedDescriptionKey: "Активный профиль изменился во время применения."])
+                }
+            } catch {
+                let applyError = error
+                guard await SharedPreferences.lxOverridesJSON.get() == desired else { throw applyError }
+                await SharedPreferences.lxOverridesJSON.set(previous)
+                do { try await profile.onProfileUpdated() }
+                catch {
+                    throw NSError(domain: "ConfigStudio", code: 15, userInfo: [NSLocalizedDescriptionKey: "Не удалось применить настройки и полностью восстановить VPN: \(error.localizedDescription)"])
+                }
+                throw applyError
+            }
+            originalStoreJSON = desired; saved = draft; conflictText = nil
+            NotificationCenter.default.post(name: .lxResilienceSettingsChanged, object: nil)
+            environments.profileUpdate.send()
+        } catch { errorText = error.localizedDescription }
+    }
+}
+
+@MainActor
+private struct StudioProfileSectionView: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let fields: [LXStudioField]
+    let onSave: ([LXStudioEdit]) -> Void
+    @State private var draft: [LXStudioEdit]
+
+    init(title: String, fields: [LXStudioField], edits: [LXStudioEdit], onSave: @escaping ([LXStudioEdit]) -> Void) {
+        self.title = title; self.fields = fields; self.onSave = onSave
+        _draft = State(initialValue: edits)
+    }
+    private func current(_ field: LXStudioField) -> [String] {
+        guard let edit = draft.first(where: { $0.id == field.id }) else { return field.value }
+        return (try? field.resolvedValue(for: edit)) ?? edit.value
+    }
+    private func summary(_ field: LXStudioField) -> String {
+        let value = current(field)
+        let description = value.isEmpty ? field.emptyLabel :
+            field.multiple ? "\(value.count) · " + value.prefix(2).joined(separator: ", ") :
+            (value.first ?? field.emptyLabel)
+        return draft.contains(where: { $0.id == field.id }) ? description + " · изменено" : description
+    }
+    var body: some View {
+        Form {
+            Section {
+                ForEach(fields) { field in
+                    NavigationLink {
+                        StudioFieldEditor(field: field, value: current(field)) { value in
+                            draft.removeAll { $0.id == field.id }
+                            if let edit = field.edit(value: value) { draft.append(edit) }
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(field.title)
+                            if !field.detail.isEmpty {
+                                Text(field.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            Text(summary(field)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
+                }
+            }
+            Section {
+                Button("Сохранить") { onSave(draft); dismiss() }
+                Button("Отмена", role: .cancel) { dismiss() }
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
+private struct StudioFieldEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let field: LXStudioField
+    let onSave: ([String]) -> Void
+    @State private var value: [String]
+    @State private var addition = ""
+
+    init(field: LXStudioField, value: [String], onSave: @escaping ([String]) -> Void) {
+        self.field = field
+        self.onSave = onSave
+        _value = State(initialValue: value)
+    }
+
+    private var valid: Bool {
+        (field.allowsEmpty || !value.isEmpty) &&
+            (field.multiple || value.count <= 1) &&
+            Set(value).count == value.count &&
+            value.allSatisfy { field.choices.contains($0) }
+    }
+    private var selection: Binding<String> {
+        Binding(get: { value.first ?? "" }, set: { value = $0.isEmpty ? [] : [$0] })
+    }
+    var body: some View {
+        Form {
+            if !field.detail.isEmpty {
+                Section { Text(field.detail).font(.footnote).foregroundStyle(.secondary) }
+            }
+            if field.multiple {
+                Section("Состав и порядок") {
+                    ForEach(Array(value.indices), id: \.self) { i in
+                        HStack {
+                            Text(value[i])
+                            Spacer()
+                            Button {
+                                if i > 0 { value.swapAt(i, i - 1) }
+                            } label: { Image(systemName: "chevron.up") }
+                            .disabled(i == 0).buttonStyle(.borderless)
+                            Button {
+                                if i + 1 < value.count { value.swapAt(i, i + 1) }
+                            } label: { Image(systemName: "chevron.down") }
+                            .disabled(i + 1 == value.count).buttonStyle(.borderless)
+                            Button(role: .destructive) {
+                                value.remove(at: i)
+                            } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                Section("Добавить") {
+                    Picker("Узел или группа", selection: $addition) {
+                        Text("Выберите").tag("")
+                        ForEach(field.choices.filter { !value.contains($0) }, id: \.self) { Text($0).tag($0) }
+                    }
+                    Button("Добавить") {
+                        if !addition.isEmpty && !value.contains(addition) {
+                            value.append(addition); addition = ""
+                        }
+                    }.disabled(addition.isEmpty || value.contains(addition))
+                }
+            } else {
+                Section {
+                    Picker("Назначение", selection: selection) {
+                        if field.allowsEmpty { Text(field.emptyLabel).tag("") }
+                        ForEach(field.choices, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+            }
+            Section {
+                Button("Как в источнике") { value = field.value; addition = "" }
+                Button("Сохранить") { onSave(value); dismiss() }.disabled(!valid)
+                Button("Отмена", role: .cancel) { dismiss() }
+            }
+        }
+        .navigationTitle(field.title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
 }
 
 @MainActor

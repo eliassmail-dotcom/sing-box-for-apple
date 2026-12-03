@@ -787,4 +787,72 @@ final class LXProfileOverridesTests: XCTestCase {
             try ExtensionStartOptions.writeSnapshot(candidate, to: missingURL, expectedCurrent: candidate)
         )
     }
+    private var studioFixture: String {
+        """
+        {"outbounds":[{"type":"direct","tag":"direct"},{"type":"vless","tag":"one","server":"one.example","server_port":443},{"type":"vless","tag":"two","server":"two.example","server_port":443},{"type":"selector","tag":"Auto","outbounds":["one","two"]}],"route":{"final":"Auto","rules":[{"domain_suffix":["example.org"],"action":"route","outbound":"Auto"},{"ip_cidr":["10.7.0.1/32"],"action":"reject"}]},"dns":{"servers":[{"type":"local","tag":"local"},{"type":"https","tag":"secure","server":"1.1.1.1"}],"final":"local","rules":[{"domain_suffix":["example.org"],"server":"local"}]},"endpoints":[{"type":"tailscale","tag":"tailscale"}],"future":{"keep":null,"flag":false,"zero":0,"ordered":[2,1]}}
+        """
+    }
+
+    func testStudioNoOpAndProfileIsolation() throws {
+        XCTAssertEqual(try LXStudioConfiguration.apply(studioFixture, edits: []), studioFixture)
+        let field = try XCTUnwrap(LXStudioConfiguration.fields(studioFixture).first { $0.title == "Маршрут по умолчанию" })
+        let edit = try XCTUnwrap(field.edit(value: ["direct"]))
+        var store = LXOverridesStore()
+        store.studioEdits = ["42": [edit]]
+        let raw = try store.encode()
+        XCTAssertEqual(try LXProfileOverrides.apply(studioFixture, profileID: 99, storedJSON: raw), studioFixture)
+        let applied = try parsed(LXProfileOverrides.apply(studioFixture, profileID: 42, storedJSON: raw))
+        XCTAssertEqual((applied["route"] as? [String: Any])?["final"] as? String, "direct")
+        XCTAssertEqual(applied["future"] as? NSDictionary, try parsed(studioFixture)["future"] as? NSDictionary)
+    }
+
+    func testStudioRuleIdentitySurvivesReorderButNotChangedCondition() throws {
+        let field = try XCTUnwrap(LXStudioConfiguration.fields(studioFixture).first { $0.section == "Маршрутизация" && $0.title == "Правило 1" })
+        let edit = try XCTUnwrap(field.edit(value: ["direct"]))
+        var root = try parsed(studioFixture)
+        var route = try XCTUnwrap(root["route"] as? [String: Any])
+        var rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        rules.swapAt(0, 1)
+        route["rules"] = rules; root["route"] = route
+        let reordered = String(decoding: try JSONSerialization.data(withJSONObject: root), as: UTF8.self)
+        let result = try parsed(LXStudioConfiguration.apply(reordered, edits: [edit]))
+        let resultRules = try XCTUnwrap((result["route"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertEqual(resultRules[0]["action"] as? String, "reject")
+        XCTAssertEqual(resultRules[1]["outbound"] as? String, "direct")
+        rules[1]["domain_suffix"] = ["different.example"]
+        route["rules"] = rules; root["route"] = route
+        let changed = String(decoding: try JSONSerialization.data(withJSONObject: root), as: UTF8.self)
+        XCTAssertThrowsError(try LXStudioConfiguration.apply(changed, edits: [edit]))
+    }
+
+    func testStudioPoolDeltaRebasesAndRejectsChangedSelectedLeaf() throws {
+        let field = try XCTUnwrap(LXStudioConfiguration.fields(studioFixture).first { $0.section == "Группы" && $0.title == "Auto" })
+        let edit = try XCTUnwrap(field.edit(value: ["two"]))
+        var root = try parsed(studioFixture)
+        var outs = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+        outs.insert(["type":"vless","tag":"three","server":"three.example","server_port":443], at: 3)
+        outs[4]["outbounds"] = ["one","two","three"]; root["outbounds"] = outs
+        let refreshed = String(decoding: try JSONSerialization.data(withJSONObject: root), as: UTF8.self)
+        let result = try parsed(LXStudioConfiguration.apply(refreshed, edits: [edit]))
+        let group = try XCTUnwrap((result["outbounds"] as? [[String: Any]])?.last)
+        XCTAssertEqual(group["outbounds"] as? [String], ["two","three"])
+        let route = try XCTUnwrap(LXStudioConfiguration.fields(studioFixture).first { $0.title == "Маршрут по умолчанию" })
+        let selectLeaf = try XCTUnwrap(route.edit(value: ["one"]))
+        outs[1]["server"] = "replacement.example"; root["outbounds"] = outs
+        let replacement = String(decoding: try JSONSerialization.data(withJSONObject: root), as: UTF8.self)
+        XCTAssertThrowsError(try LXStudioConfiguration.apply(replacement, edits: [selectLeaf]))
+    }
+
+    func testStudioDNSAndTailscalePreserveUnrelatedFields() throws {
+        let fields = try LXStudioConfiguration.fields(studioFixture)
+        let dns = try XCTUnwrap(fields.first { $0.title == "Резервный DNS" })
+        let tail = try XCTUnwrap(fields.first { $0.section == "Локальные сети" })
+        let edits = try [XCTUnwrap(dns.edit(value: ["secure"])), XCTUnwrap(tail.edit(value: ["Auto"]))]
+        let result = try parsed(LXStudioConfiguration.apply(studioFixture, edits: edits))
+        XCTAssertEqual((result["dns"] as? [String: Any])?["final"] as? String, "secure")
+        XCTAssertEqual((result["endpoints"] as? [[String: Any]])?.first?["detour"] as? String, "Auto")
+        XCTAssertEqual(result["route"] as? NSDictionary, try parsed(studioFixture)["route"] as? NSDictionary)
+        XCTAssertEqual(result["outbounds"] as? NSArray, try parsed(studioFixture)["outbounds"] as? NSArray)
+    }
+
 }
