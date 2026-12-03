@@ -614,3 +614,13 @@ console.log('CS012_BASELINE_OK',foundationParity,'EXECUTABLE_HAPP_SUCCESSES',exe
   assert.deepEqual(JSON.parse(run(raw,env,q,{services:[{...service,enabled:false}]}).json),p);
   console.log("CS2_SERVICE_OVERLAY_OK");
 }
+
+{
+  const base=run(raw,env,{});assert.equal(base.ok,true);const p=JSON.parse(base.json);
+  const leaf=p.outbounds.find(x=>x.type==="vless"&&!x.detour);assert.ok(leaf);
+  const topology={version:1,groups:[{id:"g",title:"test",members:[{kind:"builtin",id:leaf.tag}],filters:[]}],strategies:[{id:"s",title:"manual",groupId:"g",mode:"manual"}],chains:[]};
+  const service={id:"top-test",title:"Test",enabled:true,conditionKind:"domain_suffix",values:["example.test"],outbound:"cs2-strategy-s",reject:false,dnsServers:[]};
+  const result=run(raw,env,{}, {topology,services:[service]});assert.equal(result.ok,true,result.error);
+  const cfg=JSON.parse(result.json);assert.deepEqual(cfg.outbounds.at(-1).outbounds,[leaf.tag]);assert.ok(cfg.route.rules.some(x=>x.outbound==="cs2-strategy-s"));
+  console.log("CS2_TOPOLOGY_OVERLAY_OK");
+}

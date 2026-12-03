@@ -37,12 +37,67 @@ struct CS2ServicePolicy: Codable, Hashable, Identifiable {
     var dnsServers: [String] = []
 }
 
+struct CS2Reference: Codable, Hashable, Identifiable {
+    var id: String
+    var kind: String
+    var stableKey: String { kind + ":" + id }
+}
+struct CS2Group: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var title = ""
+    var members: [CS2Reference] = []
+    var filters: [CS01Rule] = []
+    var matchAll = true
+    var includeAll = false
+}
+struct CS2Strategy: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var title = ""
+    var groupId: UUID
+    var mode = "manual"
+    var intervalSeconds = 60
+    var idleSeconds = 180
+    var tolerance = 50
+    var pool = 3
+    var poolTolerance = 0
+    var probeURL = "https://www.gstatic.com/generate_204"
+    var sticky: [String]? = nil
+    var interrupt: Bool? = nil
+}
+struct CS2HopOverrides: Codable, Hashable {
+    var recordFragment: Bool? = nil
+    var keyShare: String? = nil
+    var tcpConcurrent: Bool? = nil
+    var connectTimeoutSeconds: Int? = nil
+    var dnsResolver: String? = nil
+}
+struct CS2Hop: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var groupId: UUID
+    var mode = "manual"
+    var overrides = CS2HopOverrides()
+}
+struct CS2Chain: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var title = ""
+    var hops: [CS2Hop] = []
+}
+struct CS2Topology: Codable, Hashable {
+    var version = 1
+    var groups: [CS2Group] = []
+    var strategies: [CS2Strategy] = []
+    var chains: [CS2Chain] = []
+    var isEmpty: Bool { groups.isEmpty && strategies.isEmpty && chains.isEmpty }
+}
+
 struct CS01Policy: Codable, Hashable {
     var criteria: [String: [CS01Rule]] = [:]
     var filters: [CS01Rule] = []
     var overrides: [String: CS01Override] = [:]
     var services: [CS2ServicePolicy]? = nil
-    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) && (services ?? []).isEmpty }
+    var topology: CS2Topology? = nil
+    var identityRefs: [String: [String]]? = nil
+    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) && (services ?? []).isEmpty && (topology?.isEmpty ?? true) }
 }
 
 struct CS01ProviderProfile: Codable, Identifiable, Hashable {
@@ -325,6 +380,7 @@ struct CS01Store: Codable {
     var logicalNodes: [CS01LogicalNode]? = nil
     var lastSnapshotDigest: String? = nil
     var services: [CS2ServicePolicy]? = nil
+    var topology: CS2Topology? = nil
 
     static func snapshotDigest(_ raw: String) -> String {
         SHA256.hash(data:Data(raw.utf8)).map { String(format:"%02x",$0) }.joined()
@@ -828,13 +884,23 @@ struct CS01Store: Codable {
         let connection = connections?.first { $0.id == record.connectionID }?.manual ?? .init()
         return Self.mergeManual(Self.mergeManual(Self.mergeManual(groupManual(record.logicalID),connection),record.legacyInherited ?? .init()),record.manual)
     }
+    private var topologyIdentityRefs: [String: [String]]? {
+        guard let topology, !topology.isEmpty else { return nil }
+        let refs = Set(topology.groups.flatMap(\.members).filter { $0.kind == "connection" || $0.kind == "logical" }.map(\.stableKey))
+        var result: [String: [String]] = [:]
+        for record in records where record.missingSince == nil {
+            let keys = ["logical:" + record.logicalID.uuidString] + (record.connectionID.map { ["connection:" + $0.uuidString] } ?? [])
+            for key in keys where refs.contains(key) { result[key, default: []].append(record.sourceKey) }
+        }
+        return result.mapValues { Array(Set($0)).sorted() }
+    }
     var policy: CS01Policy {
         var mapped: [String: CS01Override] = [:]
         for record in records where record.missingSince == nil {
             let manual = effectiveManual(record)
             if !manual.isEmpty { mapped[record.sourceKey] = manual }
         }
-        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped, services: services)
+        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped, services: services, topology: topology, identityRefs: topologyIdentityRefs)
     }
     var policySignature: String {
         var manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
@@ -843,7 +909,7 @@ struct CS01Store: Codable {
             if let legacy = record.legacyInherited, !legacy.isEmpty { manual["legacy:" + record.id.uuidString] = legacy }
         }
         for connection in connections ?? [] where !connection.manual.isEmpty { manual["connection:" + connection.id.uuidString] = connection.manual }
-        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual, services: services)
+        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual, services: services, topology: topology, identityRefs: topologyIdentityRefs)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(p).base64EncodedString()) ?? ""
     }
