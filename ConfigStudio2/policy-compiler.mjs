@@ -1,5 +1,22 @@
 // Shared pure CS2 policy overlay; independent of Apple/Windows/cloud I/O.
 // A caller must supply stable persisted base rule IDs and validate the result with the actual core.
+export function buildDnsCascade(scope, id, servers, timeout = "3s") {
+  if (!scope || typeof scope !== "object" || Array.isArray(scope) || !Object.keys(scope).length) throw new Error("POLICY_DNS_SCOPE");
+  const forbidden = ["action","server","tag","timeout","match_response","response_rcode"];
+  if (forbidden.some(key=>Object.hasOwn(scope,key))) throw new Error("POLICY_DNS_SCOPE");
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id)) throw new Error("POLICY_DNS_CASCADE_ID");
+  if (!Array.isArray(servers) || servers.length < 2 || servers.length > 3 || servers.some(x=>typeof x!=="string"||!x.trim()) || new Set(servers).size!==servers.length) throw new Error("POLICY_DNS_CASCADE_SERVERS");
+  if (typeof timeout!=="string"||!/^[1-9]\d*(ms|s|m)$/.test(timeout)) throw new Error("POLICY_DNS_CASCADE_TIMEOUT");
+  const result=[];
+  for(let i=0;i<servers.length-1;i++){
+    const tag="dns-eval-"+id+(i===0?"":"-reserve");
+    result.push({...scope,action:"evaluate",server:servers[i],tag,timeout});
+    for(const rcode of ["NOERROR","NXDOMAIN"])result.push({...scope,match_response:tag,response_rcode:rcode,action:"respond"});
+  }
+  result.push({...scope,action:"route",server:servers[servers.length-1],timeout});
+  return result;
+}
+
 export function compilePolicyRules(input) {
   const copy = value => JSON.parse(JSON.stringify(value));
   const fail = (code, detail) => { throw new Error(`${code}: ${detail}`); };
@@ -29,6 +46,7 @@ export function compilePolicyRules(input) {
     if (!Number.isInteger(n) || n < 0 || n > profile[layer].rules.length) fail("POLICY_LOCKED_PREFIX", layer);
   }
   const additions = {route: new Map(), dns: new Map()};
+  const usedDnsRuleTags = new Set(profile.dns.rules.map(r=>r.tag).filter(Boolean));
   function validateCondition(rule, path) {
     if (!rule || typeof rule !== "object" || Array.isArray(rule)) fail("POLICY_RULE", path);
     if (rule.rule_set !== undefined) {
@@ -56,6 +74,22 @@ export function compilePolicyRules(input) {
       const index = anchor === null ? profile[layer].rules.length : base[layer].get(anchor);
       if (index === undefined) fail("POLICY_ANCHOR_MISSING", item.id);
       if (index < (locked[layer] ?? 0)) fail("POLICY_SYSTEM_PRIORITY", item.id);
+      if (item.kind === "dnsCascade") {
+        if (layer !== "dns" || item.rule !== undefined) fail("POLICY_DNS_CASCADE_LAYER", item.id);
+        validateCondition(item.scope,item.id);
+        if (!Array.isArray(item.servers) || item.servers.some(server=>!dnsTags.has(server))) fail("POLICY_DNS_MISSING",item.id);
+        const rules = buildDnsCascade(item.scope,item.id,item.servers,item.timeout);
+        for (const rule of rules) {
+          if (rule.tag) {
+            if (usedDnsRuleTags.has(rule.tag)) fail("POLICY_DNS_TAG_COLLISION",rule.tag);
+            usedDnsRuleTags.add(rule.tag);
+          }
+        }
+        const bucket=additions.dns.get(index)??[];
+        bucket.push(...copy(rules)); additions.dns.set(index,bucket);
+        continue;
+      }
+      if (item.kind !== undefined && item.kind !== "rule") fail("POLICY_KIND_UNSUPPORTED",item.id);
       const rule = item.rule;
       validateCondition(rule, item.id);
       // Only the safe portable action subset is accepted in this first compiler.

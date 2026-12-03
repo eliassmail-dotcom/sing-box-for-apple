@@ -1,5 +1,5 @@
 import test from "node:test";
-import {compilePolicyRules} from "../ConfigStudio2/policy-compiler.mjs";
+import {compilePolicyRules,buildDnsCascade} from "../ConfigStudio2/policy-compiler.mjs";
 const fixture=()=>({version:1,profile:{outbounds:[{tag:"direct"},{tag:"main"},{tag:"special"}],endpoints:[{tag:"corp"}],route:{rules:[{action:"hijack-dns",port:53},{action:"route",outbound:"corp",domain_suffix:["corp.test"]},{action:"route",outbound:"main",rule_set:["proxy"]}],rule_set:[{tag:"proxy"}],final:"main"},dns:{servers:[{tag:"primary"},{tag:"special-dns"}],rules:[{action:"route",server:"primary"}],final:"primary"}},baseRuleIds:{route:["system","corporate","general"],dns:["dns-default"]},lockedPrefix:{route:2,dns:0},policies:[]});
 const policy=()=>({id:"policy-1",rules:[{id:"route-1",layer:"route",before:"general",rule:{domain_suffix:["example.test"],action:"route",outbound:"special"}},{id:"dns-1",layer:"dns",before:"dns-default",rule:{domain_suffix:["example.test"],action:"route",server:"special-dns"}}]});
 function expectError(fn, code){try{fn();}catch(e){if(String(e.message).startsWith(code+":"))return;throw e;}throw Error("expected "+code);}
@@ -14,3 +14,38 @@ test("duplicate ID rejected", ()=>{const i=fixture();i.policies=[policy(),policy
 test("nested AND OR and missing rule set checked", ()=>{const i=fixture();i.policies=[policy()];i.policies[0].rules[0].rule={type:"logical",mode:"and",rules:[{rule_set:["proxy"]},{type:"logical",mode:"or",rules:[{domain_suffix:["example.test"]},{port:443}]}],outbound:"special"};compilePolicyRules(i);i.policies[0].rules[0].rule.rules[0].rule_set=["deleted"];expectError(()=>compilePolicyRules(i),"POLICY_RULE_SET");});
 test("unsupported action is explicit failure", ()=>{const i=fixture();i.policies=[policy()];i.policies[0].rules[1].rule.action="evaluate";expectError(()=>compilePolicyRules(i),"POLICY_ACTION_UNSUPPORTED");});
 test("same anchor preserves user order", ()=>{const i=fixture();i.policies=[policy()];i.policies[0].rules.push({id:"route-2",layer:"route",before:"general",rule:{action:"reject",domain_suffix:["ads.test"]}});const o=compilePolicyRules(i);if(o.route.rules[2].outbound!=="special"||o.route.rules[3].action!=="reject")throw Error("order");});
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+const swift = fs.readFileSync(new URL("../ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift",import.meta.url),"utf8");
+const start=swift.indexOf("function addDnsCascade(");
+const end=swift.indexOf("\nfunction buildDnsConfiguration(",start);
+assert.ok(start>=0 && end>start);
+const legacy=vm.runInNewContext('const DNS_TIMEOUT="3s";'+swift.slice(start,end)+';addDnsCascade');
+for(const count of [2,3]) {
+  test("DNS cascade "+count+" tiers preserves exact legacy semantics",()=>{
+    const scope={domain_suffix:["example.test"],clash_mode:"G-Gemini"}, servers=["primary","backup","emergency"].slice(0,count);
+    const expected=[];legacy(expected,scope,"example",...servers);
+    assert.equal(JSON.stringify(buildDnsCascade(scope,"example",servers)),JSON.stringify(expected));
+  });
+}
+test("generic DNS cascade uses existing servers and exact position",()=>{
+  const i=fixture();
+  i.policies=[{id:"service",rules:[{id:"cascade",kind:"dnsCascade",layer:"dns",before:"dns-default",scope:{domain_suffix:["service.test"]},servers:["special-dns","primary"]}]}];
+  const out=compilePolicyRules(i);
+  assert.equal(out.dns.rules.length,5);
+  assert.equal(out.dns.rules[2].response_rcode,"NXDOMAIN");
+  assert.equal(out.dns.rules[3].server,"primary");
+  assert.equal(i.profile.dns.rules.length,1);
+});
+test("cascade cannot overwrite a previous evaluation tag",()=>{
+  const i=fixture();i.profile.dns.rules[0].tag="dns-eval-cascade";
+  i.policies=[{id:"service",rules:[{id:"cascade",kind:"dnsCascade",layer:"dns",before:"dns-default",scope:{domain_suffix:["service.test"]},servers:["special-dns","primary"]}]}];
+  expectError(()=>compilePolicyRules(i),"POLICY_DNS_TAG_COLLISION");
+});
+test("cascade rejects missing server and duplicate server",()=>{
+  const i=fixture();i.policies=[{id:"service",rules:[{id:"cascade",kind:"dnsCascade",layer:"dns",before:"dns-default",scope:{domain_suffix:["service.test"]},servers:["special-dns","unknown"]}]}];
+  expectError(()=>compilePolicyRules(i),"POLICY_DNS_MISSING");
+  assert.throws(()=>buildDnsCascade({domain:["service.test"]},"id",["primary","primary"]),/POLICY_DNS_CASCADE_SERVERS/);
+});
