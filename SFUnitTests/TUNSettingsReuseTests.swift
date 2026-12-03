@@ -37,6 +37,14 @@ final class TUNSettingsReuseTests: XCTestCase {
         XCTAssertFalse(state.matches(key, fd: 7))
     }
 
+    func testManualRoutingOnlyInstallsConnectedIPv4Subnets() {
+        let routes = ExtensionPlatformInterface.connectedIPv4Routes(
+            addresses: ["172.19.0.5", "10.8.0.7", "192.0.2.1", "invalid", "10.0.0.1", "10.0.0.1"],
+            masks: ["255.255.255.252", "255.255.255.0", "255.255.255.255", "255.255.255.0", "0.0.0.0", "255.0.255.0"])
+        XCTAssertEqual(routes.map(\.destinationAddress), ["172.19.0.4", "10.8.0.0"])
+        XCTAssertEqual(routes.map(\.destinationSubnetMask), ["255.255.255.252", "255.255.255.0"])
+    }
+
     func testProxyAndIPv6ChangesInvalidateKey() {
         let s = settings()
         let key = TUNNetworkSettingsKey(s)
