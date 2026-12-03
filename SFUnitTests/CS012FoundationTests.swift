@@ -265,7 +265,7 @@ final class CS012FoundationTests: XCTestCase {
     }
 
     func testAmbiguousRepeatedOccurrencesDoNotTransferChildPolicy() async throws {
-        let engine = LocalGeneratorEngine()
+        let engine = Self.graphEngine
         let leaf:[String:Any] = ["tag":"same","protocol":"vless","settings":["vnext":[["address":"duplicate.example.net","port":443,"users":[["id":"11111111-1111-4111-8111-111111111111"]]]]]]
         let original = try encode([["remarks":"Repeated profile","outbounds":[leaf,leaf]]])
         let first = try await engine.execute(variables:env,subscription:original,query:[:],preview:true)
@@ -321,7 +321,7 @@ final class CS012FoundationTests: XCTestCase {
 
     func testCS2ServicePolicyPersistenceAndGraph() async throws {
         let raw = try fixture()
-        let engine = LocalGeneratorEngine()
+        let engine = Self.graphEngine
         let base = try await engine.execute(variables: env, subscription: raw, query: query)
         let baseJSON = try XCTUnwrap(base.json)
         var store = CS01Store()
@@ -343,7 +343,7 @@ final class CS012FoundationTests: XCTestCase {
 
     func testCS2LogicalAddressGroupAndCascadeCoreValidation() async throws {
         let raw = try fixture()
-        let engine = LocalGeneratorEngine()
+        let engine = Self.graphEngine
         let base = try await engine.execute(variables: env, subscription: raw, query: query)
         let baseJSON = try XCTUnwrap(base.json)
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(baseJSON.utf8)) as? [String: Any])
@@ -366,7 +366,7 @@ final class CS012FoundationTests: XCTestCase {
 
     func testCS2CustomResourcesAndDefaultCoreValidation() async throws {
         let raw = try fixture()
-        let engine = LocalGeneratorEngine()
+        let engine = Self.graphEngine
         let base = try await engine.execute(variables: env, subscription: raw, query: query)
         let baseJSON = try XCTUnwrap(base.json)
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(baseJSON.utf8)) as? [String: Any])

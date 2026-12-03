@@ -52,6 +52,23 @@ def boot(devices, attempt):
         cleanup(udid)
         raise
 
+def read_summary(result):
+    # The simulator image may be CPU-starved after test execution. Keep the
+    # result bundle as the sole source of truth, but retry its extraction
+    # without repeating successful tests or accepting console-only evidence.
+    for attempt in range(3):
+        try:
+            value = json.loads(subprocess.check_output(
+                ["xcrun","xcresulttool","get","test-results","summary","--path",str(result),"--format","json"],
+                timeout=180, stderr=subprocess.PIPE))
+            if isinstance(value, dict) and all(k in value for k in ("passedTests","failedTests","skippedTests")):
+                return value
+            print(f"::warning::Incomplete XCTest summary {result}: {value}", flush=True)
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired,ValueError) as error:
+            print(f"::warning::XCTest summary {result} attempt {attempt+1}: {error}", flush=True)
+        time.sleep(5)
+    return None
+
 def run_test(name, selection, udid, attempt):
     result = pathlib.Path(f"build/CI-{name}-{attempt+1}.xcresult")
     log = pathlib.Path(f"build/CI-{name}-{attempt+1}.log")
@@ -96,12 +113,7 @@ def run_test(name, selection, udid, attempt):
         finally:
             thread.join()
     print(f"CI_SESSION {name} wall={time.monotonic()-start:.1f}s rc={code}",flush=True)
-    summary = None
-    if (result/"Info.plist").exists():
-        try:
-            summary = json.loads(subprocess.check_output(["xcrun","xcresulttool","get","test-results","summary","--path",str(result),"--format","json"],timeout=30))
-        except (subprocess.CalledProcessError,subprocess.TimeoutExpired,ValueError):
-            pass
+    summary = read_summary(result) if result.is_dir() else None
     return code,summary,result,log
 
 def is_infra(summary, log):
@@ -150,7 +162,8 @@ def main():
                 raise SystemExit(f"XCTest {name} did not complete")
         assert len(results)==2
         call(["xcrun","xcresulttool","merge",*[str(r) for r in results],"--output-path","build/B51.xcresult"],120)
-        summary=json.loads(subprocess.check_output(["xcrun","xcresulttool","get","test-results","summary","--path","build/B51.xcresult","--format","json"],timeout=30))
+        summary=read_summary(pathlib.Path("build/B51.xcresult"))
+        assert summary is not None, "Merged XCTest summary unavailable"
         assert summary["passedTests"]==args.expected_tests and summary["failedTests"]==0 and summary["skippedTests"]==0,summary
         print("CI_ALL_FUNCTIONAL_TESTS_OK",args.expected_tests,flush=True)
     finally:
