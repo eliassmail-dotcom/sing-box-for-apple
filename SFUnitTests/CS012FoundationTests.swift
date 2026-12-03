@@ -472,6 +472,28 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertEqual(validated, true)
     }
 
+
+    func testCS2AggregateSourcesPreserveRegistryAndProvenance() async throws {
+        let first = CS01SourceDescriptor(id: UUID(), url: "", pasted: try fixture(), fetch: [:])
+        let second = CS01SourceDescriptor(id: UUID(), url: "", pasted: try fixture(), fetch: [:])
+        var settings = CS01Settings()
+        settings.select(first)
+        settings.otherSources = [second]
+        let members = [first.id, second.id]
+        let raw = try await Self.graphEngine.aggregateInput(members, settings: settings, variables: env, query: query, fresh: false)
+        let result = try await Self.graphEngine.execute(variables: env, subscription: raw, query: query, preview: true)
+        let rows = try XCTUnwrap(result.catalog)
+        XCTAssertEqual(Set(rows.compactMap(\.aggregateSourceID)), Set(members.map(\.uuidString)))
+        XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
+        let combined = CS01SourceDescriptor(id: UUID(), url: "", pasted: raw, fetch: [:], aggregateSources: members)
+        settings.select(combined)
+        XCTAssertEqual(settings.active.aggregateSources, members)
+        XCTAssertNil(settings.removeSource(first.id))
+        XCTAssertEqual(try JSONDecoder().decode(CS01Settings.self, from: JSONEncoder().encode(settings)).active.aggregateSources, members)
+        XCTAssertNotNil(settings.removeSource(combined.id))
+        XCTAssertNotNil(settings.removeSource(first.id))
+    }
+
     #if DEBUG
     func testCS012WorkspaceOccurrencePolicy() async throws {
         let raw = try fixture()

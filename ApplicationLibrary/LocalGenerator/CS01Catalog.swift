@@ -532,7 +532,7 @@ struct CS01Row: Codable, Identifiable, Hashable {
         return "Разрешён"
     }
     enum CodingKeys: String, CodingKey {
-        case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, displayName, sourceIdentifier, protocolName = "protocol"
+        case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, displayName, sourceIdentifier, aggregateSourceID, protocolName = "protocol"
         case profileID, profileTechnical, profilePosition, occurrenceMatch, connectionName, providerProfileName
         case transport, security, server, port, sni, white, russia, gemini
         case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, catalogFallbackRole, catalogBase, generatorPools, sourceJSON, normalizedJSON, effectiveJSON
