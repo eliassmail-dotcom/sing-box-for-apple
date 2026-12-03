@@ -203,6 +203,54 @@ final class CS01Session: ObservableObject {
         return (Array(Set(targets)).sorted(), Array(Set(tags((graph["dns"] as? [String: Any])?["servers"]))).sorted())
     }
 
+    func topologyTargets() async throws -> (builtins: [String], dns: [String]) {
+        guard ready, !busy else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог занят или ещё не загружен.") }
+        busy = true
+        defer { busy = false }
+        var policy = store.policy
+        policy.services = nil
+        policy.topology = nil
+        policy.identityRefs = nil
+        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
+        guard let json = result.json, let data = json.data(using: .utf8),
+              let graph = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
+        }
+        let builtins = ((graph["outbounds"] as? [[String: Any]] ?? []) + (graph["endpoints"] as? [[String: Any]] ?? []))
+            .filter { ($0["type"] as? String) != "vless" }
+            .compactMap { $0["tag"] as? String }
+        let dns = ((graph["dns"] as? [String: Any])?["servers"] as? [[String: Any]] ?? []).compactMap { $0["tag"] as? String }
+        return (Array(Set(builtins)).sorted(), Array(Set(dns)).sorted())
+    }
+
+    func saveTopology(_ topology: CS2Topology, source: UUID) async throws {
+        guard ready, !busy, source == sourceID else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник изменился или каталог занят.") }
+        busy = true
+        defer { busy = false }
+        var next = store
+        next.topology = topology.isEmpty ? nil : topology
+        let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: next.policy)
+        guard let json = result.json, let graph = result.catalog else {
+            throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
+        }
+        guard try await LocalGeneratorEngine.validateGraph(json, query: query) == true else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Для сохранения необходима проверка ядром iOS.")
+        }
+        try Task.checkCancellation()
+        let signature = try CS01GraphEvidence.signature(raw: raw, env: env, query: query, policy: next.policy)
+        next.updatePassports(graph)
+        try next.save(key)
+        store = next
+        rows = graph
+        profiles = result.profiles ?? profiles
+        coreValidated = true
+        graphDate = Date()
+        generationError = nil
+        message = nil
+        try? CS01GraphEvidence(signature: signature, generatedAt: Date(), coreValidated: true, rows: graph).save(sourceID: source)
+        applicationInputRevision += 1
+    }
+
     func saveServicePolicies(_ policies: [CS2ServicePolicy], source: UUID) async throws {
         guard ready, !busy, source == sourceID else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник изменился или каталог занят.") }
         busy = true
@@ -405,6 +453,19 @@ struct CS01WorkspaceView: View {
                             Text("\(session.store.services?.count ?? 0)").foregroundStyle(.secondary)
                         }
                     }.disabled(!session.ready || session.busy || openingSource)
+                }
+                Section {
+                    ForEach(CS2TopologyPage.allCases) { page in
+                        NavigationLink {
+                            CS2TopologyView(session: session, page: page)
+                        } label: {
+                            HStack {
+                                Label(page.title, systemImage: page.icon)
+                                Spacer()
+                                Text("\(page.count(session.store.topology ?? CS2Topology()))").foregroundStyle(.secondary)
+                            }
+                        }.disabled(!session.ready || session.busy || openingSource)
+                    }
                 }
                 Section("Генератор") {
                     NavigationLink { LocalGeneratorView(page: .settings) } label: { Label("Параметры генератора", systemImage: "slider.horizontal.3") }
@@ -1816,6 +1877,351 @@ private struct CS2ServicePolicyEditor: View {
                     dismiss()
                 }.disabled(!valid)
             }
+        }
+    }
+}
+
+private enum CS2TopologyPage: String, CaseIterable, Identifiable {
+    case groups, strategies, chains
+    var id: String { rawValue }
+    var title: String {
+        switch self { case .groups: "Группы"; case .strategies: "Стратегии"; case .chains: "Цепочки" }
+    }
+    var icon: String {
+        switch self { case .groups: "folder"; case .strategies: "arrow.triangle.branch"; case .chains: "link" }
+    }
+    func count(_ topology: CS2Topology) -> Int {
+        switch self { case .groups: topology.groups.count; case .strategies: topology.strategies.count; case .chains: topology.chains.count }
+    }
+}
+private enum CS2TopologyEdit: Identifiable {
+    case group(CS2Group), strategy(CS2Strategy), chain(CS2Chain)
+    var id: UUID {
+        switch self { case .group(let x): x.id; case .strategy(let x): x.id; case .chain(let x): x.id }
+    }
+}
+private struct CS2ReferenceChoice: Identifiable {
+    let ref: CS2Reference
+    let title: String
+    var id: String { ref.stableKey }
+}
+
+@MainActor
+private struct CS2TopologyView: View {
+    @ObservedObject var session: CS01Session
+    let page: CS2TopologyPage
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = CS2Topology()
+    @State private var source: UUID?
+    @State private var editing: CS2TopologyEdit?
+    @State private var builtins: [String] = []
+    @State private var dns: [String] = []
+    @State private var loading = true
+    @State private var saving = false
+    @State private var error: String?
+
+    private var choices: [CS2ReferenceChoice] {
+        let connections = (session.store.connections ?? []).filter { $0.missingSince == nil }.map {
+            CS2ReferenceChoice(ref: .init(id: $0.id.uuidString, kind: "connection"), title: $0.canonicalName)
+        }
+        let logical = (session.store.logicalNodes ?? []).filter { $0.missingSince == nil }.map { node in
+            let name = session.store.connections?.first(where: { $0.logicalID == node.id })?.canonicalName ?? "Логический узел"
+            return CS2ReferenceChoice(ref: .init(id: node.id.uuidString, kind: "logical"), title: name + " · все варианты")
+        }
+        let groups = draft.groups.map { CS2ReferenceChoice(ref: .init(id: $0.id.uuidString, kind: "group"), title: $0.title) }
+        let strategies = draft.strategies.map { CS2ReferenceChoice(ref: .init(id: $0.id.uuidString, kind: "strategy"), title: $0.title) }
+        let chains = draft.chains.map { CS2ReferenceChoice(ref: .init(id: $0.id.uuidString, kind: "chain"), title: $0.title) }
+        return connections + logical + groups + strategies + chains + builtins.map { CS2ReferenceChoice(ref: .init(id: $0, kind: "builtin"), title: $0) }
+    }
+    private func row(_ title: String, _ detail: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(detail).font(.caption).foregroundStyle(.secondary)
+            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+        }.contentShape(Rectangle())
+    }
+    var body: some View {
+        List {
+            Section {
+                switch page {
+                case .groups:
+                    ForEach(draft.groups) { item in
+                        Button { editing = .group(item) } label: { row(item.title, "\(item.members.count) · \(item.filters.count)") }.buttonStyle(.plain)
+                    }.onDelete { draft.groups.remove(atOffsets: $0) }.onMove { draft.groups.move(fromOffsets: $0, toOffset: $1) }
+                    Button { editing = .group(CS2Group()) } label: { Label("Добавить группу", systemImage: "plus") }
+                case .strategies:
+                    ForEach(draft.strategies) { item in
+                        Button { editing = .strategy(item) } label: { row(item.title, CS2ModePicker.title(item.mode)) }.buttonStyle(.plain)
+                    }.onDelete { draft.strategies.remove(atOffsets: $0) }.onMove { draft.strategies.move(fromOffsets: $0, toOffset: $1) }
+                    Button {
+                        if let group = draft.groups.first { editing = .strategy(CS2Strategy(groupId: group.id)) }
+                    } label: { Label("Добавить стратегию", systemImage: "plus") }.disabled(draft.groups.isEmpty)
+                case .chains:
+                    ForEach(draft.chains) { item in
+                        Button { editing = .chain(item) } label: { row(item.title, "\(item.hops.count) хопа") }.buttonStyle(.plain)
+                    }.onDelete { draft.chains.remove(atOffsets: $0) }.onMove { draft.chains.move(fromOffsets: $0, toOffset: $1) }
+                    Button {
+                        if let group = draft.groups.first { editing = .chain(CS2Chain(hops: [.init(groupId: group.id), .init(groupId: group.id)])) }
+                    } label: { Label("Добавить цепочку", systemImage: "plus") }.disabled(draft.groups.isEmpty)
+                }
+            }.disabled(loading || saving)
+            if loading { ProgressView() }
+            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+        }
+        .navigationTitle(page.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) { Button("Отменить") { dismiss() }.disabled(saving) }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Сохранить") {
+                    guard let source else { return }
+                    let snapshot = draft
+                    saving = true
+                    Task {
+                        defer { saving = false }
+                        do { try await session.saveTopology(snapshot, source: source); dismiss() }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }.disabled(loading || saving || session.busy || source == nil)
+            }
+            ToolbarItem(placement: .bottomBar) { EditButton().disabled(loading || saving) }
+        }
+        .navigationBarBackButtonHidden(saving)
+        .disabled(saving)
+        .task {
+            guard source == nil else { return }
+            source = session.sourceID
+            draft = session.store.topology ?? CS2Topology()
+            defer { loading = false }
+            do {
+                let result = try await session.topologyTargets()
+                builtins = result.builtins
+                dns = result.dns
+            } catch { self.error = error.localizedDescription }
+        }
+        .sheet(item: $editing) { item in
+            NavigationView {
+                switch item {
+                case .group(let group):
+                    CS2GroupEditor(group: group, choices: choices.filter { $0.ref.kind != "group" || $0.ref.id != group.id.uuidString }) { updated in
+                        if let i = draft.groups.firstIndex(where: { $0.id == updated.id }) { draft.groups[i] = updated }
+                        else { draft.groups.append(updated) }
+                    }
+                case .strategy(let strategy):
+                    CS2StrategyEditor(strategy: strategy, groups: draft.groups) { updated in
+                        if let i = draft.strategies.firstIndex(where: { $0.id == updated.id }) { draft.strategies[i] = updated }
+                        else { draft.strategies.append(updated) }
+                    }
+                case .chain(let chain):
+                    CS2ChainEditor(chain: chain, groups: draft.groups, dns: dns) { updated in
+                        if let i = draft.chains.firstIndex(where: { $0.id == updated.id }) { draft.chains[i] = updated }
+                        else { draft.chains.append(updated) }
+                    }
+                }
+            }.navigationViewStyle(.stack)
+        }
+    }
+}
+
+private struct CS2ModePicker: View {
+    @Binding var mode: String
+    static let values = ["manual", "hold", "fastest", "failover", "balancer", "roundRobin"]
+    static func title(_ mode: String) -> String {
+        switch mode {
+        case "manual": "Ручной выбор"
+        case "hold": "До отказа"
+        case "fastest": "Быстрейший"
+        case "failover": "По приоритету"
+        case "balancer": "Балансировка"
+        case "roundRobin": "Round-robin"
+        default: mode
+        }
+    }
+    var body: some View {
+        Picker("Алгоритм", selection: $mode) {
+            ForEach(Self.values, id: \.self) { value in Text(Self.title(value)).tag(value) }
+        }
+    }
+}
+private struct CS2GroupPicker: View {
+    @Binding var id: UUID
+    let groups: [CS2Group]
+    var body: some View {
+        Picker("Группа", selection: $id) {
+            if !groups.contains(where: { $0.id == id }) { Text("Группа удалена").tag(id) }
+            ForEach(groups) { Text($0.title).tag($0.id) }
+        }
+    }
+}
+
+@MainActor
+private struct CS2GroupEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var group: CS2Group
+    @State private var search = ""
+    let choices: [CS2ReferenceChoice]
+    let onSave: (CS2Group) -> Void
+    init(group: CS2Group, choices: [CS2ReferenceChoice], onSave: @escaping (CS2Group) -> Void) {
+        _group = State(initialValue: group); self.choices = choices; self.onSave = onSave
+    }
+    private var filtered: [CS2ReferenceChoice] {
+        choices.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }.prefix(200).map { $0 }
+    }
+    private func title(_ ref: CS2Reference) -> String {
+        choices.first(where: { $0.ref == ref })?.title ?? "Недоступно · " + ref.id
+    }
+    var body: some View {
+        List {
+            Section { TextField("Название", text: $group.title) }
+            Section("Состав") {
+                ForEach(group.members, id: \.stableKey) { ref in Text(title(ref)) }
+                    .onDelete { group.members.remove(atOffsets: $0) }
+                    .onMove { group.members.move(fromOffsets: $0, toOffset: $1) }
+                TextField("Найти узел или группу", text: $search)
+                ForEach(filtered.filter { choice in !group.members.contains(choice.ref) }) { choice in
+                    Button {
+                        group.members.append(choice.ref)
+                    } label: {
+                        HStack { Text(choice.title); Spacer(); Image(systemName: "plus.circle") }
+                    }
+                }
+            }
+            Section("Динамический состав") {
+                Toggle("Все доступные узлы", isOn: $group.includeAll)
+                Picker("Условия включения", selection: $group.matchAll) {
+                    Text("Все (И)").tag(true)
+                    Text("Любое (ИЛИ)").tag(false)
+                }
+                ForEach($group.filters) { $filter in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("Действие", selection: $filter.action) { Text("Включить").tag("include"); Text("Исключить").tag("exclude") }
+                        Picker("Поле", selection: $filter.field) {
+                            ForEach([("name","Название"),("country","Страна"),("labels","Метка"),("protocol","Протокол"),("transport","Транспорт"),("security","Защита"),("white","White"),("russia","Россия"),("gemini","Gemini"),("catalogBase","Основные")], id: \.0) { Text($0.1).tag($0.0) }
+                        }
+                        Picker("Совпадение", selection: $filter.match) {
+                            Text("Содержит").tag("contains"); Text("Точно").tag("exact"); Text("Начинается с").tag("prefix"); Text("Заканчивается на").tag("suffix")
+                        }
+                        TextField("Значение", text: $filter.value)
+                    }
+                }.onDelete { group.filters.remove(atOffsets: $0) }
+                Button { group.filters.append(CS01Rule(action: "include")) } label: { Label("Добавить условие", systemImage: "plus") }
+            }
+        }
+        .navigationTitle("Группа")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Готово") { onSave(group); dismiss() }
+                    .disabled(group.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || group.filters.contains { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            }
+            ToolbarItem(placement: .bottomBar) { EditButton() }
+        }
+    }
+}
+
+@MainActor
+private struct CS2StrategyEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var strategy: CS2Strategy
+    let groups: [CS2Group]
+    let onSave: (CS2Strategy) -> Void
+    init(strategy: CS2Strategy, groups: [CS2Group], onSave: @escaping (CS2Strategy) -> Void) {
+        _strategy = State(initialValue: strategy); self.groups = groups; self.onSave = onSave
+    }
+    var body: some View {
+        Form {
+            Section {
+                TextField("Название", text: $strategy.title)
+                CS2GroupPicker(id: $strategy.groupId, groups: groups)
+                CS2ModePicker(mode: $strategy.mode)
+            }
+            if strategy.mode != "manual" {
+                Section("Проверка доступности") {
+                    TextField("URL проверки", text: $strategy.probeURL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Stepper("Интервал: \(strategy.intervalSeconds) с", value: $strategy.intervalSeconds, in: 10...3600, step: 10)
+                    Stepper("Idle timeout: \(strategy.idleSeconds) с", value: $strategy.idleSeconds, in: 10...7200, step: 10)
+                    if strategy.mode == "fastest" { Stepper("Допуск: \(strategy.tolerance) мс", value: $strategy.tolerance, in: 0...1000, step: 25) }
+                    if strategy.mode == "balancer" || strategy.mode == "roundRobin" {
+                        Stepper("Размер пула: \(strategy.pool)", value: $strategy.pool, in: 1...32)
+                        Stepper("Допуск пула: \(strategy.poolTolerance) мс", value: $strategy.poolTolerance, in: 0...1000, step: 25)
+                    }
+                }
+            }
+            Section {
+                Picker("При смене узла", selection: $strategy.interrupt) {
+                    Text("По умолчанию").tag(nil as Bool?)
+                    Text("Сохранять соединения").tag(Optional(false))
+                    Text("Прерывать соединения").tag(Optional(true))
+                }
+            }
+        }
+        .navigationTitle("Стратегия")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Готово") { onSave(strategy); dismiss() }
+                    .disabled(strategy.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !groups.contains { $0.id == strategy.groupId } || (strategy.mode != "manual" && strategy.idleSeconds < strategy.intervalSeconds))
+            }
+        }
+    }
+}
+
+@MainActor
+private struct CS2ChainEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var chain: CS2Chain
+    let groups: [CS2Group]
+    let dns: [String]
+    let onSave: (CS2Chain) -> Void
+    init(chain: CS2Chain, groups: [CS2Group], dns: [String], onSave: @escaping (CS2Chain) -> Void) {
+        _chain = State(initialValue: chain); self.groups = groups; self.dns = dns; self.onSave = onSave
+    }
+    var body: some View {
+        List {
+            Section { TextField("Название", text: $chain.title) }
+            Section("Хопы от клиента к выходу") {
+                ForEach($chain.hops) { $hop in
+                    VStack(alignment: .leading, spacing: 6) {
+                        CS2GroupPicker(id: $hop.groupId, groups: groups)
+                        CS2ModePicker(mode: $hop.mode)
+                        DisclosureGroup("Параметры хопа") {
+                            Picker("Record fragmentation", selection: $hop.overrides.recordFragment) {
+                                Text("Наследовать").tag(nil as Bool?); Text("Включить").tag(Optional(true)); Text("Выключить").tag(Optional(false))
+                            }
+                            Picker("Key share", selection: $hop.overrides.keyShare) {
+                                Text("Наследовать").tag(nil as String?); Text("Hybrid").tag(Optional("hybrid")); Text("Classical").tag(Optional("classical"))
+                            }
+                            Picker("TCP concurrent", selection: $hop.overrides.tcpConcurrent) {
+                                Text("Наследовать").tag(nil as Bool?); Text("Включить").tag(Optional(true)); Text("Выключить").tag(Optional(false))
+                            }
+                            Picker("Connect timeout", selection: $hop.overrides.connectTimeoutSeconds) {
+                                Text("Наследовать").tag(nil as Int?); ForEach([2, 4, 6, 10, 15], id: \.self) { Text("\($0) с").tag(Optional($0)) }
+                            }
+                            Picker("DNS резолвер", selection: $hop.overrides.dnsResolver) {
+                                Text("Наследовать").tag(nil as String?)
+                                if let target = hop.overrides.dnsResolver, !dns.contains(target) { Text("Недоступно: " + target).tag(Optional(target)) }
+                                ForEach(dns, id: \.self) { Text($0).tag(Optional($0)) }
+                            }
+                        }
+                    }
+                }.onDelete { chain.hops.remove(atOffsets: $0) }.onMove { chain.hops.move(fromOffsets: $0, toOffset: $1) }
+                Button {
+                    if let first = groups.first { chain.hops.append(CS2Hop(groupId: first.id)) }
+                } label: { Label("Добавить хоп", systemImage: "plus") }.disabled(chain.hops.count >= 8 || groups.isEmpty)
+            }
+        }
+        .navigationTitle("Цепочка")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Готово") { onSave(chain); dismiss() }
+                    .disabled(chain.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chain.hops.count < 2 || chain.hops.contains { hop in !groups.contains { $0.id == hop.groupId } })
+            }
+            ToolbarItem(placement: .bottomBar) { EditButton() }
         }
     }
 }
