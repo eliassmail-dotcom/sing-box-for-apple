@@ -99,7 +99,7 @@ final class LocalGeneratorEngineTests: XCTestCase {
 
     func testCurrentBundledCompiler() throws {
         let script = try LocalGeneratorBundle.javascript()
-        XCTAssertTrue(script.contains("2.0.0-alpha.65"))
+        XCTAssertTrue(script.contains("2.0.0-alpha.66"))
         XCTAssertTrue(script.contains("__localYcGenerator"))
         XCTAssertFalse(script.contains("storage.yandexcloud.net"))
         XCTAssertFalse(script.contains("process.env.PERSONAL_TOKEN"))

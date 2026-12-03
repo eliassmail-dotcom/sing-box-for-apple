@@ -1,4 +1,4 @@
-// Offline parity of the pinned alpha.65 compiler and the WebKit bridge.
+// Offline parity of the pinned alpha.66 compiler and the WebKit bridge.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -12,11 +12,12 @@ const baselineSwift = execFileSync('git',['show','80c14f32f006762d46794bcc583fc4
 const baselineScript = baselineSwift.split('###"""')[1].split('"""###')[0];
 const pure = baselineScript.slice(baselineScript.indexOf('const VERSION ='), baselineScript.indexOf('function optionsFor(query)')).trimEnd();
 assert.equal(createHash('sha256').update(pure).digest('hex'), 'df75f657a2c70c1a2834f0cac080c28b81e31f96b98f9a8381a94dd94d8ba21e');
-// Exact canonical alpha.61 -> alpha.65 delta (no local policy code in the reference).
+// Exact canonical alpha.61 -> alpha.66 delta (no local policy code in the reference).
 const canonicalPatches = [
+  ["{ protocol: 'dns', action: 'hijack-dns' }","{ type: 'logical', mode: 'or', rules: [{ protocol: 'dns' }, { port: 53 }], action: 'hijack-dns' }",1],
   [
     "const VERSION = '2.0.0-alpha.61';",
-    "const VERSION = '2.0.0-alpha.65';",
+    "const VERSION = '2.0.0-alpha.66';",
     1
   ],
   [
@@ -100,6 +101,14 @@ function parity(raw, e, query) {
 }
 const cases=[{}, {white:'false'},...Object.keys(flags).filter(k=>!['white','gemini_dns'].includes(k)).map(k=>({[k]:'true'})),{gmode:'true',gemini_dns:'true'},{finalmask:'true'},{finalmask:'extended'},{torrent:'direct'},{tol:'300'},{diag_timeout:'6'},{platform:'windows'},{gmode:'true',ruchain:'true',corp:'true',corp_demo:'true',tail:'true',localdev:'true',ip_race:'true',sniff_guard:'true',int:'true',tol:'175'},{gmode:'true',ruchain:'true',corp:'true',corp_demo:'true',tail:'true',platform:'windows'}];
 for(const q of cases) parity(JSON.stringify(nodes),env,q);
+for(const query of [{},{corp:'true'},{corp_demo:'true'},{corp:'true',tail:'true',localdev:'true'},{corp:'true',tail:'true',platform:'windows'},{tail:'true',tail_vpn:'true'}]) {
+  const graph=JSON.parse(run(JSON.stringify(nodes),env,query).json);
+  const i=query.localdev==='true'?2:1;
+  assert.deepEqual(graph.route.rules[i],{ type: 'logical', mode: 'or', rules: [{ protocol: 'dns' }, { port: 53 }], action: 'hijack-dns' });
+  assert.deepEqual(graph.route.rules[i-1],{action:'sniff'});
+  if(query.localdev==='true')assert.deepEqual(graph.route.rules[0],{ip_cidr:['10.7.0.1/32'],action:'reject'});
+}
+
 for(const q of [{tail:'true',tail_vpn:'false'},{tail:'true',tail_vpn:'true'},{tail:'true',tail_vpn:'true',corp:'true',corp_demo:'true',ruchain:'true',gmode:'true'},{tail:'true',tail_vpn:'true',platform:'windows'}]) parity(JSON.stringify(nodes),env,q);
 const directTail=JSON.parse(run(JSON.stringify(nodes),env,{tail:'true'}).json);
 const vpnTail=JSON.parse(run(JSON.stringify(nodes),env,{tail:'true',tail_vpn:'true'}).json);
@@ -347,6 +356,10 @@ function assertHistoricalGraph(after,before,message) {
     group.mode='fastest';
     group.tolerance=false;
   }
+  const dnsIdx=expected.route.rules.findIndex(r=>r.action==='hijack-dns');
+  assert.ok(dnsIdx>=0,message);
+  assert.deepEqual(expected.route.rules[dnsIdx],{ protocol: 'dns', action: 'hijack-dns' },message);
+  expected.route.rules[dnsIdx]={ type: 'logical', mode: 'or', rules: [{ protocol: 'dns' }, { port: 53 }], action: 'hijack-dns' };
   assert.deepEqual(JSON.parse(after.json),expected,message);
 }
 const happPreview=preview(happRaw,env,{white:'true',fallback:'true'});

@@ -1,7 +1,7 @@
-name: Local generator alpha65 parity candidate
+name: Local generator alpha66 DNS parity
 on:
   push:
-    branches: [fix/lx40-only-alpha65]
+    branches: [fix/dns-hijack-alpha66]
   workflow_dispatch:
 permissions:
   contents: read

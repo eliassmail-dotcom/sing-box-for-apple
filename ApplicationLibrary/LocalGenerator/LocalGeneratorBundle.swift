@@ -1,6 +1,6 @@
 import Foundation
 
-/// Immutable local profile compiler: yfvlconf f45e9c8793d14578f42897d0172722bddd16b57f (alpha.65).
+/// Immutable local profile compiler: yfvlconf ec65bc45c77d0a66273b5689faf5069d7703be9d (alpha.66).
 /// Server authentication, network fetches and Yandex storage are excluded.
 /// CS-01 adds a local catalog and policy boundary to the pinned compiler.
 /// DNS, routing, and existing graph construction remain derived from the pinned cloud compiler.
@@ -66,7 +66,7 @@ function sha256(message){
 }
 function createHash(algorithm){if(algorithm!=='sha256')throw new Error('UNSUPPORTED_HASH');let text='';return{update(s){text+=String(s);return this},digest(format){if(format!=='hex')throw new Error('UNSUPPORTED_HASH_FORMAT');return sha256(text)}}}
 function response(status,value){return {status,value}}
-const VERSION = '2.0.0-alpha.65';
+const VERSION = '2.0.0-alpha.66';
 const LOCALDEV_PEER = '10.7.0.1';
 const LOCALDEV_CIDR = LOCALDEV_PEER + '/32';
 const MAX_SUBSCRIPTION_BYTES = 2 * 1024 * 1024;
@@ -1688,7 +1688,7 @@ function buildRouteConfiguration(includeCorp = false, includeDemo = false, torre
       // residual peer traffic (including UDP) rather than sending it outside.
       ...(includeLocalDev ? [{ ip_cidr: [LOCALDEV_CIDR], action: 'reject' }] : []),
       { action: 'sniff' },
-      { protocol: 'dns', action: 'hijack-dns' },
+      { type: 'logical', mode: 'or', rules: [{ protocol: 'dns' }, { port: 53 }], action: 'hijack-dns' },
       // Gateway bootstrap hosts bypass VPNs and resolve through the current
       // network. Each hostname is included only with its matching endpoint.
       ...(includeCorp || includeDemo ? [{
