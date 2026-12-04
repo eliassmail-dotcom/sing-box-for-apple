@@ -20,6 +20,7 @@ private struct StudioProfileSettingsView: View {
     @State private var sourceJSON = ""
     @State private var originalStoreJSON = ""
     @State private var fields: [LXStudioField] = []
+    @State private var trafficProfiles: [LXStudioTrafficProfile] = []
     @State private var saved: [LXStudioEdit] = []
     @State private var draft: [LXStudioEdit] = []
     @State private var busy = false
@@ -56,6 +57,20 @@ private struct StudioProfileSettingsView: View {
             }
             if profileID != nil {
                 Section("Настройки VPN") {
+                    NavigationLink {
+                        StudioTrafficProfilesView(profiles: trafficProfiles, edits: draft) { edited in
+                            draft.removeAll { $0.id.hasPrefix("traffic:") }
+                            draft += edited
+                            draft.sort { $0.id < $1.id }
+                            errorText = nil
+                        }
+                    } label: {
+                        HStack {
+                            Text("Профили трафика")
+                            Spacer()
+                            Text("\(trafficProfiles.count)").foregroundStyle(.secondary)
+                        }
+                    }.disabled(busy)
                     ForEach(["Маршрутизация", "DNS", "Группы", "Цепочки", "Локальные сети"], id: \.self) { name in
                         let items = fields.filter { $0.section == name }
                         if !items.isEmpty {
@@ -142,7 +157,7 @@ private struct StudioProfileSettingsView: View {
         do {
             let id = await SharedPreferences.selectedProfileID.get()
             guard let profile = try await ProfileManager.get(id) else {
-                profileID = nil; fields = []; saved = []; draft = []; return
+                profileID = nil; fields = []; trafficProfiles = []; saved = []; draft = []; return
             }
             let source = try await profile.readAsync()
             let persisted = await SharedPreferences.lxOverridesJSON.get()
@@ -151,16 +166,17 @@ private struct StudioProfileSettingsView: View {
             store.studioEdits = nil
             let baseline = try LXProfileOverrides.apply(source, profileID: id, storedJSON: store.encode())
             let projected = try await BlockingIO.run { try LXStudioConfiguration.fields(baseline) }
+            let traffic = try await BlockingIO.run { try LXStudioTrafficProfiles.profiles(baseline) }
             guard await SharedPreferences.selectedProfileID.get() == id else {
                 throw NSError(domain: "ConfigStudio", code: 10, userInfo: [NSLocalizedDescriptionKey: "Выбранный профиль изменился."])
             }
             profileID = id; profileName = profile.name; updatedAt = profile.lastUpdated
-            sourceJSON = source; originalStoreJSON = persisted; fields = projected
+            sourceJSON = source; originalStoreJSON = persisted; fields = projected; trafficProfiles = traffic
             saved = edits; draft = edits
             do { _ = try LXStudioConfiguration.apply(baseline, edits: edits) }
             catch { conflictText = error.localizedDescription }
         } catch {
-            profileID = nil; fields = []; saved = []; draft = []
+            profileID = nil; fields = []; trafficProfiles = []; saved = []; draft = []
             errorText = error.localizedDescription
         }
     }
@@ -218,6 +234,129 @@ private struct StudioProfileSettingsView: View {
             NotificationCenter.default.post(name: .lxResilienceSettingsChanged, object: nil)
             environments.profileUpdate.send()
         } catch { errorText = error.localizedDescription }
+    }
+}
+
+@MainActor
+private struct StudioTrafficProfilesView: View {
+    @Environment(\.dismiss) private var dismiss
+    let profiles: [LXStudioTrafficProfile]
+    let onSave: ([LXStudioEdit]) -> Void
+    @State private var draft: [LXStudioEdit]
+    init(profiles: [LXStudioTrafficProfile], edits: [LXStudioEdit], onSave: @escaping ([LXStudioEdit]) -> Void) {
+        self.profiles = profiles
+        self.onSave = onSave
+        _draft = State(initialValue: edits.filter { $0.id.hasPrefix("traffic:") })
+    }
+    var body: some View {
+        List {
+            if profiles.isEmpty {
+                Text("В сохранённом профиле нет распознанных условий маршрутизации и DNS.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(profiles) { profile in
+                NavigationLink {
+                    StudioTrafficProfileEditor(profile: profile, edit: draft.first { $0.id == profile.id }) { edit in
+                        draft.removeAll { $0.id == profile.id }
+                        if let edit { draft.append(edit) }
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(profile.title)
+                        Text(profile.detail + (draft.contains { $0.id == profile.id } ? " · изменено" : ""))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section {
+                Button("Сохранить") { onSave(draft); dismiss() }
+                Button("Отмена", role: .cancel) { dismiss() }
+            }
+        }
+        .navigationTitle("Профили трафика")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
+private struct StudioTrafficProfileEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let profile: LXStudioTrafficProfile
+    let onSave: (LXStudioEdit?) -> Void
+    @State private var values: [String: [String]]
+    @State private var error: String?
+    init(profile: LXStudioTrafficProfile, edit: LXStudioEdit?, onSave: @escaping (LXStudioEdit?) -> Void) {
+        self.profile = profile
+        self.onSave = onSave
+        let existing = try? profile.currentFields(edit: edit)
+        _values = State(initialValue: Dictionary(uniqueKeysWithValues: (existing ?? profile.fields).map { ($0.id, $0.values) }))
+        _error = State(initialValue: existing == nil ? "Условия изменились в источнике. Сбросьте конфликтующее изменение." : nil)
+    }
+    private func current(_ field: LXStudioTrafficField) -> [String] { values[field.id] ?? field.values }
+    private func binding(_ field: LXStudioTrafficField, index: Int) -> Binding<String> {
+        Binding(get: {
+            let list = current(field)
+            return list.indices.contains(index) ? list[index] : ""
+        }, set: { value in
+            var list = current(field)
+            guard list.indices.contains(index) else { return }
+            list[index] = value
+            values[field.id] = list
+        })
+    }
+    var body: some View {
+        Form {
+            Section {
+                Text(profile.detail).font(.footnote).foregroundStyle(.secondary)
+                if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+            }
+            ForEach(profile.fields) { field in
+                Section {
+                    if field.kind == "logic" && !field.isArray {
+                        Picker("Совпадение", selection: binding(field, index: 0)) {
+                            Text("Все (И)").tag("and")
+                            Text("Любое (ИЛИ)").tag("or")
+                        }
+                    } else if field.kind == "bool" && !field.isArray {
+                        Toggle(field.title, isOn: Binding(
+                            get: { current(field).first == "true" },
+                            set: { values[field.id] = [$0 ? "true" : "false"] }))
+                    } else {
+                        ForEach(Array(current(field).indices), id: \.self) { index in
+                            HStack {
+                                TextField(field.title, text: binding(field, index: index))
+                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                if field.isArray && current(field).count > 1 {
+                                    Button(role: .destructive) {
+                                        var list = current(field)
+                                        list.remove(at: index)
+                                        values[field.id] = list
+                                    } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                        if field.isArray {
+                            Button("Добавить значение") { values[field.id] = current(field) + [""] }
+                        }
+                    }
+                } header: {
+                    Text(field.path.isEmpty ? field.title : field.path.map { String($0 + 1) }.joined(separator: ".") + " · " + field.title)
+                }
+            }
+            Section {
+                Button("Как в источнике") {
+                    values = Dictionary(uniqueKeysWithValues: profile.fields.map { ($0.id, $0.values) })
+                    error = nil
+                }
+                Button("Сохранить") {
+                    do { onSave(try profile.edit(values: values)); dismiss() }
+                    catch { self.error = error.localizedDescription }
+                }
+                Button("Отмена", role: .cancel) { dismiss() }
+            }
+        }
+        .navigationTitle(profile.title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
