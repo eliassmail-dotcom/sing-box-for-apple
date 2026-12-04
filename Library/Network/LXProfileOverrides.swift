@@ -1032,6 +1032,9 @@ public struct LXStudioTrafficProfile: Identifiable, Sendable {
     public let original: String
     public let fields: [LXStudioTrafficField]
     public let uses: [String]
+    public var presentation: LXStudioTrafficPresentation {
+        LXStudioTrafficProfiles.presentation(fields: fields, fallback: id)
+    }
     public func edit(values: [String: [String]]) throws -> LXStudioEdit? {
         let result = try LXStudioTrafficProfiles.replacing(original, values: values)
         guard result != original else { return nil }
@@ -1048,7 +1051,75 @@ public struct LXStudioTrafficProfile: Identifiable, Sendable {
     }
 }
 
+public struct LXStudioTrafficPresentation: Sendable {
+    public let key: String
+    public let title: String
+    public let technical: Bool
+}
+
 public enum LXStudioTrafficProfiles {
+    /// Presentation only. Never merge, reorder, or rewrite routing expressions.
+    public static func presentation(fields: [LXStudioTrafficField], fallback: String) -> LXStudioTrafficPresentation {
+        let domainKeys: Set<String> = ["domain", "domain_suffix"]
+        let tags = fields.filter { $0.key == "rule_set" }.flatMap(\.values)
+        let domains = fields.filter { domainKeys.contains($0.key) }.flatMap(\.values)
+        func host(_ raw: String, _ suffix: String) -> Bool {
+            let value = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return value == suffix || value.hasSuffix("." + suffix)
+        }
+        func classify(_ raw: String, tag: Bool) -> String? {
+            let value = raw.lowercased()
+            let tokens = Set(value.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            if tag {
+                if tokens.contains("corp1") || tokens.contains("corp") && tokens.contains("1") { return "Corp 1" }
+                if tokens.contains("corp2") || tokens.contains("corp") && tokens.contains("2") { return "Corp 2" }
+                if tokens.contains("corp") { return "Corp" }
+                let mappings: [([String], String)] = [
+                    (["localdev", "localdevvpn"], "LocalDev"),
+                    (["tailscale"], "Tailscale"), (["gemini", "googleai"], "Gemini"),
+                    (["gmail"], "Gmail"), (["youtube", "yt"], "YouTube"),
+                    (["telegram", "tg"], "Telegram"), (["apple", "icloud"], "Apple"),
+                    (["google"], "Google"), (["ru", "russia", "russian"], "Россия"),
+                    (["private", "lan", "local"], "Локальные сети")
+                ]
+                for (keys, title) in mappings where !tokens.isDisjoint(with: keys) { return title }
+                return nil
+            }
+            if ["gemini.google.com", "aistudio.google.com", "ai.google.dev", "generativelanguage.googleapis.com", "alkalimakersuite-pa.clients6.google.com"].contains(where: { host(value, $0) }) { return "Gemini" }
+            if ["mail.google.com", "gmail.com", "mail-attachment.google.com", "mail-attachment.googleusercontent.com"].contains(where: { host(value, $0) }) { return "Gmail" }
+            if ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtubei.googleapis.com", "youtube-nocookie.com"].contains(where: { host(value, $0) }) { return "YouTube" }
+            if ["telegram.org", "t.me", "telegram.me", "telegra.ph", "telegram.dog"].contains(where: { host(value, $0) }) { return "Telegram" }
+            if ["apple.com", "icloud.com", "icloud-content.com", "apple-dns.net", "mzstatic.com", "me.com"].contains(where: { host(value, $0) }) { return "Apple" }
+            if ["google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "google.dev"].contains(where: { host(value, $0) }) { return "Google" }
+            if ["tailscale.com", "ts.net"].contains(where: { host(value, $0) }) { return "Tailscale" }
+            return nil
+        }
+        let recognized = Set(tags.compactMap { classify($0, tag: true) } + domains.compactMap { classify($0, tag: false) })
+        let titles = recognized.sorted()
+        if !titles.isEmpty {
+            let title = titles.joined(separator: " + ")
+            return LXStudioTrafficPresentation(key: "service:" + title, title: title, technical: title == "Локальные сети")
+        }
+        let protocols = fields.filter { $0.key == "protocol" }.flatMap(\.values)
+        let ports = fields.filter { $0.key == "port" }.flatMap(\.values)
+        let keys = Set(fields.map(\.key))
+        let title: String
+        if protocols.contains("dns") || ports.contains("53") && domains.isEmpty && tags.isEmpty { title = "DNS" }
+        else if keys.contains("ip_is_private") || keys.contains("source_ip_is_private") { title = "Локальные сети" }
+        else if !tags.isEmpty {
+            title = String(tags[0].replacingOccurrences(of: "-domains", with: "").replacingOccurrences(of: "-ips", with: "").prefix(40))
+        } else if keys.contains("ip_cidr") || keys.contains("source_ip_cidr") { title = "IP-адреса" }
+        else if !domains.isEmpty { title = domains.count == 1 && domains[0].count <= 36 ? domains[0] : "Домены" }
+        else if !protocols.isEmpty { title = "Протоколы" }
+        else if !ports.isEmpty || keys.contains("port_range") { title = "Порты" }
+        else if keys.contains("inbound") { title = "Входящие подключения" }
+        else if keys.contains("network") || keys.contains("network_type") { title = "Тип сети" }
+        else if keys.contains("query_type") { title = "Тип DNS-запроса" }
+        else if keys.contains("clash_mode") { title = "Режим подключения" }
+        else { title = "Системные условия" }
+        return LXStudioTrafficPresentation(key: "condition:" + fallback, title: title, technical: tags.isEmpty && domains.isEmpty)
+    }
+
     // Only known match keys are projected. Unknown/action fields remain in
     // their exact original rule, including unsupported future extensions.
     private static let matchKeys: Set<String> = [
