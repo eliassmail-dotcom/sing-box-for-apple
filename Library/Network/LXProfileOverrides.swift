@@ -1032,8 +1032,10 @@ public struct LXStudioTrafficProfile: Identifiable, Sendable {
     public let original: String
     public let fields: [LXStudioTrafficField]
     public let uses: [String]
+    public let destinations: [String]
+    public let ruleTags: [String]
     public var presentation: LXStudioTrafficPresentation {
-        LXStudioTrafficProfiles.presentation(fields: fields, fallback: id)
+        LXStudioTrafficProfiles.presentation(fields: fields, fallback: id, destinations: destinations, ruleTags: ruleTags)
     }
     public func edit(values: [String: [String]]) throws -> LXStudioEdit? {
         let result = try LXStudioTrafficProfiles.replacing(original, values: values)
@@ -1059,7 +1061,7 @@ public struct LXStudioTrafficPresentation: Sendable {
 
 public enum LXStudioTrafficProfiles {
     /// Presentation only. Never merge, reorder, or rewrite routing expressions.
-    public static func presentation(fields: [LXStudioTrafficField], fallback: String) -> LXStudioTrafficPresentation {
+    public static func presentation(fields: [LXStudioTrafficField], fallback: String, destinations: [String] = [], ruleTags: [String] = []) -> LXStudioTrafficPresentation {
         let domainKeys: Set<String> = ["domain", "domain_suffix"]
         let tags = fields.filter { $0.key == "rule_set" }.flatMap(\.values)
         let domains = fields.filter { domainKeys.contains($0.key) }.flatMap(\.values)
@@ -1071,6 +1073,10 @@ public enum LXStudioTrafficProfiles {
             let value = raw.lowercased()
             let tokens = Set(value.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
             if tag {
+                if value.hasPrefix("blocked-") { return "Заблокированные ресурсы" }
+                if value.hasPrefix("whitelist-") { return "Белые списки" }
+                if value.hasPrefix("direct-") { return "Прямой доступ" }
+                if value.hasPrefix("openai-") { return "OpenAI" }
                 if tokens.contains("corp1") || tokens.contains("corp") && tokens.contains("1") { return "Corp 1" }
                 if tokens.contains("corp2") || tokens.contains("corp") && tokens.contains("2") { return "Corp 2" }
                 if tokens.contains("corp") { return "Corp" }
@@ -1085,16 +1091,37 @@ public enum LXStudioTrafficProfiles {
                 for (keys, title) in mappings where !tokens.isDisjoint(with: keys) { return title }
                 return nil
             }
-            if ["gemini.google.com", "aistudio.google.com", "ai.google.dev", "generativelanguage.googleapis.com", "alkalimakersuite-pa.clients6.google.com"].contains(where: { host(value, $0) }) { return "Gemini" }
+            if ["gemini.google.com", "aistudio.google.com", "ai.google.dev", "generativelanguage.googleapis.com", "alkalimakersuite-pa.clients6.google.com", "aisandbox-pa.googleapis.com", "robinfrontend-pa.googleapis.com", "alkalicore-pa.clients6.google.com", "aida.googleapis.com", "aicode.googleapis.com", "jnn-pa.googleapis.com", "bard.google.com", "makersuite.google.com", "geller-pa.googleapis.com", "proactivebackend-pa.googleapis.com", "generativeai.google", "notebooklm.google", "notebooklm.google.com", "notebook.google", "gemini.google"].contains(where: { host(value, $0) }) { return "Gemini" }
             if ["mail.google.com", "gmail.com", "mail-attachment.google.com", "mail-attachment.googleusercontent.com"].contains(where: { host(value, $0) }) { return "Gmail" }
             if ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtubei.googleapis.com", "youtube-nocookie.com"].contains(where: { host(value, $0) }) { return "YouTube" }
             if ["telegram.org", "t.me", "telegram.me", "telegra.ph", "telegram.dog"].contains(where: { host(value, $0) }) { return "Telegram" }
             if ["apple.com", "icloud.com", "icloud-content.com", "apple-dns.net", "mzstatic.com", "me.com"].contains(where: { host(value, $0) }) { return "Apple" }
             if ["google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "google.dev"].contains(where: { host(value, $0) }) { return "Google" }
             if ["tailscale.com", "ts.net"].contains(where: { host(value, $0) }) { return "Tailscale" }
+            if ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"].contains(where: { host(value, $0) }) { return "OpenAI" }
             return nil
         }
-        let recognized = Set(tags.compactMap { classify($0, tag: true) } + domains.compactMap { classify($0, tag: false) })
+        var recognized = Set(tags.compactMap { classify($0, tag: true) } + domains.compactMap { classify($0, tag: false) })
+        let targets = Set(destinations.map { $0.lowercased() })
+        // These are explicit endpoint identities used by our generator,
+        // not guesses based on arbitrary IP ranges or proxy group names.
+        if !targets.isDisjoint(with: ["corporate-vpn", "corp-dns-online", "corp-dns-dynamic"]) { recognized.insert("Corp 1") }
+        if targets.contains("cd-vpn") { recognized.insert("Corp 2") }
+        if targets.contains("tailscale") || targets.contains("tailscale-dns") { recognized.insert("Tailscale") }
+        let cidrs = fields.filter { $0.key == "ip_cidr" }.flatMap(\.values)
+        if cidrs == ["173.194.48.132/32"] { recognized.insert("YouTube") } // explicit generator exception
+        if cidrs == ["10.7.0.1/32"] && destinations.isEmpty { recognized.insert("LocalDev") }
+        let sourceTags = ruleTags.map { $0.lowercased() }
+        if !sourceTags.isEmpty && sourceTags.allSatisfy({ $0.contains("bootstrap") }) {
+            return LXStudioTrafficPresentation(key: "system:bootstrap", title: "DNS серверов", technical: true)
+        }
+        // Broad Google matchers can contain Gemini or Gmail hosts. Keep the
+        // broad matcher in Google; dedicated product matchers stay separate.
+        if recognized.contains("Google") && domains.contains(where: {
+            ["google.com", "googleapis.com", "gstatic.com", "googleusercontent.com"].contains($0.lowercased())
+        }) && recognized.isSubset(of: ["Google", "Gemini", "Gmail", "YouTube"]) {
+            recognized = ["Google"]
+        }
         let titles = recognized.sorted()
         if !titles.isEmpty {
             let title = titles.joined(separator: " + ")
@@ -1104,8 +1131,9 @@ public enum LXStudioTrafficProfiles {
         let ports = fields.filter { $0.key == "port" }.flatMap(\.values)
         let keys = Set(fields.map(\.key))
         let title: String
+        let localPrefixes = ["127.", "169.254.", "192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.", "::1", "fe80:", "ff02:"]
         if protocols.contains("dns") || ports.contains("53") && domains.isEmpty && tags.isEmpty { title = "DNS" }
-        else if keys.contains("ip_is_private") || keys.contains("source_ip_is_private") { title = "Локальные сети" }
+        else if keys.contains("ip_is_private") || keys.contains("source_ip_is_private") || (!cidrs.isEmpty && cidrs.allSatisfy { cidr in localPrefixes.contains { cidr.hasPrefix($0) } }) { title = "Локальные сети" }
         else if !tags.isEmpty {
             title = String(tags[0].replacingOccurrences(of: "-domains", with: "").replacingOccurrences(of: "-ips", with: "").prefix(40))
         } else if keys.contains("ip_cidr") || keys.contains("source_ip_cidr") { title = "IP-адреса" }
@@ -1117,7 +1145,8 @@ public enum LXStudioTrafficProfiles {
         else if keys.contains("query_type") { title = "Тип DNS-запроса" }
         else if keys.contains("clash_mode") { title = "Режим подключения" }
         else { title = "Системные условия" }
-        return LXStudioTrafficPresentation(key: "condition:" + fallback, title: title, technical: tags.isEmpty && domains.isEmpty)
+        let technical = tags.isEmpty && domains.isEmpty
+        return LXStudioTrafficPresentation(key: technical ? "system:" + title : "condition:" + fallback, title: title, technical: technical)
     }
 
     // Only known match keys are projected. Unknown/action fields remain in
@@ -1148,6 +1177,8 @@ public enum LXStudioTrafficProfiles {
         let index: Int
         let condition: String
         let use: String
+        let destination: String?
+        let tag: String?
     }
     private static func encode(_ object: Any) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes]), as: UTF8.self)
@@ -1173,7 +1204,7 @@ public enum LXStudioTrafficProfiles {
                 var context = rule.filter { expression[$0.key] == nil }
                 context.removeValue(forKey: section == "route" ? "outbound" : "server")
                 let use = section + ":" + (try encode(context))
-                result.append(Occurrence(root: section, index: index, condition: try encode(expression), use: use))
+                result.append(Occurrence(root: section, index: index, condition: try encode(expression), use: use, destination: rule[section == "route" ? "outbound" : "server"] as? String, tag: rule["tag"] as? String))
             }
         }
         return result
@@ -1204,7 +1235,7 @@ public enum LXStudioTrafficProfiles {
                           matches.contains { $0.root == "dns" } ? "DNS" : nil].compactMap { $0 }.joined(separator: " · ")
             return LXStudioTrafficProfile(id: identifier(item.condition), title: title,
                 detail: detail + " · \(matches.count)", original: item.condition,
-                fields: try fields(item.condition), uses: matches.map(\.use).sorted())
+                fields: try fields(item.condition), uses: matches.map(\.use).sorted(), destinations: Array(Set(matches.compactMap(\.destination))).sorted(), ruleTags: Array(Set(matches.compactMap(\.tag))).sorted())
         }
     }
     fileprivate static func fields(_ json: String) throws -> [LXStudioTrafficField] {
