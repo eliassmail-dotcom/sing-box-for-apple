@@ -485,7 +485,7 @@ struct CS01WorkspaceView: View {
                             Text("\(session.store.services?.count ?? 0)").foregroundStyle(.secondary)
                         }
                     }.disabled(!session.ready || session.busy || openingSource)
-                    NavigationLink { CS2AddressGroupsView(session: session) } label: { Label("Группы адресов", systemImage: "list.bullet.rectangle") }
+                    NavigationLink { CS2AddressGroupsView(session: session) } label: { Label("Профили трафика источника", systemImage: "list.bullet.rectangle") }
                         .disabled(!session.ready || session.busy || openingSource)
                 }
                 Section {
@@ -1961,10 +1961,10 @@ private struct CS2ServicePolicyEditor: View {
                 Toggle("Включено", isOn: $policy.enabled)
             }
             Section("Условия") {
-                Picker("Группа адресов", selection: $policy.addressGroupId) {
+                Picker("Профиль трафика", selection: $policy.addressGroupId) {
                     Text("Свои условия").tag(nil as UUID?)
                     ForEach(addressGroups) { Text($0.title).tag(Optional($0.id)) }
-                    if let id = policy.addressGroupId, !addressGroups.contains(where: { $0.id == id }) { Text("Группа недоступна").tag(Optional(id)) }
+                    if let id = policy.addressGroupId, !addressGroups.contains(where: { $0.id == id }) { Text("Профиль недоступен").tag(Optional(id)) }
                 }
                 if policy.addressGroupId == nil {
                 Picker("Тип", selection: $policy.conditionKind) {
@@ -2398,10 +2398,10 @@ private struct CS2AddressGroupsView: View {
                     HStack { Text(group.title).foregroundStyle(.primary); Spacer(); Text("\(group.conditions.count)").foregroundStyle(.secondary); Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
                 }.buttonStyle(.plain)
             }.onDelete { groups.remove(atOffsets: $0) }
-            Button { editing = CS2AddressGroup() } label: { Label("Добавить группу адресов", systemImage: "plus") }
+            Button { editing = CS2AddressGroup() } label: { Label("Добавить профиль трафика", systemImage: "plus") }
             if let error { Text(error).font(.footnote).foregroundStyle(.red) }
         }
-        .navigationTitle("Группы адресов")
+        .navigationTitle("Профили трафика источника")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) { Button("Отменить") { dismiss() }.disabled(saving) }
@@ -2461,10 +2461,10 @@ private struct CS2AddressGroupEditor: View {
                 ForEach($group.conditions) { $condition in
                     VStack(alignment: .leading, spacing: 6) {
                         Picker("Тип", selection: $condition.kind) {
-                            ForEach([("domain_suffix","Домен и поддомены"),("domain","Точный домен"),("domain_keyword","Часть домена"),("domain_regex","Regex"),("ip_cidr","IP / CIDR"),("source_ip_cidr","IP источника"),("rule_set","Набор правил"),("port","Порт"),("port_range","Диапазон портов"),("protocol","Протокол"),("network","Сеть"),("group","Группа адресов")], id: \.0) { Text($0.1).tag($0.0) }
+                            ForEach([("domain_suffix","Домен и поддомены"),("domain","Точный домен"),("domain_keyword","Часть домена"),("domain_regex","Regex"),("ip_cidr","IP / CIDR"),("source_ip_cidr","IP источника"),("rule_set","Набор правил"),("port","Порт"),("port_range","Диапазон портов"),("protocol","Протокол"),("network","Сеть"),("group","Профиль трафика")], id: \.0) { Text($0.1).tag($0.0) }
                         }
                         if condition.kind == "group" {
-                            Picker("Группа", selection: $condition.groupId) {
+                            Picker("Профиль трафика", selection: $condition.groupId) {
                                 Text("Выбрать").tag(nil as UUID?)
                                 ForEach(others) { Text($0.title).tag(Optional($0.id)) }
                             }
@@ -2480,7 +2480,7 @@ private struct CS2AddressGroupEditor: View {
                 Button { group.conditions.append(CS2AddressCondition()) } label: { Label("Добавить условие", systemImage: "plus") }
             }
         }
-        .navigationTitle("Группа адресов")
+        .navigationTitle("Профиль трафика")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Отменить") { dismiss() } }
