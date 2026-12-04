@@ -912,4 +912,40 @@ final class LXProfileOverridesTests: XCTestCase {
         let changed = studioFixture.replacingOccurrences(of: "example.org", with: "different.example")
         XCTAssertThrowsError(try LXStudioConfiguration.apply(changed, edits: [edit]))
     }
+
+    func testTrafficPresentationNamesDoNotMergeDifferentServices() throws {
+        let json = """
+        {"route":{"rules":[
+          {"rule_set":["apple-domains"],"outbound":"direct"},
+          {"domain_suffix":["icloud.com"],"outbound":"proxy"},
+          {"domain_suffix":["google.com"],"outbound":"proxy"},
+          {"domain":["mail.google.com"],"outbound":"direct"},
+          {"domain":["ai.google.dev"],"outbound":"proxy"},
+          {"domain_suffix":["googlevideo.com","youtube.com","ytimg.com"],"outbound":"proxy"},
+          {"rule_set":["telegram-ips"],"outbound":"proxy"},
+          {"rule_set":["corp-1-domains"],"outbound":"direct"},
+          {"rule_set":["corp-2-domains"],"outbound":"direct"}
+        ]}}
+        """
+        let profiles = try LXStudioTrafficProfiles.profiles(json)
+        XCTAssertEqual(profiles.map { $0.presentation.title }, ["Apple","Apple","Google","Gmail","Gemini","YouTube","Telegram","Corp 1","Corp 2"])
+        XCTAssertEqual(profiles[0].presentation.key, profiles[1].presentation.key)
+        XCTAssertNotEqual(profiles[0].id, profiles[1].id)
+        XCTAssertNotEqual(profiles[2].presentation.key, profiles[3].presentation.key)
+        XCTAssertEqual(try LXStudioConfiguration.apply(json, edits: []), json)
+    }
+
+    func testTrafficPresentationStableServiceKeyAndTechnicalNames() throws {
+        let first = """
+        {"route":{"rules":[{"rule_set":["apple-domains"],"outbound":"direct"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"direct"},{"ip_cidr":["10.1.0.0/16"],"outbound":"direct"}]}}
+        """
+        let profiles = try LXStudioTrafficProfiles.profiles(first)
+        XCTAssertEqual(profiles.map { $0.presentation.title }, ["Apple","DNS","Локальные сети","IP-адреса"])
+        XCTAssertTrue(profiles.dropFirst().allSatisfy { $0.presentation.technical })
+        let second = first.replacingOccurrences(of: "apple-domains", with: "apple-ips")
+        let updated = try LXStudioTrafficProfiles.profiles(second)
+        XCTAssertEqual(profiles[0].presentation.key, updated[0].presentation.key)
+        XCTAssertNotEqual(profiles[0].id, updated[0].id)
+        XCTAssertEqual(try LXStudioConfiguration.apply(second, edits: []), second)
+    }
 }
