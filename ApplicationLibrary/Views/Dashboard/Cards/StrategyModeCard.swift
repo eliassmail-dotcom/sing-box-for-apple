@@ -314,7 +314,7 @@ public struct StrategyModeCard: View {
                 guard let next else {
                     alert = AlertState(
                         title: "Сменить узел",
-                        message: "В этом режиме нет другого доступного узла. Проверь URLTest."
+                        message: "В этом режиме нет другого доступного узла. Текущее подключение сохранено."
                     )
                     return
                 }
@@ -333,7 +333,16 @@ public struct StrategyModeCard: View {
                 )
             }
         } catch {
-            alert = AlertState(action: "сменить узел", error: error)
+            let message = error.localizedDescription
+            if message.contains("no other healthy node in the selected mode") {
+                alert = AlertState(title: "Нет других доступных узлов",
+                                   message: "Текущее подключение сохранено.")
+            } else if message.contains("round_robin assigns nodes per connection") {
+                alert = AlertState(title: "Сменить узел",
+                                   message: "В этом режиме узлы выбираются автоматически для каждого соединения.")
+            } else {
+                alert = AlertState(action: "сменить узел", error: error)
+            }
         }
     }
 
