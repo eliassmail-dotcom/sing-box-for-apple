@@ -16,7 +16,6 @@ private struct StudioProfileSettingsView: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
     @State private var profileID: Int64?
     @State private var profileName = ""
-    @State private var updatedAt: Date?
     @State private var sourceJSON = ""
     @State private var originalStoreJSON = ""
     @State private var fields: [LXStudioField] = []
@@ -31,34 +30,19 @@ private struct StudioProfileSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                if busy && profileID == nil {
-                    ProgressView("Читаем профиль…")
-                } else if profileID != nil {
-                    Text(profileName).font(.headline)
-                    if let updatedAt {
-                        HStack {
-                            Text("Обновлён")
-                            Spacer()
-                            Text(updatedAt.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
-                        }
-                    }
-                    Text(hasChanges ? "Есть неприменённые изменения" : "Настройки сохранённого профиля")
-                        .font(.footnote).foregroundStyle(.secondary)
-                } else {
-                    Text("Выберите VPN-профиль")
-                }
-                if let errorText {
-                    Text(errorText).font(.footnote).foregroundStyle(.red)
-                }
-                if let conflictText {
-                    Text(conflictText).font(.footnote).foregroundStyle(.orange)
+            if profileID == nil || hasChanges || errorText != nil || conflictText != nil {
+                Section {
+                    if busy && profileID == nil { ProgressView("Читаем профиль…") }
+                    else if profileID == nil { Text("Выберите VPN-профиль") }
+                    if hasChanges { Text("Есть неприменённые изменения").font(.footnote).foregroundStyle(.secondary) }
+                    if let errorText { Text(errorText).font(.footnote).foregroundStyle(.red) }
+                    if let conflictText { Text(conflictText).font(.footnote).foregroundStyle(.orange) }
                 }
             }
             if profileID != nil {
                 Section("Настройки VPN") {
                     NavigationLink {
-                        StudioTrafficProfilesView(profiles: trafficProfiles, edits: draft) { edited in
+                        StudioTrafficProfilesView(profileID: profileID ?? 0, profiles: trafficProfiles, edits: draft) { edited in
                             draft.removeAll { $0.id.hasPrefix("traffic:") }
                             draft += edited
                             draft.sort { $0.id < $1.id }
@@ -75,7 +59,7 @@ private struct StudioProfileSettingsView: View {
                         let items = fields.filter { $0.section == name }
                         if !items.isEmpty {
                             NavigationLink {
-                                StudioProfileSectionView(title: name, fields: items, edits: draft) { edited in
+                                StudioProfileSectionView(title: name == "Группы" ? "Группы узлов" : name, fields: items, edits: draft) { edited in
                                     let ids = Set(items.map(\.id))
                                     draft.removeAll { ids.contains($0.id) }
                                     draft += edited.filter { ids.contains($0.id) }
@@ -84,7 +68,7 @@ private struct StudioProfileSettingsView: View {
                                 }
                             } label: {
                                 HStack {
-                                    Text(name)
+                                    Text(name == "Группы" ? "Группы узлов" : name)
                                     Spacer()
                                     Text("\(items.count)").foregroundStyle(.secondary)
                                 }
@@ -126,7 +110,7 @@ private struct StudioProfileSettingsView: View {
                 } label: { Label("Конфигурация и состояние ядра", systemImage: "curlybraces") }
             }
         }
-        .navigationTitle("Настройки профиля")
+        .navigationTitle(profileName.isEmpty || profileID == nil ? "Настройки профиля" : "Настройки · " + profileName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -170,7 +154,7 @@ private struct StudioProfileSettingsView: View {
             guard await SharedPreferences.selectedProfileID.get() == id else {
                 throw NSError(domain: "ConfigStudio", code: 10, userInfo: [NSLocalizedDescriptionKey: "Выбранный профиль изменился."])
             }
-            profileID = id; profileName = profile.name; updatedAt = profile.lastUpdated
+            profileID = id; profileName = profile.name
             sourceJSON = source; originalStoreJSON = persisted; fields = projected; trafficProfiles = traffic
             saved = edits; draft = edits
             do { _ = try LXStudioConfiguration.apply(baseline, edits: edits) }
@@ -237,39 +221,75 @@ private struct StudioProfileSettingsView: View {
     }
 }
 
+private struct StudioTrafficDisplayGroup: Identifiable {
+    let id: String
+    let defaultTitle: String
+    let technical: Bool
+    let members: [LXStudioTrafficProfile]
+}
+
 @MainActor
 private struct StudioTrafficProfilesView: View {
     @Environment(\.dismiss) private var dismiss
+    let profileID: Int64
     let profiles: [LXStudioTrafficProfile]
     let onSave: ([LXStudioEdit]) -> Void
     @State private var draft: [LXStudioEdit]
-    init(profiles: [LXStudioTrafficProfile], edits: [LXStudioEdit], onSave: @escaping ([LXStudioEdit]) -> Void) {
+    @State private var names: [String: String]
+    private let namesKey: String
+    init(profileID: Int64, profiles: [LXStudioTrafficProfile], edits: [LXStudioEdit], onSave: @escaping ([LXStudioEdit]) -> Void) {
+        self.profileID = profileID
         self.profiles = profiles
         self.onSave = onSave
+        let key = "yc.studio.trafficNames." + String(profileID)
+        namesKey = key
+        _names = State(initialValue: UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:])
         _draft = State(initialValue: edits.filter { $0.id.hasPrefix("traffic:") })
+    }
+    private var groups: [StudioTrafficDisplayGroup] {
+        let grouped = Dictionary(grouping: profiles) { $0.presentation.key }
+        return grouped.compactMap { key, members -> StudioTrafficDisplayGroup? in
+            guard let first = members.first else { return nil }
+            return StudioTrafficDisplayGroup(id: key, defaultTitle: first.presentation.title,
+                technical: first.presentation.technical, members: members)
+        }.sorted {
+            let comparison = title($0).localizedStandardCompare(title($1))
+            return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
+        }
+    }
+    private func title(_ group: StudioTrafficDisplayGroup) -> String { names[group.id] ?? group.defaultTitle }
+    private func row(_ group: StudioTrafficDisplayGroup) -> some View {
+        NavigationLink {
+            StudioTrafficGroupView(group: group, title: title(group), edits: draft) { name, edits in
+                if name == group.defaultTitle { names.removeValue(forKey: group.id) }
+                else { names[group.id] = name }
+                let ids = Set(group.members.map(\.id))
+                draft.removeAll { ids.contains($0.id) }
+                draft += edits.filter { ids.contains($0.id) }
+            }
+        } label: {
+            Text(title(group)).lineLimit(1)
+        }
     }
     var body: some View {
         List {
             if profiles.isEmpty {
-                Text("В сохранённом профиле нет распознанных условий маршрутизации и DNS.")
-                    .foregroundStyle(.secondary)
+                Text("В сохранённом профиле нет распознанных условий.").foregroundStyle(.secondary)
             }
-            ForEach(profiles) { profile in
-                NavigationLink {
-                    StudioTrafficProfileEditor(profile: profile, edit: draft.first { $0.id == profile.id }) { edit in
-                        draft.removeAll { $0.id == profile.id }
-                        if let edit { draft.append(edit) }
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(profile.title)
-                        Text(profile.detail + (draft.contains { $0.id == profile.id } ? " · изменено" : ""))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
+            let services = groups.filter { !$0.technical }
+            let technical = groups.filter(\.technical)
+            if !services.isEmpty {
+                Section { ForEach(services) { group in row(group) } }
+            }
+            if !technical.isEmpty {
+                Section("Системные") { ForEach(technical) { group in row(group) } }
             }
             Section {
-                Button("Сохранить") { onSave(draft); dismiss() }
+                Button("Сохранить") {
+                    UserDefaults.standard.set(names, forKey: namesKey)
+                    onSave(draft)
+                    dismiss()
+                }
                 Button("Отмена", role: .cancel) { dismiss() }
             }
         }
@@ -279,14 +299,61 @@ private struct StudioTrafficProfilesView: View {
 }
 
 @MainActor
+private struct StudioTrafficGroupView: View {
+    @Environment(\.dismiss) private var dismiss
+    let group: StudioTrafficDisplayGroup
+    let onSave: (String, [LXStudioEdit]) -> Void
+    @State private var name: String
+    @State private var draft: [LXStudioEdit]
+    init(group: StudioTrafficDisplayGroup, title: String, edits: [LXStudioEdit], onSave: @escaping (String, [LXStudioEdit]) -> Void) {
+        self.group = group
+        self.onSave = onSave
+        _name = State(initialValue: title)
+        let ids = Set(group.members.map(\.id))
+        _draft = State(initialValue: edits.filter { ids.contains($0.id) })
+    }
+    private var cleanName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var body: some View {
+        List {
+            Section {
+                TextField("Название", text: $name)
+            }
+            Section("Условия") {
+                ForEach(Array(group.members.enumerated()), id: \.element.id) { index, profile in
+                    NavigationLink {
+                        StudioTrafficProfileEditor(profile: profile, edit: draft.first { $0.id == profile.id }, displayTitle: cleanName) { edit in
+                            draft.removeAll { $0.id == profile.id }
+                            if let edit { draft.append(edit) }
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(group.members.count == 1 ? "Условия" : "Условия \(index + 1)")
+                            Text(profile.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Section {
+                Button("Сохранить") { onSave(cleanName, draft); dismiss() }.disabled(cleanName.isEmpty || cleanName.count > 80)
+                Button("Отмена", role: .cancel) { dismiss() }
+            }
+        }
+        .navigationTitle(cleanName.isEmpty ? group.defaultTitle : cleanName)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
 private struct StudioTrafficProfileEditor: View {
     @Environment(\.dismiss) private var dismiss
     let profile: LXStudioTrafficProfile
+    let displayTitle: String
     let onSave: (LXStudioEdit?) -> Void
     @State private var values: [String: [String]]
     @State private var error: String?
-    init(profile: LXStudioTrafficProfile, edit: LXStudioEdit?, onSave: @escaping (LXStudioEdit?) -> Void) {
+    init(profile: LXStudioTrafficProfile, edit: LXStudioEdit?, displayTitle: String, onSave: @escaping (LXStudioEdit?) -> Void) {
         self.profile = profile
+        self.displayTitle = displayTitle
         self.onSave = onSave
         let existing = try? profile.currentFields(edit: edit)
         _values = State(initialValue: Dictionary(uniqueKeysWithValues: (existing ?? profile.fields).map { ($0.id, $0.values) }))
@@ -355,7 +422,7 @@ private struct StudioTrafficProfileEditor: View {
                 Button("Отмена", role: .cancel) { dismiss() }
             }
         }
-        .navigationTitle(profile.title)
+        .navigationTitle(displayTitle)
         .navigationBarTitleDisplayMode(.inline)
     }
 }
