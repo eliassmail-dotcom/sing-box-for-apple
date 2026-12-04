@@ -955,7 +955,8 @@ public enum LXStudioConfiguration {
         let locations = Dictionary(uniqueKeysWithValues: try collect(root).map { ($0.field.id, $0) })
         var seen = Set<String>()
         var changed = false
-        for edit in edits {
+        let trafficEdits = edits.filter { $0.id.hasPrefix("traffic:") }
+        for edit in edits where !edit.id.hasPrefix("traffic:") {
             guard seen.insert(edit.id).inserted, let item = locations[edit.id] else {
                 throw LXProfileOverrides.OverrideError.invalidOption("настройка профиля исчезла или неоднозначна; сбросьте конфликтующее изменение")
             }
@@ -984,7 +985,253 @@ public enum LXStudioConfiguration {
             }
             changed = true
         }
+        if !trafficEdits.isEmpty {
+            changed = try LXStudioTrafficProfiles.apply(to: &root, edits: trafficEdits) || changed
+        }
         guard changed else { return json }
         return String(decoding: try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]), as: UTF8.self)
+    }
+}
+
+
+// Existing route/DNS match expressions are projected from the accepted
+// configuration, not from the source generator's optional custom policy.
+public struct LXStudioTrafficField: Identifiable, Sendable {
+    public let path: [Int]
+    public let key: String
+    public let values: [String]
+    public let kind: String
+    public let isArray: Bool
+    public var id: String { path.map(String.init).joined(separator: ".") + "/" + key }
+    public var title: String {
+        switch key {
+        case "domain": "Точный домен"
+        case "domain_suffix": "Домен и поддомены"
+        case "domain_keyword": "Часть домена"
+        case "domain_regex": "Регулярное выражение"
+        case "ip_cidr": "IP / CIDR"
+        case "source_ip_cidr": "IP источника / CIDR"
+        case "rule_set": "Набор правил"
+        case "port": "Порт"
+        case "port_range": "Диапазон портов"
+        case "source_port": "Порт источника"
+        case "source_port_range": "Диапазон портов источника"
+        case "protocol": "Протокол"
+        case "network": "Сеть"
+        case "mode": "Совпадение И / ИЛИ"
+        case "invert": "Инверсия"
+        default: key
+        }
+    }
+}
+
+public struct LXStudioTrafficProfile: Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let detail: String
+    public let original: String
+    public let fields: [LXStudioTrafficField]
+    public let uses: [String]
+    public func edit(values: [String: [String]]) throws -> LXStudioEdit? {
+        let result = try LXStudioTrafficProfiles.replacing(original, values: values)
+        guard result != original else { return nil }
+        return LXStudioEdit(id: id, expected: [original], value: [result],
+                            referenceIdentities: ["uses": uses.joined(separator: "\n")])
+    }
+    public func currentFields(edit: LXStudioEdit?) throws -> [LXStudioTrafficField] {
+        guard let edit else { return fields }
+        guard edit.id == id, edit.expected == [original], edit.value.count == 1,
+              edit.referenceIdentities["uses"] == uses.joined(separator: "\n") else {
+            throw LXProfileOverrides.OverrideError.invalidOption("Профиль трафика изменился в источнике")
+        }
+        return try LXStudioTrafficProfiles.fields(edit.value[0])
+    }
+}
+
+public enum LXStudioTrafficProfiles {
+    // Only known match keys are projected. Unknown/action fields remain in
+    // their exact original rule, including unsupported future extensions.
+    private static let matchKeys: Set<String> = [
+        "type", "mode", "rules", "invert", "inbound", "ip_version", "network",
+        "auth_user", "protocol", "domain", "domain_suffix", "domain_keyword",
+        "domain_regex", "source_ip_cidr", "source_ip_is_private", "ip_cidr",
+        "ip_is_private", "source_port", "source_port_range", "port", "port_range",
+        "process_name", "process_path", "process_path_regex", "package_name",
+        "user", "user_id", "clash_mode", "network_type", "network_is_expensive",
+        "network_is_constrained", "wifi_ssid", "wifi_bssid", "rule_set",
+        "rule_set_ip_cidr_match_source", "rule_set_ip_cidr_accept_empty",
+        "query_type", "outbound"
+    ]
+    private static let editableKeys: Set<String> = [
+        "mode", "invert", "inbound", "ip_version", "network", "auth_user",
+        "protocol", "domain", "domain_suffix", "domain_keyword", "domain_regex",
+        "source_ip_cidr", "source_ip_is_private", "ip_cidr", "ip_is_private",
+        "source_port", "source_port_range", "port", "port_range", "process_name",
+        "process_path", "process_path_regex", "package_name", "user", "user_id",
+        "clash_mode", "network_type", "network_is_expensive", "network_is_constrained",
+        "wifi_ssid", "wifi_bssid", "rule_set", "rule_set_ip_cidr_match_source",
+        "rule_set_ip_cidr_accept_empty", "query_type", "outbound"
+    ]
+    private struct Occurrence {
+        let root: String
+        let index: Int
+        let condition: String
+        let use: String
+    }
+    private static func encode(_ object: Any) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes]), as: UTF8.self)
+    }
+    private static func parse(_ json: String) throws -> [String: Any] {
+        guard let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
+            throw LXProfileOverrides.OverrideError.invalidJSON
+        }
+        return object
+    }
+    private static func condition(_ rule: [String: Any], root: String) -> [String: Any] {
+        rule.filter { matchKeys.contains($0.key) && !(root == "route" && $0.key == "outbound") }
+    }
+    private static func occurrences(_ root: [String: Any]) throws -> [Occurrence] {
+        var result: [Occurrence] = []
+        for section in ["route", "dns"] {
+            let rules = (root[section] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+            for (index, rule) in rules.enumerated() {
+                let expression = condition(rule, root: section)
+                guard expression.keys.contains(where: { !["type", "mode", "invert"].contains($0) }) else { continue }
+                // Guard refresh against newly added/removed occurrences, while
+                // permitting rule ordering and independently edited destinations.
+                var context = rule.filter { expression[$0.key] == nil }
+                context.removeValue(forKey: section == "route" ? "outbound" : "server")
+                let use = section + ":" + (try encode(context))
+                result.append(Occurrence(root: section, index: index, condition: try encode(expression), use: use))
+            }
+        }
+        return result
+    }
+    private static func identifier(_ json: String) -> String {
+        "traffic:" + SHA256.hash(data: Data(json.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    private static func names(_ node: [String: Any]) -> [String] {
+        for key in ["rule_set", "domain", "domain_suffix", "ip_cidr", "protocol", "network", "inbound", "port"] {
+            if let strings = node[key] as? [String], !strings.isEmpty { return strings }
+            if let string = node[key] as? String { return [string] }
+            if let numbers = node[key] as? [NSNumber], !numbers.isEmpty { return numbers.map(\.stringValue) }
+            if let number = node[key] as? NSNumber { return [number.stringValue] }
+        }
+        return (node["rules"] as? [[String: Any]] ?? []).flatMap { names($0) }
+    }
+    public static func profiles(_ json: String) throws -> [LXStudioTrafficProfile] {
+        let items = try occurrences(parse(json))
+        let groups = Dictionary(grouping: items, by: \.condition)
+        var seen = Set<String>()
+        return try items.compactMap { item in
+            guard seen.insert(item.condition).inserted else { return nil }
+            let matches = groups[item.condition] ?? []
+            let object = try parse(item.condition)
+            let labels = names(object)
+            let title = labels.isEmpty ? "Условия \(item.index + 1)" : labels.prefix(3).joined(separator: " · ")
+            let detail = [matches.contains { $0.root == "route" } ? "Маршрутизация" : nil,
+                          matches.contains { $0.root == "dns" } ? "DNS" : nil].compactMap { $0 }.joined(separator: " · ")
+            return LXStudioTrafficProfile(id: identifier(item.condition), title: title,
+                detail: detail + " · \(matches.count)", original: item.condition,
+                fields: try fields(item.condition), uses: matches.map(\.use).sorted())
+        }
+    }
+    fileprivate static func fields(_ json: String) throws -> [LXStudioTrafficField] {
+        var result: [LXStudioTrafficField] = []
+        func visit(_ node: [String: Any], path: [Int]) {
+            for key in node.keys.sorted() where editableKeys.contains(key) {
+                guard let raw = node[key] else { continue }
+                let isArray = raw is [Any]
+                let items = (raw as? [Any]) ?? [raw]
+                guard !items.isEmpty else { continue }
+                let kind: String
+                let values: [String]
+                if items.allSatisfy({ $0 is String }) {
+                    kind = key == "mode" ? "logic" : "string"
+                    values = items.compactMap { $0 as? String }
+                } else if items.allSatisfy({ ($0 as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } == true }) {
+                    kind = "bool"
+                    values = items.compactMap { ($0 as? NSNumber).map { $0.boolValue ? "true" : "false" } }
+                } else if items.allSatisfy({ ($0 as? NSNumber).map { CFGetTypeID($0) != CFBooleanGetTypeID() && Int($0.stringValue) != nil } == true }) {
+                    kind = "int"
+                    values = items.compactMap { ($0 as? NSNumber)?.stringValue }
+                } else { continue }
+                result.append(LXStudioTrafficField(path: path, key: key, values: values, kind: kind, isArray: isArray))
+            }
+            for (index, child) in (node["rules"] as? [[String: Any]] ?? []).enumerated() {
+                visit(child, path: path + [index])
+            }
+        }
+        visit(try parse(json), path: [])
+        return result
+    }
+    fileprivate static func replacing(_ json: String, values: [String: [String]]) throws -> String {
+        let available = try fields(json)
+        var root = try parse(json)
+        func update(_ node: inout [String: Any], path: ArraySlice<Int>, key: String, value: Any) throws {
+            guard let index = path.first else { node[key] = value; return }
+            guard var children = node["rules"] as? [[String: Any]], children.indices.contains(index) else {
+                throw LXProfileOverrides.OverrideError.invalidJSON
+            }
+            try update(&children[index], path: path.dropFirst(), key: key, value: value)
+            node["rules"] = children
+        }
+        for field in available {
+            guard let new = values[field.id], new != field.values else { continue }
+            guard !new.isEmpty, (field.isArray || new.count == 1), new.allSatisfy({ !$0.isEmpty }) else {
+                throw LXProfileOverrides.OverrideError.invalidOption("Пустое условие: \(field.title)")
+            }
+            let converted: [Any]
+            switch field.kind {
+            case "int":
+                let numbers = new.compactMap(Int.init)
+                guard numbers.count == new.count else { throw LXProfileOverrides.OverrideError.invalidOption(field.title) }
+                converted = numbers.map { $0 as Any }
+            case "bool":
+                guard new.allSatisfy({ $0 == "true" || $0 == "false" }) else { throw LXProfileOverrides.OverrideError.invalidOption(field.title) }
+                converted = new.map { ($0 == "true") as Any }
+            case "logic":
+                guard new.allSatisfy({ $0 == "and" || $0 == "or" }) else { throw LXProfileOverrides.OverrideError.invalidOption(field.title) }
+                converted = new.map { $0 as Any }
+            default: converted = new.map { $0 as Any }
+            }
+            try update(&root, path: field.path[...], key: field.key, value: field.isArray ? converted as Any : converted[0])
+        }
+        return try encode(root)
+    }
+    fileprivate static func apply(to root: inout [String: Any], edits: [LXStudioEdit]) throws -> Bool {
+        let baseline = try occurrences(root)
+        var seen = Set<String>()
+        var changed = false
+        for edit in edits {
+            guard seen.insert(edit.id).inserted, edit.expected.count == 1, edit.value.count == 1 else {
+                throw LXProfileOverrides.OverrideError.invalidOption("Повтор или повреждение профиля трафика")
+            }
+            let original = edit.expected[0]
+            let matches = baseline.filter { identifier($0.condition) == edit.id && $0.condition == original }
+            guard !matches.isEmpty, edit.referenceIdentities["uses"] == matches.map(\.use).sorted().joined(separator: "\n") else {
+                throw LXProfileOverrides.OverrideError.invalidOption("Профиль трафика изменился в источнике")
+            }
+            // Validate that the edit only modifies supported leaf values, not
+            // rule actions, unknown keys, or the logical tree structure.
+            let edited = try fields(edit.value[0])
+            let values = Dictionary(uniqueKeysWithValues: edited.map { ($0.id, $0.values) })
+            guard try replacing(original, values: values) == edit.value[0] else {
+                throw LXProfileOverrides.OverrideError.invalidOption("Недопустимое изменение структуры условий")
+            }
+            if original == edit.value[0] { continue }
+            let replacement = try parse(edit.value[0])
+            for occurrence in matches {
+                guard var section = root[occurrence.root] as? [String: Any],
+                      var rules = section["rules"] as? [[String: Any]], rules.indices.contains(occurrence.index) else {
+                    throw LXProfileOverrides.OverrideError.invalidJSON
+                }
+                for (key, value) in replacement { rules[occurrence.index][key] = value }
+                section["rules"] = rules
+                root[occurrence.root] = section
+            }
+            changed = true
+        }
+        return changed
     }
 }
