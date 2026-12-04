@@ -940,12 +940,32 @@ final class LXProfileOverridesTests: XCTestCase {
         {"route":{"rules":[{"rule_set":["apple-domains"],"outbound":"direct"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"direct"},{"ip_cidr":["10.1.0.0/16"],"outbound":"direct"}]}}
         """
         let profiles = try LXStudioTrafficProfiles.profiles(first)
-        XCTAssertEqual(profiles.map { $0.presentation.title }, ["Apple","DNS","Локальные сети","IP-адреса"])
+        XCTAssertEqual(profiles.map { $0.presentation.title }, ["Apple","DNS","Локальные сети","Локальные сети"])
         XCTAssertTrue(profiles.dropFirst().allSatisfy { $0.presentation.technical })
         let second = first.replacingOccurrences(of: "apple-domains", with: "apple-ips")
         let updated = try LXStudioTrafficProfiles.profiles(second)
         XCTAssertEqual(profiles[0].presentation.key, updated[0].presentation.key)
         XCTAssertNotEqual(profiles[0].id, updated[0].id)
         XCTAssertEqual(try LXStudioConfiguration.apply(second, edits: []), second)
+    }
+
+    func testTrafficPresentationUsesGeneratorIdentities() throws {
+        let json = """
+        {"route":{"rules":[
+          {"rule_set":["blocked-ru-domains"],"outbound":"proxy"},
+          {"rule_set":["ru-domains"],"outbound":"direct"},
+          {"rule_set":["whitelist-domains"],"outbound":"direct"},
+          {"ip_cidr":["172.28.0.0/16"],"outbound":"corporate-vpn"},
+          {"ip_cidr":["172.16.0.0/16"],"outbound":"cd-vpn"},
+          {"ip_cidr":["100.64.0.0/10"],"outbound":"tailscale"},
+          {"ip_cidr":["173.194.48.132/32"],"outbound":"proxy"},
+          {"ip_cidr":["10.7.0.1/32"],"action":"reject"},
+          {"domain":["ai.google.dev","aisandbox-pa.googleapis.com"],"outbound":"proxy"},
+          {"domain_suffix":["google.com","gemini.google.com"],"outbound":"proxy"}
+        ]}}
+        """
+        let profiles = try LXStudioTrafficProfiles.profiles(json)
+        XCTAssertEqual(profiles.map { $0.presentation.title }, ["Заблокированные ресурсы","Россия","Белые списки","Corp 1","Corp 2","Tailscale","YouTube","LocalDev","Gemini","Google"])
+        XCTAssertEqual(try LXStudioConfiguration.apply(json, edits: []), json)
     }
 }
