@@ -855,4 +855,61 @@ final class LXProfileOverridesTests: XCTestCase {
         XCTAssertEqual(result["outbounds"] as? NSArray, try parsed(studioFixture)["outbounds"] as? NSArray)
     }
 
+
+    func testTrafficProfilesFromAcceptedJSONAndNoOp() throws {
+        let profiles = try LXStudioTrafficProfiles.profiles(studioFixture)
+        let shared = try XCTUnwrap(profiles.first { $0.title == "example.org" })
+        XCTAssertEqual(shared.uses.count, 2)
+        XCTAssertEqual(profiles.count, 2)
+        XCTAssertNil(try shared.edit(values: Dictionary(uniqueKeysWithValues: shared.fields.map { ($0.id, $0.values) })))
+        XCTAssertEqual(try LXStudioConfiguration.apply(studioFixture, edits: []), studioFixture)
+    }
+
+    func testTrafficProfileEditUpdatesSharedConditionsAndPreservesActions() throws {
+        let shared = try XCTUnwrap(LXStudioTrafficProfiles.profiles(studioFixture).first { $0.title == "example.org" })
+        let field = try XCTUnwrap(shared.fields.first { $0.key == "domain_suffix" })
+        let edit = try XCTUnwrap(shared.edit(values: [field.id: ["new.example", "second.example"]]))
+        let routeField = try XCTUnwrap(LXStudioConfiguration.fields(studioFixture).first { $0.section == "Маршрутизация" && $0.title == "Правило 1" })
+        let routeEdit = try XCTUnwrap(routeField.edit(value: ["direct"]))
+        let applied = try parsed(LXStudioConfiguration.apply(studioFixture, edits: [edit, routeEdit]))
+        let route = try XCTUnwrap((applied["route"] as? [String: Any])?["rules"] as? [[String: Any]])
+        let dns = try XCTUnwrap((applied["dns"] as? [String: Any])?["rules"] as? [[String: Any]])
+        XCTAssertEqual(route[0]["domain_suffix"] as? [String], ["new.example", "second.example"])
+        XCTAssertEqual(dns[0]["domain_suffix"] as? [String], ["new.example", "second.example"])
+        XCTAssertEqual(route[0]["outbound"] as? String, "direct")
+        XCTAssertEqual(route[1]["action"] as? String, "reject")
+        XCTAssertEqual(dns[0]["server"] as? String, "local")
+        XCTAssertEqual(applied["future"] as? NSDictionary, try parsed(studioFixture)["future"] as? NSDictionary)
+    }
+
+    func testTrafficProfileNestedLogicAndTypes() throws {
+        let source = """
+        {"route":{"rules":[{"type":"logical","mode":"and","rules":[{"rule_set":["telegram","apple"]},{"type":"logical","mode":"or","rules":[{"port":[443,8443],"invert":false},{"domain_suffix":["google.com"]}]}],"action":"route","outbound":"proxy"}]}}
+        """
+        let profile = try XCTUnwrap(LXStudioTrafficProfiles.profiles(source).first)
+        let port = try XCTUnwrap(profile.fields.first { $0.key == "port" })
+        let invert = try XCTUnwrap(profile.fields.first { $0.key == "invert" })
+        let logic = try XCTUnwrap(profile.fields.first { $0.key == "mode" && $0.path.isEmpty })
+        let edit = try XCTUnwrap(profile.edit(values: [port.id: ["80"], invert.id: ["true"], logic.id: ["or"]]))
+        let applied = try parsed(LXStudioConfiguration.apply(source, edits: [edit]))
+        let outer = try XCTUnwrap(((applied["route"] as? [String: Any])?["rules"] as? [[String: Any]])?.first)
+        let children = try XCTUnwrap(outer["rules"] as? [[String: Any]])
+        let nested = try XCTUnwrap(children[1]["rules"] as? [[String: Any]])
+        XCTAssertEqual(outer["mode"] as? String, "or")
+        XCTAssertEqual(children[0]["rule_set"] as? [String], ["telegram","apple"])
+        XCTAssertEqual(children[1]["mode"] as? String, "or")
+        XCTAssertEqual(nested[0]["port"] as? [Int], [80])
+        XCTAssertEqual(nested[0]["invert"] as? Bool, true)
+        XCTAssertEqual(nested[1]["domain_suffix"] as? [String], ["google.com"])
+        XCTAssertEqual(outer["outbound"] as? String, "proxy")
+        XCTAssertThrowsError(try profile.edit(values: [port.id: ["not-a-number"]]))
+    }
+
+    func testTrafficProfileRejectsChangedMatchOnRefresh() throws {
+        let profile = try XCTUnwrap(LXStudioTrafficProfiles.profiles(studioFixture).first { $0.title == "example.org" })
+        let field = try XCTUnwrap(profile.fields.first { $0.key == "domain_suffix" })
+        let edit = try XCTUnwrap(profile.edit(values: [field.id: ["new.example"]]))
+        let changed = studioFixture.replacingOccurrences(of: "example.org", with: "different.example")
+        XCTAssertThrowsError(try LXStudioConfiguration.apply(changed, edits: [edit]))
+    }
 }
