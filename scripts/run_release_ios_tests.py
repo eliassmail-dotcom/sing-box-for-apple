@@ -72,9 +72,12 @@ def read_summary(result):
 def run_test(name, selection, udid, attempt):
     result = pathlib.Path(f"build/CI-{name}-{attempt+1}.xcresult")
     log = pathlib.Path(f"build/CI-{name}-{attempt+1}.log")
-    args = ["xcodebuild","test-without-building","-skipPackagePluginValidation",
-        "-clonedSourcePackagesDirPath",str(pathlib.Path("build/SourcePackages").resolve()),
-        "-scheme","SFI","-configuration","Debug",*selection,
+    # Use the exact test manifest from build-for-testing instead of resolving
+    # the Swift package graph again in each test session.
+    manifests = list(pathlib.Path("build/DerivedData/Build/Products").glob("SFI*.xctestrun"))
+    assert len(manifests) == 1, ("Expected one SFI test manifest", manifests)
+    args = ["xcodebuild","test-without-building","-xctestrun",str(manifests[0].resolve()),
+        *selection,
         "-parallel-testing-enabled","NO","-test-timeouts-enabled","YES",
         "-default-test-execution-time-allowance","120","-maximum-test-execution-time-allowance","300",
         "-resultBundlePath",str(result.resolve()),"-destination",f"platform=iOS Simulator,id={udid}",
@@ -116,13 +119,17 @@ def run_test(name, selection, udid, attempt):
     summary = read_summary(result) if result.is_dir() else None
     return code,summary,result,log
 
-def is_infra(summary, log):
+def is_infra(summary, log, code):
     if summary is not None:
         return (summary.get("passedTests")==0 and summary.get("failedTests")==1
             and any("test runner hung before establishing connection" in f.get("failureText","").lower()
                 for f in summary.get("testFailures",[])))
     lower = log.read_text(errors="replace").lower()
-    return ("test case " not in lower and any(marker in lower for marker in
+    # A timeout before XCTest reports any suite/case start is a startup
+    # failure, not a passed test. Retry on a fresh simulator; never retry an
+    # assertion or accept missing xcresult evidence.
+    no_started = not any(marker in lower for marker in ("test case ", "test suite ", "test started", "testing started"))
+    return no_started and (code == 124 or any(marker in lower for marker in
         ("dtservicehub","deviceservice.lockdown","test runner hung before establishing connection")))
 
 def main():
@@ -153,7 +160,7 @@ def main():
                     assert summary is not None and summary["failedTests"]==0 and summary["skippedTests"]==0 and summary["passedTests"]==expected,(name,summary)
                     results.append(result)
                     break
-                if attempt==2 or not is_infra(summary,log):
+                if attempt==2 or not is_infra(summary,log,code):
                     raise SystemExit(f"XCTest {name} failed ({code}); no assertion retry")
                 cleanup(udid)
                 udid=None
