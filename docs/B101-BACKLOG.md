@@ -83,3 +83,9 @@ CS01Store загружает и перезаписывает целиком JSON
 
 Сначала экспорт/диагностика, аудит идентичности и соответствия графов. Не объявлять гипотезы установленными причинами. Согласовать окончательное хранение архива и затем реализовывать пакет; исправления интерфейса и алгоритма проверять регрессионно. Вести новые замечания здесь, не полагаясь на длину чата. При начале реализации перенести этот файл в рабочую ветку и привязать задачи к коммитам/тестам/сборке.
 
+
+## B103 implementation checkpoint (2026-12-08)
+- Actual audit: 37.6 MB, 2836 occurrences (2729 archived, 107 current); 48 of 51 apparently new rows belonged to earlier nodes. ProviderProfile UUID drift with matching source key, occurrence match and fingerprint is specifically addressed; ambiguous multiple live records and unrelated sources remain fail-closed.
+- Compact archived technical documents after 90 days or when encoded archive detail payload exceeds 20 MB. Preserve occurrence, connection and logical UUIDs, first/last dates, policy, matching evidence and document digests. Active passports are never pruned. The compact registry is intentionally not bounded by the detail budget.
+- Novelty uses logical and connection age, not occurrence churn; archive and category UI compacted; category columns fixed. Fresh aggregated sources use two independent parallel engines, original source order and all-or-nothing graph commit. Existing single-source behavior retained.
+- This checkpoint does not implement LX SPEC168, cross-tag runtime selection migration, rule-overlay redesign, or a full Windows UI rewrite. Verify on exact B102 core; no core policy changes in this Apple build.

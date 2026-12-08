@@ -505,9 +505,9 @@ struct CS01Row: Codable, Identifiable, Hashable {
     var catalogBase: Bool? = nil
     var generatorPools: [String]? = nil
     var visibleFallbackRole: String { catalogFallbackRole ?? fallbackRole }
-    let sourceJSON: String
-    let normalizedJSON: String
-    let effectiveJSON: String?
+    var sourceJSON: String
+    var normalizedJSON: String
+    var effectiveJSON: String?
     // Optional on disk for lossless decoding of B59 archived passports.
     let present: Bool?
     let userAllowed: Bool?
@@ -657,6 +657,8 @@ struct CS01Record: Codable, Identifiable, Hashable {
     var missingSince: Date?
     var manual = CS01Override()
     var lastSnapshot: CS01Row?
+    var archivedDetailsCompactedAt: Date? = nil
+    var archivedDocumentDigests: [String:String]? = nil
     // CS-01.1 record UUID remains the Occurrence UUID. Never replace it
     // merely because the ephemeral compiler key changes.
     var connectionID: UUID? = nil
@@ -795,6 +797,10 @@ struct CS01Store: Codable {
                 "missingSince": date(item.missingSince), "lastModifiedAt": date(item.lastModifiedAt),
                 "lastReappearedAt": date(item.lastReappearedAt), "manual": manual(item.manual)]
             if let snapshot = item.lastSnapshot { result["lastSnapshot"] = row(snapshot) }
+            if let compacted = item.archivedDetailsCompactedAt {
+                result["archivedDetailsCompactedAt"] = date(compacted)
+                result["archivedDocumentDigests"] = item.archivedDocumentDigests ?? [:]
+            }
             if let inherited = item.legacyInherited { result["legacyInherited"] = manual(inherited) }
             return result
         }
@@ -874,10 +880,13 @@ struct CS01Store: Codable {
         let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
         guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
         var store = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        var changed = false
         if store.exclusionRulesVersion == nil {
             store.migrateExclusionRules()
-            try store.save(key)
+            changed = true
         }
+        if store.compactArchivedDetails(at: Date()) { changed = true }
+        if changed { try store.save(key) }
         return store
     }
     @MainActor static func exists(_ key: String) -> Bool {
@@ -887,6 +896,86 @@ struct CS01Store: Codable {
     @MainActor func save(_ key: String) throws {
         let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
         try JSONEncoder().encode(self).write(to: url, options: [.atomic, .completeFileProtection])
+    }
+
+    // Keep compact identity and policy indefinitely; only obsolete detailed
+    // technical documents are eligible for the 90-day / 20 MB archive budget.
+    // The limit is for encoded archive detail payload, not active configuration
+    // or the compact identity registry. A future return can still be matched.
+    @discardableResult
+    mutating func compactArchivedDetails(at date: Date, maxAge: TimeInterval = 90 * 86400,
+                                         maxDetailBytes: Int = 20_000_000) -> Bool {
+        struct Detail {
+            let kind: Int
+            let index: Int
+            let missing: Date
+            let size: Int
+        }
+        let encoder = JSONEncoder()
+        func bytes<T: Encodable>(_ value: T) -> Int { (try? encoder.encode(value).count) ?? 0 }
+        var details: [Detail] = []
+        for i in records.indices {
+            guard let missing = records[i].missingSince, let row = records[i].lastSnapshot,
+                  !row.sourceJSON.isEmpty || !row.normalizedJSON.isEmpty || row.effectiveJSON != nil else { continue }
+            details.append(.init(kind:0,index:i,missing:missing,size:bytes(row.sourceJSON)+bytes(row.normalizedJSON)+bytes(row.effectiveJSON)))
+        }
+        for (i, item) in (connections ?? []).enumerated() {
+            if let missing = item.missingSince, let doc = item.document {
+                details.append(.init(kind:1,index:i,missing:missing,size:bytes(doc)))
+            }
+        }
+        for (i, item) in (providerProfiles ?? []).enumerated() {
+            if let missing = item.missingSince, let doc = item.sourceJSON {
+                details.append(.init(kind:2,index:i,missing:missing,size:bytes(doc)))
+            }
+        }
+        var total = details.reduce(0) { $0 + $1.size }
+        var changed = false
+        for detail in details.sorted(by: { a,b in
+            if a.missing != b.missing { return a.missing < b.missing }
+            if a.kind != b.kind { return a.kind < b.kind }
+            return a.index < b.index
+        }) {
+            guard date.timeIntervalSince(detail.missing) >= maxAge || total > max(0,maxDetailBytes) else { continue }
+            switch detail.kind {
+            case 0:
+                guard var row = records[detail.index].lastSnapshot else { continue }
+                var digests = records[detail.index].archivedDocumentDigests ?? [:]
+                if !row.sourceJSON.isEmpty { digests["source"] = Self.snapshotDigest(row.sourceJSON) }
+                if !row.normalizedJSON.isEmpty { digests["normalized"] = Self.snapshotDigest(row.normalizedJSON) }
+                if let effective = row.effectiveJSON { digests["effective"] = Self.snapshotDigest(effective) }
+                records[detail.index].archivedDocumentDigests = digests
+                records[detail.index].archivedDetailsCompactedAt = date
+                row.sourceJSON = ""; row.normalizedJSON = ""; row.effectiveJSON = nil
+                records[detail.index].lastSnapshot = row
+            case 1: connections?[detail.index].document = nil
+            default: providerProfiles?[detail.index].sourceJSON = nil
+            }
+            total -= detail.size
+            changed = true
+        }
+        return changed
+    }
+
+    private static func recent(_ first: Date, at date: Date) -> Bool {
+        let age = date.timeIntervalSince(first)
+        return age >= 0 && age < 86400
+    }
+    func logicalFirstSeen(_ row: CS01Row) -> Date? {
+        guard let record = record(row) else { return nil }
+        return logicalNodes?.first { $0.id == record.logicalID }?.firstSeenAt
+            ?? connection(row)?.firstSeenAt ?? record.firstSeenAt
+    }
+    func isNewLogical(_ row: CS01Row, at date: Date = Date()) -> Bool {
+        logicalFirstSeen(row).map { Self.recent($0,at:date) } ?? false
+    }
+    func noveltyLabel(_ row: CS01Row, variant: Bool, occurrence: Bool, at date: Date = Date()) -> String? {
+        guard let record = record(row) else { return nil }
+        if occurrence { return Self.recent(record.firstSeenAt,at:date) ? "Новое вхождение" : nil }
+        let logicalNew = isNewLogical(row,at:date)
+        if logicalNew { return variant ? nil : "Новый узел" }
+        if let connection = connection(row), Self.recent(connection.firstSeenAt,at:date) { return "Новый вариант" }
+        return nil
     }
 
     // Profiles use unique evidence, never response order as a permanent ID.
@@ -954,10 +1043,10 @@ struct CS01Store: Codable {
         let old = stored
         var assignments:[Int:Int] = [:]
         var claimed = Set<Int>()
-        func stage(_ predicate:(CS01ProviderProfile,CS01StoredProfile)->Bool) {
+        func stage(activeOnly: Bool = false, _ predicate:(CS01ProviderProfile,CS01StoredProfile)->Bool) {
             var forward:[Int:[Int]] = [:], reverse:[Int:[Int]] = [:]
             for i in profiles.indices where assignments[i] == nil {
-                for j in old.indices where !claimed.contains(j) && predicate(profiles[i],old[j]) {
+                for j in old.indices where !claimed.contains(j) && (!activeOnly || old[j].missingSince == nil) && predicate(profiles[i],old[j]) {
                     forward[i,default:[]].append(j)
                     reverse[j,default:[]].append(i)
                 }
@@ -967,7 +1056,14 @@ struct CS01Store: Codable {
                 if reverse[j]?.count == 1 { assignments[i] = j; claimed.insert(j) }
             }
         }
-        if sameSnapshot { stage { $0.id == $1.matchKey && $0.memberSignature == $1.memberSignature && $0.kind == $1.kind } }
+        // A historical duplicate must not block an unambiguous currently
+        // live profile with the same composition and title. Keep all other
+        // archived profiles and their UUIDs; never resolve by title alone.
+        if sameSnapshot {
+            stage(activeOnly: true) { $0.id == $1.matchKey && $0.memberSignature == $1.memberSignature && $0.kind == $1.kind }
+            stage { $0.id == $1.matchKey && $0.memberSignature == $1.memberSignature && $0.kind == $1.kind }
+        }
+        stage(activeOnly: true) { $0.kind == $1.kind && $0.memberSignature != nil && $0.memberSignature == $1.memberSignature && $0.titleTemplate == $1.titleTemplate }
         stage { incoming,previous in
             guard let id = incoming.providerIdentity, previous.providerIdentity == id, previous.kind == incoming.kind else { return false }
             return profiles.filter { $0.providerIdentity == id }.count == 1 && old.filter { $0.providerIdentity == id }.count == 1
@@ -1047,6 +1143,27 @@ struct CS01Store: Codable {
                     if sameTechnical.count == 1 && incoming.count == 1 { candidates = sameTechnical }
                 }
             }
+            // B103: ProviderProfile UUID can drift while the exact occurrence
+            // key, technical fingerprint, occurrence match and role stay
+            // unchanged. Only a mutually unique incoming match in the same
+            // aggregate source may bypass the old profile UUID. Prefer a
+            // single live record over archived duplicates; never merge policy.
+            if candidates.count != 1, let match = row.occurrenceMatch, !match.isEmpty {
+                let peers = rows.filter { $0.fingerprint == row.fingerprint && $0.occurrenceMatch == match &&
+                    $0.fallbackRole == row.fallbackRole && $0.aggregateSourceID == row.aggregateSourceID }
+                if peers.count == 1 {
+                    let exact = available.filter { i in
+                        let previous = records[i]
+                        return previous.sourceKey == row.id && previous.fingerprint == row.fingerprint &&
+                            previous.lastSnapshot?.occurrenceMatch == match &&
+                            previous.lastSnapshot?.fallbackRole == row.fallbackRole &&
+                            previous.lastSnapshot?.aggregateSourceID == row.aggregateSourceID
+                    }
+                    let active = exact.filter { records[$0].missingSince == nil }
+                    if active.count == 1 { candidates = active }
+                    else if active.isEmpty && exact.count == 1 { candidates = exact }
+                }
+            }
             if candidates.isEmpty, currentCounts[row.fingerprint]?.count == 1,
                previousCounts[row.fingerprint]?.count == 1 {
                 candidates = available.filter { i in
@@ -1068,6 +1185,7 @@ struct CS01Store: Codable {
                 records[i].fingerprint = row.fingerprint
                 records[i].providerIdentity = row.providerIdentity
                 records[i].lastSnapshot = row
+                records[i].archivedDetailsCompactedAt = nil
                 records[i].providerProfileID = profile ?? records[i].providerProfileID
                 records[i].sourceKey = row.id
                 records[i].name = row.name
@@ -1125,6 +1243,7 @@ struct CS01Store: Codable {
             }
         }
         lastSuccessfulUpdate = max(lastSuccessfulUpdate ?? .distantPast, date)
+        compactArchivedDetails(at: date)
         return result
     }
 

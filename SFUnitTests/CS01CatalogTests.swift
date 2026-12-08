@@ -75,6 +75,54 @@ final class CS01CatalogTests: XCTestCase {
         XCTAssertNotNil(zip.range(of: data))
     }
 
+    func testB103ArchiveCompactsDocumentsButRetainsIdentityAndPolicy() async throws {
+        let engine = LocalGeneratorEngine()
+        let result = try await engine.execute(variables:env,subscription:source,query:query,preview:true,captureDocuments:true)
+        let rows = try XCTUnwrap(result.catalog)
+        var store = CS01Store()
+        let t0 = Date(timeIntervalSince1970:100), t1 = Date(timeIntervalSince1970:200)
+        _ = store.reconcile(rows,documents:result.privateDocuments,at:t0)
+        let row = rows[0], active = rows[1]
+        let original = try XCTUnwrap(store.record(row))
+        store.setManual(.init(enabled:false),for:row)
+        store.setConnectionManual(.init(gemini:true),for:row)
+        let connection = try XCTUnwrap(store.connection(row))
+        _ = store.reconcile(Array(rows.dropFirst()),at:t1)
+        XCTAssertTrue(store.compactArchivedDetails(at:t1,maxDetailBytes:0))
+        let archived = try XCTUnwrap(store.records.first { $0.id == original.id })
+        XCTAssertNotNil(archived.archivedDetailsCompactedAt)
+        XCTAssertEqual(archived.lastSnapshot?.occurrenceMatch,original.lastSnapshot?.occurrenceMatch)
+        XCTAssertEqual(archived.lastSnapshot?.sourceJSON,"")
+        XCTAssertEqual(archived.manual.enabled,false)
+        XCTAssertFalse(try XCTUnwrap(store.record(active)?.lastSnapshot?.sourceJSON).isEmpty)
+        let restored = try JSONDecoder().decode(CS01Store.self,from:JSONEncoder().encode(store))
+        store = restored
+        _ = store.reconcile(rows,documents:result.privateDocuments,at:t1.addingTimeInterval(100_000))
+        XCTAssertEqual(store.record(row)?.id,original.id)
+        XCTAssertEqual(store.record(row)?.firstSeenAt,t0)
+        XCTAssertEqual(store.connection(row)?.id,connection.id)
+        XCTAssertEqual(store.connection(row)?.manual.gemini,true)
+        XCTAssertNil(store.noveltyLabel(row,variant:false,occurrence:false,at:t1.addingTimeInterval(100_000)))
+        XCTAssertNil(store.record(row)?.archivedDetailsCompactedAt)
+        XCTAssertFalse(try XCTUnwrap(store.record(row)?.lastSnapshot?.sourceJSON).isEmpty)
+    }
+
+    func testB103NoveltyUsesLogicalAndConnectionAgeNotOccurrenceAge() async throws {
+        let engine = LocalGeneratorEngine()
+        let result = try await engine.execute(variables:env,subscription:source,query:query,preview:true)
+        let rows = try XCTUnwrap(result.catalog)
+        var store = CS01Store()
+        let old = Date(timeIntervalSince1970:100), now = old.addingTimeInterval(100_000)
+        _ = store.reconcile(rows,at:old)
+        let row = rows[0]
+        let index = try XCTUnwrap(store.records.firstIndex { $0.sourceKey == row.id })
+        store.records[index].firstSeenAt = now
+        XCTAssertNil(store.noveltyLabel(row,variant:false,occurrence:false,at:now))
+        XCTAssertEqual(store.noveltyLabel(row,variant:false,occurrence:true,at:now),"Новое вхождение")
+        XCTAssertNil(store.noveltyLabel(row,variant:false,occurrence:true,at:now.addingTimeInterval(-1)))
+        XCTAssertEqual(store.noveltyLabel(row,variant:false,occurrence:false,at:old),"Новый узел")
+    }
+
     func testIdentityArchiveAndPersistence() async throws {
         let engine = LocalGeneratorEngine()
         let first = try await engine.execute(variables: env, subscription: source, query: query, preview: true)

@@ -493,6 +493,35 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         }
     }
 
+    // Fetch at most two members concurrently. The caller supplies independent
+    // engines, so their isolated WebKit transactions cannot overlap on one
+    // engine. Return in source order, or throw without any aggregate commit.
+    static func orderedAggregateBodies(_ members: [UUID],
+        load: @escaping @MainActor @Sendable (UUID) async throws -> String) async throws -> [String] {
+        try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            var results = [String?](repeating: nil, count: members.count)
+            var next = 0
+            for index in 0..<min(2,members.count) {
+                let id = members[index]
+                group.addTask { (index, try await load(id)) }
+                next += 1
+            }
+            while let (index, body) = try await group.next() {
+                results[index] = body
+                if next < members.count {
+                    let i = next, id = members[next]
+                    next += 1
+                    group.addTask { (i, try await load(id)) }
+                }
+            }
+            try Task.checkCancellation()
+            return try results.map {
+                guard let body = $0 else { throw GeneratorError.httpUnavailable }
+                return body
+            }
+        }
+    }
+
     // Stage a combined response without updating any of the member stores.
     // All member downloads must succeed; no partly updated graph may commit.
     func aggregateInput(_ members: [UUID], settings: CS01Settings, variables: [String:String], query: [String:String], fresh: Bool) async throws -> String {
@@ -501,6 +530,25 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
         }
         let sources = [settings.active] + settings.otherSources
         var entries: [[String:String]] = []
+        if fresh {
+            var resolved: [UUID: (url: String, pasted: String, env: [String:String])] = [:]
+            for id in members {
+                guard let source = sources.first(where: { $0.id == id }), source.aggregateSources == nil else {
+                    throw GeneratorError.invalidInput("Один из источников отсутствует или сам является объединением.")
+                }
+                resolved[id] = (source.url, source.pasted, variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }.merging(source.fetch) { _, new in new })
+            }
+            let plan = resolved
+            let bodies = try await Self.orderedAggregateBodies(members) { id in
+                guard let source = plan[id] else { throw GeneratorError.httpUnavailable }
+                if !source.pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return source.pasted }
+                let worker = LocalGeneratorEngine()
+                let loaded = try await worker.loadSource(source.url.trimmingCharacters(in: .whitespacesAndNewlines),
+                    variables: source.env, query: query, preview: true, sourceID: id, freshOnly: true)
+                return loaded.sourceBody
+            }
+            entries = zip(members,bodies).map { ["id":$0.0.uuidString,"body":$0.1] }
+        } else {
         for id in members {
             try Task.checkCancellation()
             guard let source = sources.first(where: { $0.id == id }), source.aggregateSources == nil else {
@@ -515,6 +563,7 @@ public final class LocalGeneratorEngine: NSObject, WKNavigationDelegate {
                 body = loaded.sourceBody
             }
             entries.append(["id":id.uuidString,"body":body])
+        }
         }
         let data = try JSONSerialization.data(withJSONObject: ["cs2_sources":entries], options:[.sortedKeys])
         guard data.count <= 2 * 1024 * 1024 else { throw GeneratorError.invalidInput("Объединённая подписка превышает 2 МБ.") }

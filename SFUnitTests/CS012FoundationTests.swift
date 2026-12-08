@@ -264,6 +264,57 @@ final class CS012FoundationTests: XCTestCase {
         XCTAssertTrue(try six(rows).allSatisfy{migrated.policy.overrides[$0.id]?.enabled==false})
     }
 
+    func testB103ProviderProfileDriftDoesNotCreateAnotherOccurrence() async throws {
+        let raw = try fixture(), engine = LocalGeneratorEngine()
+        let initial = try await engine.execute(variables:env,subscription:raw,query:query,preview:true,captureDocuments:true)
+        var store = CS01Store()
+        let t0 = Date(timeIntervalSince1970:100), t1 = Date(timeIntervalSince1970:200)
+        _ = try reconcile(initial,raw:raw,store:&store,date:t0)
+        let rows = try XCTUnwrap(initial.catalog)
+        let row = try XCTUnwrap(rows.first { candidate in
+            candidate.profileID != nil && !(candidate.occurrenceMatch ?? "").isEmpty &&
+                rows.filter { $0.fingerprint == candidate.fingerprint && $0.occurrenceMatch == candidate.occurrenceMatch &&
+                    $0.fallbackRole == candidate.fallbackRole && $0.aggregateSourceID == candidate.aggregateSourceID }.count == 1
+        })
+        let original = try XCTUnwrap(store.record(row))
+        let index = try XCTUnwrap(store.records.firstIndex { $0.id == original.id })
+        store.records[index].providerProfileID = UUID()
+        store.records[index].manual = .init(enabled:false)
+        var archived = store.records[index]
+        archived.id = UUID()
+        archived.providerProfileID = UUID()
+        archived.missingSince = t0
+        archived.manual = .init(gemini:true)
+        store.records.append(archived)
+        let total = store.records.count
+        _ = try reconcile(initial,raw:raw+"\n",store:&store,date:t1)
+        XCTAssertEqual(store.records.count,total)
+        XCTAssertEqual(store.record(row)?.id,original.id)
+        XCTAssertEqual(store.record(row)?.firstSeenAt,t0)
+        XCTAssertEqual(store.record(row)?.manual.enabled,false)
+        XCTAssertEqual(store.records.first { $0.id == archived.id }?.manual.gemini,true)
+        XCTAssertNotNil(store.records.first { $0.id == archived.id }?.missingSince)
+        XCTAssertEqual(store.connection(row)?.id,original.connectionID)
+    }
+
+    func testB103ParallelAggregateKeepsOrderAndRejectsFailedMember() async throws {
+        let ids = [UUID(),UUID(),UUID(),UUID()]
+        let order = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element,$0.offset) })
+        let bodies = try await LocalGeneratorEngine.orderedAggregateBodies(ids) { id in
+            let index = order[id]!
+            try await Task.sleep(nanoseconds: UInt64(4-index) * 5_000_000)
+            return String(index)
+        }
+        XCTAssertEqual(bodies,["0","1","2","3"])
+        do {
+            _ = try await LocalGeneratorEngine.orderedAggregateBodies(ids) { id in
+                if id == ids[1] { throw LocalGeneratorEngine.GeneratorError.httpUnavailable }
+                return id.uuidString
+            }
+            XCTFail("Partial aggregate accepted")
+        } catch { }
+    }
+
     func testAmbiguousRepeatedOccurrencesDoNotTransferChildPolicy() async throws {
         let engine = Self.graphEngine
         let leaf:[String:Any] = ["tag":"same","protocol":"vless","settings":["vnext":[["address":"duplicate.example.net","port":443,"users":[["id":"11111111-1111-4111-8111-111111111111"]]]]]]

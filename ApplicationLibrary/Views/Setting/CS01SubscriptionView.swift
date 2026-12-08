@@ -7,7 +7,10 @@ import Library
 @MainActor
 final class CS01Session: ObservableObject {
     @Published private(set) var store = CS01Store()
-    @Published private(set) var rows: [CS01Row] = []
+    private var rowsByFingerprint: [String:[CS01Row]] = [:]
+    @Published private(set) var rows: [CS01Row] = [] {
+        didSet { rowsByFingerprint = Dictionary(grouping: rows, by: \.fingerprint) }
+    }
     @Published private(set) var profiles: [CS01ProviderProfile] = []
     var technicalProfiles: [CS01ProviderProfile] { profiles.filter(\.technical) }
     // The archive and policy still use occurrence IDs. The catalog projects
@@ -18,7 +21,7 @@ final class CS01Session: ObservableObject {
         let technical = rows.filter { $0.profileTechnical == true }
         return (ordinary + technical).compactMap { row in
             guard seen.insert(row.fingerprint).inserted else { return nil }
-            let group = rows.filter { $0.fingerprint == row.fingerprint }
+            let group = occurrences(row)
             // Keep an ordinary provider name if available.
             return group.first { $0.profileTechnical != true && $0.available }
                 ?? group.first { $0.profileTechnical != true && $0.allowed }
@@ -26,7 +29,7 @@ final class CS01Session: ObservableObject {
                 ?? group.first { $0.available } ?? group.first { $0.allowed } ?? row
         }
     }
-    func occurrences(_ row: CS01Row) -> [CS01Row] { rows.filter { $0.fingerprint == row.fingerprint } }
+    func occurrences(_ row: CS01Row) -> [CS01Row] { rowsByFingerprint[row.fingerprint] ?? [] }
     func connectionAvailability(_ row: CS01Row) -> CS01ConnectionAvailability { .init(occurrences(row)) }
     func connectionAllowed(_ row: CS01Row) -> Bool { !connectionAvailability(row).excluded }
     func technicalOnly(_ row: CS01Row) -> Bool { occurrences(row).allSatisfy { $0.profileTechnical == true } }
@@ -829,7 +832,7 @@ struct CS01CatalogView: View {
         }
         let matched = logicalGroups(items)
         return sortNewest ? matched.sorted { a,b in
-            (a.rows.compactMap { session.store.record($0)?.firstSeenAt }.max() ?? .distantPast) > (b.rows.compactMap { session.store.record($0)?.firstSeenAt }.max() ?? .distantPast)
+            (a.rows.compactMap { session.store.logicalFirstSeen($0) }.min() ?? .distantPast) > (b.rows.compactMap { session.store.logicalFirstSeen($0) }.min() ?? .distantPast)
         } : matched
     }
     private var groups: [(String, [(key: UUID, rows: [CS01Row])])] {
@@ -929,9 +932,19 @@ struct CS01CatalogView: View {
                                         HStack {
                                             Text(bucket.rows.first(where: { $0.visibleFallbackRole == "primary" })?.logicalName ?? bucket.rows[0].logicalName).font(.subheadline.weight(.medium))
                                             Spacer()
-                                            ForEach(CS01Category.system.filter { c in bucket.rows.contains { row in session.occurrences(row).contains { c.matches($0) } } }) { c in CS01Badge(category: c) }
+                                            HStack(spacing: 6) {
+                                                ForEach(CS01Category.system) { c in
+                                                    if bucket.rows.contains(where: { row in session.occurrences(row).contains { c.matches($0) } }) {
+                                                        CS01Badge(category: c)
+                                                    } else { Color.clear.frame(width: 23, height: 23).accessibilityHidden(true) }
+                                                }
+                                                Color.clear.frame(width: 23, height: 23).accessibilityHidden(true)
+                                            }
                                         }
                                         Text("×\(bucket.rows.count) · \(bucket.rows.filter { session.connectionAvailability($0).fullyAllowed }.count)/\(bucket.rows.count) полностью разрешено · " + (bucket.rows.contains { $0.logicalRelation == "provider" } ? "Fallback провайдера" : "Предполагаемая группа")).font(.caption).foregroundStyle(.secondary)
+                                        if let row = bucket.rows.first, session.store.isNewLogical(row) {
+                                            Text("Новый узел").font(.caption2).foregroundStyle(CS01Category.russia.color)
+                                        }
                                     }
                                 }
                             } else if let row = bucket.rows.first { nodeLink(row, variant: false) }
@@ -1265,18 +1278,22 @@ struct CS01CatalogView: View {
                     if !occurrence && session.technicalOnly(row) { Text("Только в T-профилях").font(.caption2).foregroundStyle(.secondary) }
                     if !occurrence && session.connectionAvailability(row).partial { Text(session.connectionAvailability(row).title).font(.caption2).foregroundStyle(.secondary) }
                     else if !row.allowed || !row.eligible || !row.technicallySupported { Text(row.statusText).font(.caption2).foregroundStyle(.secondary) }
-                    else if let record = session.store.record(row), Date().timeIntervalSince(record.firstSeenAt) < 86400 { Text("Новый").font(.caption2).foregroundStyle(CS01Category.russia.color) }
+                    else if let label = session.store.noveltyLabel(row, variant: variant, occurrence: occurrence) { Text(label).font(.caption2).foregroundStyle(CS01Category.russia.color) }
                 }
                 Spacer(minLength: 2)
-                ForEach(CS01Category.system.filter { c in peers.contains { c.matches($0) } }) { c in
-                    CS01Badge(category: c, manual: peers.filter { c.matches($0) }.allSatisfy { peer in
-                        c.manual(session.store.record(peer).map { session.store.effectiveManual($0) } ?? .init()) == true
-                    })
-                }
-                if occurrence ? row.profileTechnical == true : session.technicalOnly(row) {
-                    Text("T").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        .padding(5).background(Color.secondary.opacity(0.12), in: Circle())
-                        .accessibilityLabel("Технический профиль")
+                HStack(spacing: 6) {
+                    ForEach(CS01Category.system) { c in
+                        if peers.contains(where: { c.matches($0) }) {
+                            CS01Badge(category: c, manual: peers.filter { c.matches($0) }.allSatisfy { peer in
+                                c.manual(session.store.record(peer).map { session.store.effectiveManual($0) } ?? .init()) == true
+                            })
+                        } else { Color.clear.frame(width: 23, height: 23).accessibilityHidden(true) }
+                    }
+                    if occurrence ? row.profileTechnical == true : session.technicalOnly(row) {
+                        Text("T").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            .frame(width: 23, height: 23).background(Color.secondary.opacity(0.12), in: Circle())
+                            .accessibilityLabel("Технический профиль")
+                    } else { Color.clear.frame(width: 23, height: 23).accessibilityHidden(true) }
                 }
             }.opacity((occurrence ? row.allowed : session.connectionAllowed(row)) ? 1 : 0.55)
         }
@@ -1853,6 +1870,8 @@ private struct CS01ArchiveView: View {
             Section {
                 LabeledContentBackport("Архивных записей", value: String(session.store.records.filter { $0.missingSince != nil }.count))
                 LabeledContentBackport("Всего записей", value: String(session.store.records.count))
+                LabeledContentBackport("Компактных записей", value: String(session.store.records.filter { $0.missingSince != nil && $0.archivedDetailsCompactedAt != nil }.count))
+                Text("Подробные паспорта: до 90 дней или 20 МБ. Идентификаторы, даты и назначения сохраняются.").font(.caption).foregroundStyle(.secondary)
                 if let byteCount { LabeledContentBackport("Размер базы", value: ByteCountFormatter.string(fromByteCount: Int64(byteCount), countStyle: .file)) }
             }
             ForEach(session.store.records.filter { $0.missingSince != nil }) { record in
@@ -1861,7 +1880,9 @@ private struct CS01ArchiveView: View {
                     LabeledContentBackport("Node ID", value: record.id.uuidString)
                     LabeledContentBackport("Первое обнаружение", value: record.firstSeenAt.formatted())
                     LabeledContentBackport("Последнее обнаружение", value: record.lastSeenAt.formatted())
-                    if let snapshot = record.lastSnapshot {
+                    if record.archivedDetailsCompactedAt != nil {
+                        Text("Подробный паспорт компактирован. Идентичность и история сохранены.").foregroundStyle(.secondary)
+                    } else if let snapshot = record.lastSnapshot {
                         Section("Исходные") { CS01TechnicalSections(json: snapshot.sourceJSON) }
                         Section("Нормализованные") { CS01TechnicalSections(json: snapshot.normalizedJSON) }
                         if let effective = snapshot.effectiveJSON { Section("Последние итоговые") { CS01TechnicalSections(json: effective) } }
