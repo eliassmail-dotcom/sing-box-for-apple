@@ -14,6 +14,7 @@ const pure = baselineScript.slice(baselineScript.indexOf('const VERSION ='), bas
 assert.equal(createHash('sha256').update(pure).digest('hex'), 'df75f657a2c70c1a2834f0cac080c28b81e31f96b98f9a8381a94dd94d8ba21e');
 // Exact canonical alpha.61 -> alpha.66 delta (no local policy code in the reference).
 const canonicalPatches = [
+  ["const fallbackTag = /^(?:fb(?:[-_ ]?\\d*)|fallback(?:[-_ ]?\\d+)?)(?:\\s+#\\d+)?$/i;","const fallbackTag = /^(?:fb(?:[-_ ]*\\d*)|fallback(?:[-_ ]*\\d+)?)(?:\\s+#\\d+)?$/i;",1], // B101 compound alias recognition
   ["{ protocol: 'dns', action: 'hijack-dns' }","{ type: 'logical', mode: 'or', rules: [{ protocol: 'dns' }, { port: 53 }], action: 'hijack-dns' }",1],
   [
     "const VERSION = '2.0.0-alpha.61';",
@@ -184,8 +185,8 @@ assert.equal(new Set(duplicates.catalog.map(r=>r.id)).size,duplicates.catalog.le
 const explicit=preview(JSON.stringify(docs),env,{fallback:'true',finalmask:'extended'});
 assert.ok(explicit.catalog.some(r=>r.fallbackRole==='primary'));
 assert.ok(explicit.catalog.some(r=>r.fallbackRole==='backup'));
-// B87: compound provider fallback tags are presentation-only. Even a third
-// explicitly routed spare must be nested, without changing executable JSON.
+// B87 catalog projection and B101 executable fallback naming. An explicitly
+// routed third spare remains represented without changing technical leaves.
 const b87 = structuredClone(docs);
 const family = b87.at(-1);
 family.remarks='Named Fallback';
@@ -212,7 +213,21 @@ function dns66ExpectedJSON(json) {
 const after87=run(b87raw,env,b87q);
 assert.equal(before87.ok,true,before87.error);
 assert.equal(after87.ok,true,after87.error);
-assert.equal(after87.json,dns66ExpectedJSON(before87.json),'B87 must not change executable graph except the exact DNS66 rule');
+// B101 explicitly repairs runtime names as well as catalog presentation.
+const old87Graph=JSON.parse(dns66ExpectedJSON(before87.json)),new87Graph=JSON.parse(after87.json);
+const withoutTag=n=>{const {tag,...rest}=n;return JSON.stringify(rest);};
+const old87Leaves=old87Graph.outbounds.filter(n=>n.type==='vless'),new87Leaves=new87Graph.outbounds.filter(n=>n.type==='vless');
+assert.deepEqual(old87Leaves.map(withoutTag).sort(),new87Leaves.map(withoutTag).sort(),'B101 must not change technical leaf parameters');
+assert.deepEqual(new87Graph.route,old87Graph.route);
+assert.deepEqual(new87Graph.dns,old87Graph.dns);
+const aliases=new Map(old87Leaves.map(n=>[n.tag,new87Leaves.find(m=>withoutTag(m)===withoutTag(n))?.tag]));
+for(const group of old87Graph.outbounds.filter(n=>Array.isArray(n.outbounds))){
+  const newer=new87Graph.outbounds.find(n=>n.tag===group.tag);
+  assert.ok(newer,group.tag);
+  assert.deepEqual(newer.outbounds.slice().sort(),group.outbounds.map(t=>aliases.get(t)||t).sort(),group.tag);
+}
+assert.ok(!new87Leaves.some(n=>/^fb[_ -]*\d/i.test(n.tag)),'compound fallback must not leak into runtime tags');
+assert.equal(new87Leaves.filter(n=>n.tag.startsWith('Named Fallback')).length,3);
 const projected=preview(b87raw,env,b87q).catalog.filter(r=>r.providerProfileName==='Named Fallback');
 assert.equal(projected.length,3);
 assert.equal(new Set(projected.map(r=>r.logicalIdentity)).size,1);
@@ -226,7 +241,7 @@ const unresolved=preview(JSON.stringify(ambiguous),env,{}).catalog.find(r=>r.sou
 assert.ok(unresolved);
 assert.match(unresolved.connectionName,/^Резервный · /);
 assert.notEqual(unresolved.logicalIdentity,preview(JSON.stringify(ambiguous),env,{}).catalog.find(r=>r.sourceIdentifier==='Name One').logicalIdentity);
-console.log('B87_FALLBACK_CATALOG_OK: exact provider references, names, immutable identities and executable JSON, no ambiguous guesses');
+console.log('B101_FALLBACK_NAMES_OK: exact provider references, immutable identities and technical leaves, no ambiguous guesses');
 // B88: rules are extra source-pool admission, not a way to bypass
 // classification, a source veto or generator feature flags. With no
 // extra conditions the executable output is exactly the B87 graph.
