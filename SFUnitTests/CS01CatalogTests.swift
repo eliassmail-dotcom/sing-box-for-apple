@@ -42,6 +42,39 @@ final class CS01CatalogTests: XCTestCase {
         XCTAssertNil(error)
     }
 
+    func testB101AuditPreservesArchivedIdentityWithoutRawSecrets() throws {
+        let sourceID = UUID()
+        let logical = UUID()
+        let connection = UUID()
+        let now = Date(timeIntervalSince1970: 1234)
+        var record = CS01Record(logicalID: logical, sourceKey: "vless://test-secret", fingerprint: "technical-id",
+            providerIdentity: "provider-token", name: "secret-remark", firstSeenAt: now, lastSeenAt: now,
+            missingSince: now, lastSnapshot: nil)
+        record.connectionID = connection
+        record.manual.labels = ["secret-label"]
+        var store = CS01Store()
+        store.records = [record]
+        store.connections = [CS01Connection(id: connection, fingerprint: "technical-id", logicalID: logical,
+            canonicalName: "secret-remark", firstSeenAt: now, lastSeenAt: now)]
+        let object = store.auditObject(sourceID: sourceID)
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let content = String(decoding: data, as: UTF8.self)
+        for secret in ["test-secret", "provider-token", "secret-remark", "secret-label", "technical-id"] {
+            XCTAssertFalse(content.contains(secret))
+        }
+        XCTAssertTrue(content.contains(record.id.uuidString))
+        XCTAssertTrue(content.contains(connection.uuidString))
+        XCTAssertTrue(content.contains(logical.uuidString))
+        XCTAssertEqual(object["archivedCount"] as? Int, 1)
+        let records = try XCTUnwrap(object["records"] as? [[String: Any]])
+        let connections = try XCTUnwrap(object["connections"] as? [[String: Any]])
+        XCTAssertEqual(records.first?["fingerprint"] as? String, connections.first?["fingerprint"] as? String)
+        let zip = try CS01Store.auditZIP(data)
+        XCTAssertEqual(Array(zip.prefix(4)), [0x50, 0x4b, 0x03, 0x04])
+        XCTAssertEqual(Array(zip.suffix(22).prefix(4)), [0x50, 0x4b, 0x05, 0x06])
+        XCTAssertNotNil(zip.range(of: data))
+    }
+
     func testIdentityArchiveAndPersistence() async throws {
         let engine = LocalGeneratorEngine()
         let first = try await engine.execute(variables: env, subscription: source, query: query, preview: true)
