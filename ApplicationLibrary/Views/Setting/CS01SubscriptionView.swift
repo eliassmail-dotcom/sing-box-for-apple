@@ -1180,10 +1180,17 @@ struct CS01CatalogView: View {
         do {
             let settings = try CS01Settings.load()
             let ids = Set(([settings.active] + settings.otherSources).map(\.id)).union([session.sourceID])
+            let descriptors = [settings.active] + settings.otherSources
             let sources = try ids.sorted { $0.uuidString < $1.uuidString }.compactMap { id -> [String: Any]? in
-                if id == session.sourceID { return session.store.auditObject(sourceID: id) }
-                guard CS01Store.exists(id.uuidString) else { return nil }
-                return try CS01Store.load(id.uuidString).auditObject(sourceID: id)
+                let store: CS01Store
+                if id == session.sourceID { store = session.store }
+                else {
+                    guard CS01Store.exists(id.uuidString) else { return nil }
+                    store = try CS01Store.load(id.uuidString)
+                }
+                var item = store.auditObject(sourceID: id)
+                item["aggregateSources"] = (descriptors.first { $0.id == id }?.aggregateSources ?? []).map(\.uuidString)
+                return item
             }
             let data = try JSONSerialization.data(withJSONObject: ["schema": 1, "exportedAt": Date().timeIntervalSince1970,
                 "selectedSourceID": session.sourceID.uuidString, "sources": sources], options: [.sortedKeys])
@@ -1637,14 +1644,14 @@ struct CS01NodeView: View {
                         TextField("Новая метка", text: $newLabel)
                         Button {
                             let name = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !name.isEmpty, name.count <= 64, !labelNames.contains(name) else { return }
+                            guard !name.isEmpty, name.utf16.count <= 64, labelNames.count < 64, !labelNames.contains(name) else { return }
                             pendingLabels.insert(name)
                             manual.labels.append(name)
                             newLabel = ""
                         } label: { Image(systemName: "plus.circle") }
                             .buttonStyle(.borderless)
                             .disabled(newLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                                      newLabel.count > 64 || labelNames.contains(newLabel.trimmingCharacters(in: .whitespacesAndNewlines)))
+                                      newLabel.utf16.count > 64 || labelNames.count >= 64 || labelNames.contains(newLabel.trimmingCharacters(in: .whitespacesAndNewlines)))
                     }
                 }
                 if !occurrenceOnly {
@@ -1840,8 +1847,15 @@ private struct CS01LogicalView: View {
 @MainActor
 private struct CS01ArchiveView: View {
     @ObservedObject var session: CS01Session
+    @State private var byteCount: Int?
     var body: some View {
-        List(session.store.records.filter { $0.missingSince != nil }) { record in
+        List {
+            Section {
+                LabeledContentBackport("Архивных записей", value: String(session.store.records.filter { $0.missingSince != nil }.count))
+                LabeledContentBackport("Всего записей", value: String(session.store.records.count))
+                if let byteCount { LabeledContentBackport("Размер базы", value: ByteCountFormatter.string(fromByteCount: Int64(byteCount), countStyle: .file)) }
+            }
+            ForEach(session.store.records.filter { $0.missingSince != nil }) { record in
             NavigationLink {
                 List {
                     LabeledContentBackport("Node ID", value: record.id.uuidString)
@@ -1861,7 +1875,12 @@ private struct CS01ArchiveView: View {
                 if !record.manual.isEmpty { Text("Ручные настройки сохранены").font(.caption) }
             }.foregroundStyle(.secondary)
             }
+            }
         }.navigationTitle("Архив").navigationBarTitleDisplayMode(.inline)
+        .task(id: session.sourceID) {
+            if let url = try? LocalGeneratorEngine.privateStorageURL("cs01-\(session.sourceID.uuidString).json"),
+               let values = try? url.resourceValues(forKeys: [.fileSizeKey]) { byteCount = values.fileSize }
+        }
     }
 }
 
