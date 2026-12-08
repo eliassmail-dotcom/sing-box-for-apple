@@ -731,6 +731,117 @@ struct CS01Store: Codable {
     var templateBinding: CS2Template? = nil
     var templateConflicts: [String]? = nil
 
+    // Diagnostic export is an explicit allowlist, not a copy of the private
+    // store. Never include raw subscription bytes, credentials, URLs, policy
+    // values, technical JSON documents, or free-form diagnostic messages.
+    func auditObject(sourceID: UUID) -> [String: Any] {
+        func hash(_ value: String?) -> Any {
+            guard let value else { return NSNull() }
+            return Self.snapshotDigest(value)
+        }
+        func date(_ value: Date?) -> Any {
+            guard let value else { return NSNull() }
+            return value.timeIntervalSince1970
+        }
+        func opt(_ value: UUID?) -> Any {
+            guard let value else { return NSNull() }
+            return value.uuidString
+        }
+        func manual(_ value: CS01Override) -> [String: Any] {
+            var result: [String: Any] = ["labels": value.labels.map { Self.snapshotDigest($0) },
+                "excludedLabels": (value.excludedLabels ?? []).map { Self.snapshotDigest($0) }]
+            if let v = value.enabled { result["enabled"] = v }
+            if let v = value.white { result["white"] = v }
+            if let v = value.russia { result["russia"] = v }
+            if let v = value.gemini { result["gemini"] = v }
+            if let v = value.priority { result["priority"] = v }
+            return result
+        }
+        // Display strings and host names are hashed too: a provider can embed
+        // arbitrary secrets in remarks, domain labels or internal identifiers.
+        // Equal inputs produce equal digests throughout this export.
+        func row(_ value: CS01Row) -> [String: Any] {
+            ["rowKey": hash(value.id), "fingerprint": hash(value.fingerprint),
+             "providerIdentity": hash(value.providerIdentity), "logicalIdentity": hash(value.logicalIdentity),
+             "profileKey": hash(value.profileID), "occurrenceMatch": hash(value.occurrenceMatch),
+             "name": hash(value.name), "displayName": hash(value.displayName),
+             "connectionName": hash(value.connectionName), "logicalName": hash(value.logicalName),
+             "server": hash(value.server), "port": value.port, "sni": hash(value.sni),
+             "protocol": hash(value.protocolName), "transport": hash(value.transport),
+             "security": hash(value.security), "fallbackRole": hash(value.fallbackRole),
+             "visibleFallbackRole": hash(value.visibleFallbackRole), "logicalRelation": hash(value.logicalRelation),
+             "sourceIdentifier": hash(value.sourceIdentifier), "aggregateSourceID": hash(value.aggregateSourceID),
+             "allowed": value.allowed, "eligible": value.eligible, "supported": value.technicallySupported,
+             "included": value.included.map { $0 as Any } ?? NSNull(),
+             "sourceDocumentDigest": hash(value.sourceJSON), "normalizedDocumentDigest": hash(value.normalizedJSON),
+             "effectiveDocumentDigest": hash(value.effectiveJSON)]
+        }
+        let occurrenceRows: [[String: Any]] = records.map { item in
+            var result: [String: Any] = ["id": item.id.uuidString, "connectionID": opt(item.connectionID),
+                "providerProfileID": opt(item.providerProfileID), "logicalID": item.logicalID.uuidString,
+                "legacyLogicalID": opt(item.legacyLogicalID), "sourceKey": hash(item.sourceKey),
+                "fingerprint": hash(item.fingerprint), "providerIdentity": hash(item.providerIdentity),
+                "name": hash(item.name), "firstSeenAt": date(item.firstSeenAt), "lastSeenAt": date(item.lastSeenAt),
+                "missingSince": date(item.missingSince), "lastModifiedAt": date(item.lastModifiedAt),
+                "lastReappearedAt": date(item.lastReappearedAt), "manual": manual(item.manual)]
+            if let snapshot = item.lastSnapshot { result["lastSnapshot"] = row(snapshot) }
+            if let inherited = item.legacyInherited { result["legacyInherited"] = manual(inherited) }
+            return result
+        }
+        let connectionRows: [[String: Any]] = (connections ?? []).map { item in
+            ["id": item.id.uuidString, "logicalID": item.logicalID.uuidString,
+             "fingerprint": hash(item.fingerprint), "canonicalName": hash(item.canonicalName),
+             "firstSeenAt": date(item.firstSeenAt), "lastSeenAt": date(item.lastSeenAt),
+             "missingSince": date(item.missingSince), "lastModifiedAt": date(item.lastModifiedAt),
+             "lastReappearedAt": date(item.lastReappearedAt), "manual": manual(item.manual),
+             "previousFingerprints": (item.previousFingerprints ?? []).map { Self.snapshotDigest($0) }]
+        }
+        let profileRows: [[String: Any]] = (providerProfiles ?? []).map { item in
+            ["id": item.id.uuidString, "matchKey": hash(item.matchKey), "providerIdentity": hash(item.providerIdentity),
+             "kind": hash(item.kind), "title": hash(item.title), "memberSignature": hash(item.memberSignature),
+             "memberKeys": (item.memberKeys ?? []).map { Self.snapshotDigest($0) },
+             "firstSeenAt": date(item.firstSeenAt), "lastSeenAt": date(item.lastSeenAt), "missingSince": date(item.missingSince)]
+        }
+        let logicalRows: [[String: Any]] = (logicalNodes ?? []).map { item in
+            ["id": item.id.uuidString, "connectionIDs": item.connectionIDs.map(\.uuidString),
+             "firstSeenAt": date(item.firstSeenAt), "lastSeenAt": date(item.lastSeenAt), "missingSince": date(item.missingSince),
+             "manual": manual(groupManual(item.id))]
+        }
+        return ["sourceID": sourceID.uuidString, "name": hash(name), "snapshotDigest": hash(lastSnapshotDigest),
+                "lastSuccessfulUpdate": date(lastSuccessfulUpdate), "records": occurrenceRows,
+                "connections": connectionRows, "providerProfiles": profileRows, "logicalNodes": logicalRows,
+                "archivedCount": records.filter { $0.missingSince != nil }.count,
+                "identityDiagnosticCount": (identityDiagnostics ?? []).count,
+                "encodedStoreBytes": (try? JSONEncoder().encode(self).count) ?? 0]
+    }
+
+    // A single uncompressed ZIP member avoids introducing another dependency
+    // into the release. Use the same portable ZIP format on every iOS version.
+    static func auditZIP(_ payload: Data) throws -> Data {
+        guard payload.count <= Int(UInt32.max) - 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+        let name = Data("catalog-audit.json".utf8)
+        let size = UInt32(payload.count)
+        var crc: UInt32 = 0xffffffff
+        for byte in payload {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 { crc = (crc >> 1) ^ ((crc & 1) == 1 ? 0xedb88320 : 0) }
+        }
+        crc ^= 0xffffffff
+        var output = Data()
+        func u16(_ n: UInt16) { var v = n.littleEndian; Swift.withUnsafeBytes(of: &v) { output.append(contentsOf: $0) } }
+        func u32(_ n: UInt32) { var v = n.littleEndian; Swift.withUnsafeBytes(of: &v) { output.append(contentsOf: $0) } }
+        u32(0x04034b50); u16(20); u16(0); u16(0); u16(0); u16(33)
+        u32(crc); u32(size); u32(size); u16(UInt16(name.count)); u16(0)
+        output.append(name); output.append(payload)
+        let centralOffset = UInt32(output.count)
+        u32(0x02014b50); u16(20); u16(20); u16(0); u16(0); u16(0); u16(33)
+        u32(crc); u32(size); u32(size); u16(UInt16(name.count)); u16(0); u16(0)
+        u16(0); u16(0); u32(0); u32(0); output.append(name)
+        let centralSize = UInt32(output.count) - centralOffset
+        u32(0x06054b50); u16(0); u16(0); u16(1); u16(1); u32(centralSize); u32(centralOffset); u16(0)
+        return output
+    }
+
     static func snapshotDigest(_ raw: String) -> String {
         SHA256.hash(data:Data(raw.utf8)).map { String(format:"%02x",$0) }.joined()
     }
