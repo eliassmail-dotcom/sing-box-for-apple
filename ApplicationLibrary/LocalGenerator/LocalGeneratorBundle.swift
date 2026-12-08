@@ -3,6 +3,7 @@ import Foundation
 /// Immutable local profile compiler: yfvlconf ec65bc45c77d0a66273b5689faf5069d7703be9d (alpha.66).
 /// Server authentication, network fetches and Yandex storage are excluded.
 /// CS-01 adds a local catalog and policy boundary to the pinned compiler.
+/// B101 additionally recognizes compound provider fallback aliases such as fb_-2.
 /// DNS, routing, and existing graph construction remain derived from the pinned cloud compiler.
 public enum LocalGeneratorBundle {
     public static func javascript() throws -> String { source }
@@ -908,7 +909,7 @@ function sourceNodesFromJson(parsed, extended = false, dedup = false, pairRegist
     }
   }
   // Resolve fallback aliases only after the named standalone profiles.
-  const fallbackTag = /^(?:fb(?:[-_ ]?\d*)|fallback(?:[-_ ]?\d+)?)(?:\s+#\d+)?$/i;
+  const fallbackTag = /^(?:fb(?:[-_ ]*\d*)|fallback(?:[-_ ]*\d+)?)(?:\s+#\d+)?$/i;
   candidates.sort((a, b) => Number(fallbackTag.test(a.source.tag)) - Number(fallbackTag.test(b.source.tag)) ||
     Number(b.standalone) - Number(a.standalone));
   // In Xray composite profiles the outbound tag is an internal selector name
@@ -1325,7 +1326,7 @@ function csSourceSnapshot(raw,options){
   // Never infer a country from list order, server address alone or an alias.
   for(const r of records){
     const n=r.normalized||r.node||{}, label=r.catalogName||r.displayName||n.tag||r.sourceTag||'';
-    if(r.profileTechnical||!csFallbackAlias(label))continue;
+    if(r.profileTechnical||(!csFallbackAlias(label)&&!csFallbackAlias(r.sourceTag)))continue;
     if(r.logicalIdentity&&r.logicalName&&!csFallbackAlias(r.logicalName)){
       r.catalogName=r.logicalName;continue;
     }
