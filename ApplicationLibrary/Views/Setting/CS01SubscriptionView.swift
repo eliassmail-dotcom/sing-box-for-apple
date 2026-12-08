@@ -806,6 +806,9 @@ struct CS01CatalogView: View {
     }
     @State private var confirmReset = false
     @State private var confirmDelete = false
+    @State private var auditExporting = false
+    @State private var auditDocument = CS01AuditDocument()
+    @State private var auditError: String?
 
     private var buckets: [(key: UUID, rows: [CS01Row])] {
         // Filter connections before grouping so counters and visible rows
@@ -969,6 +972,12 @@ struct CS01CatalogView: View {
             }
         }
         .background { actionLinks }
+        .fileExporter(isPresented: $auditExporting, document: auditDocument, contentType: .zip, defaultFilename: "node-catalog-audit") { result in
+            if case .failure(let error) = result { auditError = error.localizedDescription }
+        }
+        .alert("Экспорт базы узлов", isPresented: Binding(get: { auditError != nil }, set: { if !$0 { auditError = nil } })) {
+            Button("OK") { auditError = nil }
+        } message: { Text(auditError ?? "") }
         .onAppear { if filter == "all" { filter = initialFilter }; if grouping == "logical" || grouping == "flat" { grouping = "source" } }
         .task(id: applicationRevision) { await refreshApplicationTargets() }
         .confirmationDialog("Восстановить встроенную политику?", isPresented: $confirmReset, titleVisibility: .visible) {
@@ -1154,6 +1163,9 @@ struct CS01CatalogView: View {
         Button { action = .archive } label: {
             Label("Архив узлов (\(session.store.records.filter { $0.missingSince != nil }.count))", systemImage: "archivebox")
         }
+        Button { exportNodeAudit() } label: {
+            Label("Экспорт базы узлов", systemImage: "square.and.arrow.up")
+        }.disabled(session.busy || !session.ready)
         if onDelete != nil {
             Divider()
             Button("Восстановить встроенную политику", role: .destructive) { confirmReset = true }
@@ -1162,6 +1174,22 @@ struct CS01CatalogView: View {
                 Label("Удалить подписку", systemImage: "trash")
             }.disabled(session.busy)
         }
+    }
+
+    private func exportNodeAudit() {
+        do {
+            let settings = try CS01Settings.load()
+            let ids = Set(([settings.active] + settings.otherSources).map(\.id)).union([session.sourceID])
+            let sources = try ids.sorted { $0.uuidString < $1.uuidString }.compactMap { id -> [String: Any]? in
+                if id == session.sourceID { return session.store.auditObject(sourceID: id) }
+                guard CS01Store.exists(id.uuidString) else { return nil }
+                return try CS01Store.load(id.uuidString).auditObject(sourceID: id)
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["schema": 1, "exportedAt": Date().timeIntervalSince1970,
+                "selectedSourceID": session.sourceID.uuidString, "sources": sources], options: [.sortedKeys])
+            auditDocument = CS01AuditDocument(data: try CS01Store.auditZIP(data))
+            auditExporting = true
+        } catch { auditError = error.localizedDescription }
     }
 
     // A Menu button activates a link in the existing NavigationView.
@@ -1552,6 +1580,11 @@ struct CS01NodeView: View {
     @State private var manual = CS01Override()
     @State private var loaded = false
     @State private var detailLayer = "source"
+    @State private var newLabel = ""
+    @State private var pendingLabels: Set<String> = []
+    private var labelNames: [String] {
+        Set(session.store.criteria.keys.filter { $0.hasPrefix("label:") }.map { String($0.dropFirst(6)) }).union(pendingLabels).sorted()
+    }
 
     private var row: CS01Row? { session.rows.first { $0.id == rowID } }
     private func passport(_ row: CS01Row) -> String {
@@ -1560,22 +1593,6 @@ struct CS01NodeView: View {
     var body: some View {
         List {
             if let row {
-                Section {
-                    Text(occurrenceOnly ? row.userFacingName : row.connectionName ?? row.userFacingName).font(.headline)
-                    if occurrenceOnly { LabeledContentBackport("Исходный профиль",value:row.providerProfileName ?? row.userFacingName) }
-                    LabeledContentBackport("Подключение", value: "\(row.security.uppercased()) · \(row.transport.uppercased())")
-                    LabeledContentBackport("Сервер", value: "\(row.server):\(row.port)")
-                    if let record = session.store.record(row) {
-                        LabeledContentBackport("В подписке с", value: record.firstSeenAt.formatted(date: .abbreviated, time: .omitted))
-                    }
-                    LabeledContentBackport("В подписке", value: "Да")
-                    LabeledContentBackport("Политика", value: occurrenceOnly ? (row.allowed ? "Разрешён" : CS01Row.describe(row.userReason ?? row.reason)) : session.connectionAvailability(row).title)
-                    LabeledContentBackport("Поддержка парсером", value: row.technicallySupported ? "Поддерживается" : "Не поддерживается")
-                    LabeledContentBackport("Текущий профиль", value: row.eligible ? "Пригоден" : CS01Row.describe(row.profileReason ?? row.reason))
-                    LabeledContentBackport("В итоговом JSON", value: row.included.map { $0 ? "Да" : "Нет" } ?? "Не рассчитано")
-                    LabeledContentBackport("Проверка ядром", value: row.included == true && session.coreValidated == true ? "Граф принят Libbox" : "Не подтверждена")
-                    if let date = session.graphDate { LabeledContentBackport("JSON сформирован", value: date.formatted()) }
-                }
                 Section("Доступность") {
                     Picker("Использовать узел", selection: mode(\.enabled)) { Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no") }
                         .pickerStyle(.segmented)
@@ -1604,11 +1621,31 @@ struct CS01NodeView: View {
                     Button("Сбросить ручные назначения") { manual = CS01Override() }
                 }
                 Section("Пользовательские метки") {
-                    ForEach(session.store.criteria.keys.filter { $0.hasPrefix("label:") }.sorted(), id: \.self) { key in
-                        let label = String(key.dropFirst(6))
-                        Picker(label, selection: labelMode(label)) { Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no") }.pickerStyle(.segmented)
+                    ForEach(labelNames, id: \.self) { label in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(label).font(.subheadline.weight(.medium))
+                            Picker(label, selection: labelMode(label)) {
+                                Text("Авто").tag("auto"); Text("Да").tag("yes"); Text("Нет").tag("no")
+                            }.pickerStyle(.segmented)
+                            if !pendingLabels.contains(label) {
+                                Text((row.labels ?? []).contains(label) ? "Сейчас назначена" : "Сейчас не назначена")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                     }
-                    if let labels = row.labels, !labels.isEmpty { Text(labels.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
+                    HStack {
+                        TextField("Новая метка", text: $newLabel)
+                        Button {
+                            let name = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !name.isEmpty, name.count <= 64, !labelNames.contains(name) else { return }
+                            pendingLabels.insert(name)
+                            manual.labels.append(name)
+                            newLabel = ""
+                        } label: { Image(systemName: "plus.circle") }
+                            .buttonStyle(.borderless)
+                            .disabled(newLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                      newLabel.count > 64 || labelNames.contains(newLabel.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    }
                 }
                 if !occurrenceOnly {
                     Section("Вхождения в профилях") {
@@ -1634,6 +1671,22 @@ struct CS01NodeView: View {
                         Text("Сохранено наследование прежней группы.").font(.caption).foregroundStyle(.secondary)
                         Toggle("Сбросить прежнее наследование",isOn:$clearLegacy)
                     }
+                }
+                Section {
+                    Text(occurrenceOnly ? row.userFacingName : row.connectionName ?? row.userFacingName).font(.headline)
+                    if occurrenceOnly { LabeledContentBackport("Исходный профиль",value:row.providerProfileName ?? row.userFacingName) }
+                    LabeledContentBackport("Подключение", value: "\(row.security.uppercased()) · \(row.transport.uppercased())")
+                    LabeledContentBackport("Сервер", value: "\(row.server):\(row.port)")
+                    if let record = session.store.record(row) {
+                        LabeledContentBackport("В подписке с", value: record.firstSeenAt.formatted(date: .abbreviated, time: .omitted))
+                    }
+                    LabeledContentBackport("В подписке", value: "Да")
+                    LabeledContentBackport("Политика", value: occurrenceOnly ? (row.allowed ? "Разрешён" : CS01Row.describe(row.userReason ?? row.reason)) : session.connectionAvailability(row).title)
+                    LabeledContentBackport("Поддержка парсером", value: row.technicallySupported ? "Поддерживается" : "Не поддерживается")
+                    LabeledContentBackport("Текущий профиль", value: row.eligible ? "Пригоден" : CS01Row.describe(row.profileReason ?? row.reason))
+                    LabeledContentBackport("В итоговом JSON", value: row.included.map { $0 ? "Да" : "Нет" } ?? "Не рассчитано")
+                    LabeledContentBackport("Проверка ядром", value: row.included == true && session.coreValidated == true ? "Граф принят Libbox" : "Не подтверждена")
+                    if let date = session.graphDate { LabeledContentBackport("JSON сформирован", value: date.formatted()) }
                 }
                 Section("Технический паспорт") {
                     LabeledContentBackport("Протокол", value: row.protocolName.uppercased())
@@ -1677,11 +1730,12 @@ struct CS01NodeView: View {
                 Button("Сохранить") {
                     guard let row else { return }
                     var copy = session.store
+                    for label in pendingLabels where copy.criteria["label:" + label] == nil { copy.criteria["label:" + label] = [] }
                     if occurrenceOnly {
                         copy.setManual(manual,for:row)
                         if clearLegacy { copy.clearLegacyInheritance(for:row) }
                     } else { copy.setConnectionManual(manual,for:row) }
-                    Task { if await session.apply(copy) { onChange() } }
+                    Task { if await session.apply(copy) { pendingLabels.removeAll(); onChange() } }
                 }
                 .font(.body.weight(.semibold))
                 .disabled(session.busy || !loaded || row == nil)
@@ -2751,6 +2805,17 @@ private struct CS2RuleSetEditor: View {
             }
         }
     }
+}
+
+private struct CS01AuditDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.zip] }
+    var data = Data()
+    init(data: Data = Data()) { self.data = data }
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        self.data = data
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
 
 private struct CS2TemplateDocument: FileDocument {
