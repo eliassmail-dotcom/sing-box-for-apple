@@ -739,6 +739,10 @@ struct CS01Store: Codable {
             guard let value else { return NSNull() }
             return Self.snapshotDigest(value)
         }
+        func kind(_ value: String?, _ allowed: Set<String>) -> Any {
+            guard let value else { return NSNull() }
+            return allowed.contains(value) ? value : Self.snapshotDigest(value)
+        }
         func date(_ value: Date?) -> Any {
             guard let value else { return NSNull() }
             return value.timeIntervalSince1970
@@ -767,9 +771,15 @@ struct CS01Store: Codable {
              "name": hash(value.name), "displayName": hash(value.displayName),
              "connectionName": hash(value.connectionName), "logicalName": hash(value.logicalName),
              "server": hash(value.server), "port": value.port, "sni": hash(value.sni),
-             "protocol": hash(value.protocolName), "transport": hash(value.transport),
-             "security": hash(value.security), "fallbackRole": hash(value.fallbackRole),
-             "visibleFallbackRole": hash(value.visibleFallbackRole), "logicalRelation": hash(value.logicalRelation),
+             "protocol": kind(value.protocolName, ["vless","trojan","vmess","shadowsocks","hysteria2","tuic","unknown"]),
+             "transport": kind(value.transport, ["tcp","xhttp","ws","grpc","http","quic","httpupgrade","raw"]),
+             "security": kind(value.security, ["tls","reality","none"]),
+             "fallbackRole": kind(value.fallbackRole, ["","primary","backup"]),
+             "visibleFallbackRole": kind(value.visibleFallbackRole, ["","primary","backup"]),
+             "logicalRelation": kind(value.logicalRelation, ["provider","inferred","none"]),
+             "profileTechnical": value.profileTechnical.map { $0 as Any } ?? NSNull(),
+             "profilePosition": value.profilePosition.map { $0 as Any } ?? NSNull(),
+             "providerProfileName": hash(value.providerProfileName),
              "sourceIdentifier": hash(value.sourceIdentifier), "aggregateSourceID": hash(value.aggregateSourceID),
              "allowed": value.allowed, "eligible": value.eligible, "supported": value.technicallySupported,
              "included": value.included.map { $0 as Any } ?? NSNull(),
@@ -798,7 +808,7 @@ struct CS01Store: Codable {
         }
         let profileRows: [[String: Any]] = (providerProfiles ?? []).map { item in
             ["id": item.id.uuidString, "matchKey": hash(item.matchKey), "providerIdentity": hash(item.providerIdentity),
-             "kind": hash(item.kind), "title": hash(item.title), "memberSignature": hash(item.memberSignature),
+             "kind": kind(item.kind, ["ordinary","fallback","automatic","information","separator","technical"]), "title": hash(item.title), "titleTemplate": hash(item.titleTemplate), "memberSignature": hash(item.memberSignature),
              "memberKeys": (item.memberKeys ?? []).map { Self.snapshotDigest($0) },
              "firstSeenAt": date(item.firstSeenAt), "lastSeenAt": date(item.lastSeenAt), "missingSince": date(item.missingSince)]
         }
@@ -812,6 +822,8 @@ struct CS01Store: Codable {
                 "connections": connectionRows, "providerProfiles": profileRows, "logicalNodes": logicalRows,
                 "archivedCount": records.filter { $0.missingSince != nil }.count,
                 "identityDiagnosticCount": (identityDiagnostics ?? []).count,
+                "identityDiagnosticDigests": (identityDiagnostics ?? []).map { Self.snapshotDigest($0) },
+                "logicalIndex": Dictionary(uniqueKeysWithValues: (logicalIndex ?? [:]).map { (Self.snapshotDigest($0.key), $0.value.uuidString) }),
                 "encodedStoreBytes": (try? JSONEncoder().encode(self).count) ?? 0]
     }
 
