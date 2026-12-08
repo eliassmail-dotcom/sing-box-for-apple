@@ -107,6 +107,34 @@ final class CS01CatalogTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(store.record(row)?.lastSnapshot?.sourceJSON).isEmpty)
     }
 
+    func testB103ArchiveLoadPreservesDocumentsUntilExplicitRetention() async throws {
+        let engine = LocalGeneratorEngine()
+        let result = try await engine.execute(variables:env,subscription:source,query:query,preview:true,captureDocuments:true)
+        let rows = try XCTUnwrap(result.catalog)
+        var store = CS01Store()
+        let old = Date(timeIntervalSince1970:100)
+        _ = store.reconcile(rows,documents:result.privateDocuments,at:old)
+        let row = rows[0]
+        store.setManual(.init(enabled:false),for:row)
+        let original = try XCTUnwrap(store.record(row))
+        _ = store.reconcile(Array(rows.dropFirst()),at:old.addingTimeInterval(10))
+        let key = UUID().uuidString
+        let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
+        defer { try? FileManager.default.removeItem(at:url) }
+        try store.save(key)
+        let before = try Data(contentsOf:url)
+        var restored = try CS01Store.load(key)
+        XCTAssertEqual(restored.records,store.records)
+        XCTAssertEqual(try Data(contentsOf:url),before)
+        XCTAssertTrue(restored.compactArchivedDetails(at:Date()))
+        let archived = try XCTUnwrap(restored.records.first { $0.id == original.id })
+        XCTAssertNotNil(archived.archivedDetailsCompactedAt)
+        XCTAssertEqual(archived.manual.enabled,false)
+        XCTAssertEqual(archived.firstSeenAt,old)
+        try restored.save(key)
+        XCTAssertEqual(try CS01Store.load(key).records,restored.records)
+    }
+
     func testB103NoveltyUsesLogicalAndConnectionAgeNotOccurrenceAge() async throws {
         let engine = LocalGeneratorEngine()
         let result = try await engine.execute(variables:env,subscription:source,query:query,preview:true)

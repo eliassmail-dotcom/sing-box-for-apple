@@ -880,13 +880,12 @@ struct CS01Store: Codable {
         let url = try LocalGeneratorEngine.privateStorageURL("cs01-\(key).json")
         guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
         var store = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-        var changed = false
+        // Reading or migrating a source must preserve its archived documents.
+        // Retention is applied only to an accepted fresh refresh transaction.
         if store.exclusionRulesVersion == nil {
             store.migrateExclusionRules()
-            changed = true
+            try store.save(key)
         }
-        if store.compactArchivedDetails(at: Date()) { changed = true }
-        if changed { try store.save(key) }
         return store
     }
     @MainActor static func exists(_ key: String) -> Bool {
@@ -1243,7 +1242,6 @@ struct CS01Store: Codable {
             }
         }
         lastSuccessfulUpdate = max(lastSuccessfulUpdate ?? .distantPast, date)
-        compactArchivedDetails(at: date)
         return result
     }
 

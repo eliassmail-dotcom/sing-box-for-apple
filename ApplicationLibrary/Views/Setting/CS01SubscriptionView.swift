@@ -89,6 +89,9 @@ final class CS01Session: ObservableObject {
             let result = candidate.policy.isEmpty ? base : try await engine.execute(variables: variables, subscription: source, query: query, policy: candidate.policy, preview: true)
             guard !Task.isCancelled, let processed = result.catalog else { return }
             candidate.updatePassports(processed)
+            // Do not change retention on a read, stale fallback or failed
+            // generation. Commit maintenance with the accepted fresh snapshot.
+            if refresh && !stale { candidate.compactArchivedDetails(at: Date()) }
             try candidate.save(key)
             store = candidate; raw = source; profiles = result.profiles ?? base.profiles ?? []; ready = true; generationError = nil
             restoreGraph(processed)
