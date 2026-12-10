@@ -42,6 +42,12 @@ public struct GroupItemView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
+                    if let penalties = item.penalties, penalties > 0 {
+                        Label("\(penalties)", systemImage: "exclamationmark.triangle")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("Штрафы: \(penalties)")
+                    }
                     if item.urlTestDelay > 0 {
                         Text(item.delayString)
                             .font(.caption.monospacedDigit().weight(.semibold))

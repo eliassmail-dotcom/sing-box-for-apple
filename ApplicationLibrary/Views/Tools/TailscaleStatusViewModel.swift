@@ -126,6 +126,16 @@ public final class TailscaleStatusViewModel: BaseViewModel {
         }
     }
 
+    public func login(endpointTag: String) async {
+        do {
+            try await Task.detached {
+                try CommandTarget.standaloneClient().tailscaleLogin(endpointTag, authKey: "")
+            }.value
+        } catch {
+            alert = AlertState(action: "Tailscale login", error: error)
+        }
+    }
+
     public func logout(endpointTag: String) async {
         do {
             try await Task.detached {

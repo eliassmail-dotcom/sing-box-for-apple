@@ -9,6 +9,13 @@ public struct OutboundGroup: Codable, Hashable {
     public let selectable: Bool
     public var isExpand: Bool
     public var items: [OutboundGroupItem]
+    // Optional for decoding snapshots produced by older versions.
+    public var itemsTotal: Int32?
+    public var checkRunning: Bool?
+    public var checkUrgent: Bool?
+    public var lastCheckTime: Int64?
+    public var lastSwitchReason: String?
+    public var intervalSeconds: Int64?
 
     public init(tag: String, type: String, selected: String, selectable: Bool, isExpand: Bool, items: [OutboundGroupItem]) {
         self.tag = tag
@@ -34,6 +41,12 @@ public struct OutboundGroup: Codable, Hashable {
             isExpand: goGroup.isExpand,
             items: goItems
         )
+        itemsTotal = goGroup.itemsTotal
+        checkRunning = goGroup.checkRunning
+        checkUrgent = goGroup.checkUrgent
+        lastCheckTime = goGroup.lastCheckTime
+        lastSwitchReason = goGroup.lastSwitchReason
+        intervalSeconds = goGroup.intervalSeconds
     }
 }
 
@@ -43,6 +56,7 @@ public struct OutboundGroupItem: Codable, Hashable {
     public let displayType: String
     public let urlTestTime: Date
     public let urlTestDelay: UInt16
+    public var penalties: Int32?
 
     public init(tag: String, type: String, urlTestTime: Date, urlTestDelay: UInt16) {
         self.tag = tag
@@ -57,8 +71,9 @@ public struct OutboundGroupItem: Codable, Hashable {
             tag: item.tag,
             type: item.type,
             urlTestTime: Date(timeIntervalSince1970: Double(item.urlTestTime)),
-            urlTestDelay: UInt16(item.urlTestDelay)
+            urlTestDelay: UInt16(clamping: item.urlTestDelay)
         )
+        penalties = item.penalties
     }
 
     public var delayString: String {

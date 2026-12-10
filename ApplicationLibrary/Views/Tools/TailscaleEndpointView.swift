@@ -6,6 +6,7 @@ public struct TailscaleEndpointView: View {
     @ObservedObject var viewModel: TailscaleStatusViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var showAuthURLQRCode = false
+    @State private var isLoggingIn = false
     #if !os(tvOS)
         @State private var sshPromptPeer: TailscalePeerData?
         @State private var sshPresentedSession: TailscaleSSHPresentedSession?
@@ -90,6 +91,18 @@ public struct TailscaleEndpointView: View {
                             }
                         }
                     #endif
+                    if endpoint.backendState == "NeedsLogin", endpoint.authURL.isEmpty {
+                        FormButton {
+                            isLoggingIn = true
+                            Task {
+                                await viewModel.login(endpointTag: endpointTag)
+                                isLoggingIn = false
+                            }
+                        } label: {
+                            Label("Войти в Tailscale", systemImage: "person.badge.key")
+                        }
+                        .disabled(isLoggingIn)
+                    }
                     if !endpoint.authURL.isEmpty {
                         if let url = URL(string: endpoint.authURL) {
                             #if !os(tvOS)

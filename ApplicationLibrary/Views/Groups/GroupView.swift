@@ -28,7 +28,7 @@ public struct GroupHeaderView: View {
     }
 
     private var isTesting: Bool {
-        listViewModel.testingGroups.contains(group.tag)
+        listViewModel.testingGroups.contains(group.tag) || group.checkRunning == true
     }
 
     public var body: some View {
@@ -39,7 +39,7 @@ public struct GroupHeaderView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 8)
-            Text(verbatim: "\(group.items.count)")
+            Text(verbatim: "\(max(group.items.count, Int(group.itemsTotal ?? 0)))")
                 .font(.caption.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.secondary)
                 .padding(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
@@ -107,6 +107,23 @@ public struct GroupContentView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if group.type == "urltest", group.isExpand {
+                HStack(spacing: 8) {
+                    if group.checkUrgent == true {
+                        Label("Срочная проверка", systemImage: "bolt.circle")
+                    } else if group.checkRunning == true {
+                        Label("Проверка узлов", systemImage: "clock")
+                    } else if let last = group.lastCheckTime, last > 0 {
+                        Text(Date(timeIntervalSince1970: Double(last)), style: .relative)
+                    }
+                    if let reason = group.lastSwitchReason, !reason.isEmpty {
+                        Text(switchReason(reason))
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 8)
+            }
             if group.isExpand {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: GroupsLayout.itemMinWidth), spacing: 10)], spacing: 10) {
                     ForEach(group.items, id: \.tag) { item in
@@ -131,6 +148,17 @@ public struct GroupContentView: View {
         .padding(EdgeInsets(top: 2, leading: 16, bottom: 14, trailing: 16))
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardSegment(top: false, bottom: true)
+    }
+
+    private func switchReason(_ value: String) -> String {
+        switch value {
+        case "urgent-probe": return "Срочное переключение"
+        case "health-check": return "По результатам проверки"
+        case "dial-failover": return "Резервное соединение"
+        case "manual-cycle": return "Ручное переключение"
+        case "selection": return "Смена узла"
+        default: return value
+        }
     }
 
     private var dotGrid: some View {
