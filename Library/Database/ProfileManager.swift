@@ -62,6 +62,20 @@ public enum ProfileManager {
         }
     }
 
+    // Only the acceptance timestamp changes; never overwrite newer metadata.
+    static nonisolated func markRemoteUpdated(_ id: Int64, path: String, url: String?, at date: Date) async throws {
+        try await Database.sharedWriter.write { db in
+            guard let profile = try Profile.fetchOne(db, id: id),
+                  profile.type == .remote, profile.path == path, profile.remoteURL == url else {
+                throw NSError(domain: "Profile.RemoteUpdate", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "Профиль изменился до сохранения обновления."
+                ])
+            }
+            profile.lastUpdated = date
+            try profile.updateChanges(db)
+        }
+    }
+
     public nonisolated static func list() async throws -> [Profile] {
         try await Database.sharedWriter.read { db in
             try Profile.all().order(Column("order").asc).fetchAll(db)

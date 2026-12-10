@@ -20,6 +20,29 @@ final class LXProfileOverridesTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
     }
 
+    func testB106RefreshGateIsPerProfileAndReleases() async {
+        let gate = RemoteProfileRefreshGate()
+        let first = await gate.begin(42)
+        let duplicate = await gate.begin(42)
+        let other = await gate.begin(43)
+        XCTAssertTrue(first)
+        XCTAssertFalse(duplicate)
+        XCTAssertTrue(other)
+        await gate.end(42)
+        let retry = await gate.begin(42)
+        XCTAssertTrue(retry)
+        await gate.end(42)
+        await gate.end(43)
+    }
+
+    func testB106NoOpPreservesDetoursOrderedRulesAndUnknownFields() throws {
+        let source = """
+        {"outbounds":[{"type":"direct","tag":"A","detour":"B","extension":{"zero":0,"off":false,"nil":null}},{"type":"direct","tag":"B"}],"route":{"rules":[{"domain_suffix":["b.example","a.example"],"outbound":"A"},{"outbound":"B"}],"final":"B"}}
+        """
+        XCTAssertEqual(try LXProfileOverrides.apply(source, profileID: 42, storedJSON: ""), source)
+        XCTAssertEqual(try LXStudioConfiguration.apply(source, edits: []), source)
+    }
+
     func testNoOverridesAreByteIdenticalAndProfileScoped() throws {
         XCTAssertEqual(try LXProfileOverrides.apply(config, profileID: 42, storedJSON: ""), config)
         var store = LXOverridesStore()

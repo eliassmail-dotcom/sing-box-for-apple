@@ -2,48 +2,97 @@ import Foundation
 import GRDB
 import Libbox
 
+// Serialize manual, dashboard and scheduled refreshes of the same profile.
+actor RemoteProfileRefreshGate {
+    static let shared = RemoteProfileRefreshGate()
+    private var active = Set<Int64>()
+    func begin(_ id: Int64) -> Bool { active.insert(id).inserted }
+    func end(_ id: Int64) { active.remove(id) }
+}
+
 public extension Profile {
     nonisolated func updateRemoteProfile() async throws {
-        guard type == .remote else { return }
-        let remoteContent = try await HTTPClient.getStringAsync(remoteURL)
+        guard type == .remote, let profileID = id else { return }
+        guard await RemoteProfileRefreshGate.shared.begin(profileID) else {
+            throw Self.remoteUpdateConflict()
+        }
+        do {
+            try await updateRemoteProfileTransaction(profileID)
+            await RemoteProfileRefreshGate.shared.end(profileID)
+        } catch {
+            await RemoteProfileRefreshGate.shared.end(profileID)
+            throw error
+        }
+    }
+
+    private nonisolated static func remoteUpdateConflict() -> NSError {
+        NSError(domain: "Profile.RemoteUpdate", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: "Профиль или его настройки изменились. Повторите обновление."
+        ])
+    }
+
+    private nonisolated func updateRemoteProfileTransaction(_ profileID: Int64) async throws {
+        guard let current = try await ProfileManager.get(profileID),
+              current.type == .remote, current.path == path, current.remoteURL == remoteURL else {
+            throw Self.remoteUpdateConflict()
+        }
+        let sourcePath = current.path
+        let sourceURL = current.remoteURL
+        let previousContent = try await current.readAsync()
+        let overrides = await SharedPreferences.lxOverridesJSON.get()
+        let remoteContent = try await HTTPClient.getStringAsync(sourceURL)
         try await BlockingIO.run {
             var error: NSError?
             LibboxCheckConfig(try LXProfileOverrides.normalizeWireGuardIdleForLX36(remoteContent), &error)
             if let error { throw error }
-        }
-        // Do not accept a new source which invalidates profile-specific edits.
-        // This also covers inactive remote profiles, not just the active tunnel.
-        if let profileID = id {
-            let overrides = await SharedPreferences.lxOverridesJSON.get()
             let effective = try LXProfileOverrides.apply(remoteContent, profileID: profileID, storedJSON: overrides)
-            try await BlockingIO.run {
-                var error: NSError?
-                LibboxCheckConfig(effective, &error)
-                if let error { throw error }
-            }
+            LibboxCheckConfig(effective, &error)
+            if let error { throw error }
         }
-        // Save the source too: a syntactically valid profile may fail to start.
-        let previousContent = try await readAsync()
-        if previousContent != remoteContent {
-            try await writeAsync(remoteContent)
-            do {
-                try await onProfileUpdated()
-            } catch {
-                let applyError = error
+        try Task.checkCancellation()
+        guard let accepted = try await ProfileManager.get(profileID),
+              accepted.type == .remote, accepted.path == sourcePath, accepted.remoteURL == sourceURL,
+              try await accepted.readAsync() == previousContent,
+              await SharedPreferences.lxOverridesJSON.get() == overrides else {
+            throw Self.remoteUpdateConflict()
+        }
+        var written = false
+        do {
+            if previousContent != remoteContent {
+                try await accepted.writeAsync(remoteContent)
+                written = true
+                try await accepted.onProfileUpdated()
+            }
+            try Task.checkCancellation()
+            guard try await accepted.readAsync() == remoteContent,
+                  await SharedPreferences.lxOverridesJSON.get() == overrides else {
+                throw Self.remoteUpdateConflict()
+            }
+            let timestamp = Date()
+            try await ProfileManager.markRemoteUpdated(profileID, path: sourcePath, url: sourceURL, at: timestamp)
+            await MainActor.run { lastUpdated = timestamp }
+        } catch {
+            let applyError = error
+            if written {
                 do {
-                    try await writeAsync(previousContent)
-                    try await onProfileUpdated()
+                    // A concurrent editor owns a different revision. Never overwrite it.
+                    guard let latest = try await ProfileManager.get(profileID),
+                          latest.type == .remote, latest.path == sourcePath,
+                          latest.remoteURL == sourceURL,
+                          try await latest.readAsync() == remoteContent else {
+                        throw Self.remoteUpdateConflict()
+                    }
+                    try await latest.writeAsync(previousContent)
+                    try await latest.onProfileUpdated()
                 } catch {
                     throw NSError(domain: "Profile.RemoteUpdate", code: 2, userInfo: [
-                        NSLocalizedDescriptionKey: "Обновление профиля не применено: \(applyError.localizedDescription). Не удалось полностью восстановить прежний профиль: \(error.localizedDescription).",
+                        NSLocalizedDescriptionKey: "Не удалось полностью восстановить прежний профиль.",
                         NSUnderlyingErrorKey: applyError
                     ])
                 }
-                throw applyError
             }
+            throw applyError
         }
-        await MainActor.run { lastUpdated = Date() }
-        try await ProfileManager.update(self)
     }
 
     nonisolated func onProfileUpdated() async throws {

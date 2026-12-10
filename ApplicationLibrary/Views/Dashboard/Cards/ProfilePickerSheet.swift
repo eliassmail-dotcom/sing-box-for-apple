@@ -21,6 +21,10 @@ struct ProfilePickerSheet: View {
     #endif
     @State private var profileToEdit: Profile?
     @State private var alert: AlertState?
+    #if os(iOS)
+        @State private var batchUpdating = false
+        @State private var batchSummary: String?
+    #endif
     #if os(tvOS)
         @FocusState private var focusedProfileID: Int64?
         @State private var movingProfileID: Int64?
@@ -85,6 +89,7 @@ struct ProfilePickerSheet: View {
         @available(iOS 26, *)
         private var iOSNormalList: some View {
             List {
+                batchRefreshRow
                 ForEach(profileList, id: \.id) { profile in
                     ProfilePickerRow(
                         profile: profile,
@@ -340,6 +345,7 @@ struct ProfilePickerSheet: View {
 
         private var legacyNormalList: some View {
             List {
+                batchRefreshRow
                 ForEach(profileList, id: \.id) { profile in
                     LegacyProfilePickerRow(
                         profile: profile,
@@ -409,9 +415,69 @@ struct ProfilePickerSheet: View {
         }
     #endif
 
+    #if os(iOS)
+        private var batchRefreshTargets: [ProfilePreview] {
+            profileList.filter { item in
+                if item.type == .remote { return true }
+                guard LocalGeneratorView.isGeneratorOwnedProfile(item.origin),
+                      let recipe = try? LocalGeneratorView.RefreshRecipe.load(for: item.origin),
+                      let settings = try? CS01Settings.load() else { return false }
+                return (try? recipe.source(in: settings)) != nil
+            }
+        }
+
+        @ViewBuilder private var batchRefreshRow: some View {
+            if !batchRefreshTargets.isEmpty {
+                Button {
+                    Task { await updateAllProfiles() }
+                } label: {
+                    HStack {
+                        Label("Обновить все подписки", systemImage: "arrow.triangle.2.circlepath")
+                        Spacer()
+                        if batchUpdating { ProgressView() }
+                        else { Text(batchRefreshTargets.count.formatted()).foregroundStyle(.secondary) }
+                    }
+                }
+                .disabled(batchUpdating)
+                if let batchSummary { Text(batchSummary).font(.footnote).foregroundStyle(.secondary) }
+            }
+        }
+
+        private func updateAllProfiles() async {
+            guard !batchUpdating else { return }
+            batchUpdating = true
+            defer { batchUpdating = false }
+            let targets = batchRefreshTargets
+            var successes = 0
+            var failures = 0
+            for profile in targets {
+                if Task.isCancelled { break }
+                do {
+                    try await refreshOne(profile)
+                    successes += 1
+                } catch { failures += 1 }
+            }
+            batchSummary = "Обновлено: \(successes) из \(targets.count). Ошибок: \(failures)."
+            environments.profileUpdate.send()
+        }
+    #endif
+
+    private func refreshOne(_ profile: ProfilePreview) async throws {
+        #if os(iOS)
+            if LocalGeneratorView.isGeneratorOwnedProfile(profile.origin) {
+                try await LocalGeneratorView.refreshGeneratedProfile(profile.origin)
+                return
+            }
+        #endif
+        try await profile.origin.updateRemoteProfile()
+    }
+
     private func updateProfile(_ profile: ProfilePreview) async {
+        #if os(iOS)
+            guard !batchUpdating else { return }
+        #endif
         do {
-            try await profile.origin.updateRemoteProfile()
+            try await refreshOne(profile)
             environments.profileUpdate.send()
         } catch {
             alert = AlertState(action: "update remote profile", error: error)

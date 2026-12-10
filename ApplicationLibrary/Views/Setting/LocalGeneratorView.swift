@@ -519,6 +519,7 @@ public struct LocalGeneratorView: View {
         dashboardRefreshInProgress = true
         defer { dashboardRefreshInProgress = false }
         let settings = try CS01Settings.load()
+        let selectedAtStart = await SharedPreferences.selectedProfileID.get()
         let previousJSON = try await profile.readAsync()
         let oldUpdated = profile.lastUpdated
         let engine = LocalGeneratorEngine()
@@ -593,7 +594,7 @@ public struct LocalGeneratorView: View {
               (source.aggregateSources == nil || ([settings.active] + settings.otherSources).filter { source.aggregateSources?.contains($0.id) == true } == ([latest.active] + latest.otherSources).filter { source.aggregateSources?.contains($0.id) == true }),
               try backupURLs.map({ try savedBytes($0) }) == backups,
               currentJSON == previousJSON,
-              await SharedPreferences.selectedProfileID.get() == profile.mustID else {
+              await SharedPreferences.selectedProfileID.get() == selectedAtStart else {
             throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник, профиль или выбор VPN изменились. Повторите обновление.")
         }
         var jsonWritten = false

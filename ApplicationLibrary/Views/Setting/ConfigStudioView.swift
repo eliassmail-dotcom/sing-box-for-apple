@@ -532,7 +532,7 @@ private struct StudioFieldEditor: View {
                 Section("Добавить") {
                     Picker("Узел или группа", selection: $addition) {
                         Text("Выберите").tag("")
-                        ForEach(field.choices.filter { !value.contains($0) }, id: \.self) { Text($0).tag($0) }
+                        ForEach(field.choices.filter { !value.contains($0) }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { Text($0).tag($0) }
                     }
                     Button("Добавить") {
                         if !addition.isEmpty && !value.contains(addition) {
@@ -544,7 +544,7 @@ private struct StudioFieldEditor: View {
                 Section {
                     Picker("Назначение", selection: selection) {
                         if field.allowsEmpty { Text(field.emptyLabel).tag("") }
-                        ForEach(field.choices, id: \.self) { Text($0).tag($0) }
+                        ForEach(field.choices.sorted { $0.localizedStandardCompare($1) == .orderedAscending }, id: \.self) { Text($0).tag($0) }
                     }
                 }
             }
@@ -766,11 +766,11 @@ struct StudioTechnicalConfigView: View {
     }
 
     private func studioRow(icon: String, title: String, subtitle: String, count: Int?) -> some View {
-        HStack(spacing: 13) {
+        HStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 19))
                 .foregroundStyle(.tint)
-                .frame(width: 38, height: 38)
+                .frame(width: 34, height: 34)
                 .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 11))
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.subheadline.weight(.semibold))
@@ -787,7 +787,8 @@ struct StudioTechnicalConfigView: View {
             }
             Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
         }
-        .padding(14)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
         .contentShape(Rectangle())
