@@ -450,12 +450,42 @@ struct ProfilePickerSheet: View {
             let targets = batchRefreshTargets
             var successes = 0
             var failures = 0
-            for profile in targets {
+            // Fetch at most three independent remote snapshots at a time.
+            // Applying profiles stays serial: the active VPN and local
+            // generator must not perform concurrent reload transactions.
+            for start in stride(from: 0, to: targets.count, by: 3) {
                 if Task.isCancelled { break }
-                do {
-                    try await refreshOne(profile)
-                    successes += 1
-                } catch { failures += 1 }
+                let batch = targets[start ..< min(start + 3, targets.count)]
+                let remoteIDs = batch.filter {
+                    $0.type == .remote && !LocalGeneratorView.isGeneratorOwnedProfile($0.origin)
+                }.map(\.id)
+                let downloads = await withTaskGroup(of: (Int64, RemoteProfileDownload?).self) { group in
+                    for id in remoteIDs {
+                        group.addTask {
+                            (id, try? await Profile.downloadRemoteProfile(id))
+                        }
+                    }
+                    var result: [Int64: RemoteProfileDownload] = [:]
+                    for await (id, download) in group {
+                        if let download { result[id] = download }
+                    }
+                    return result
+                }
+                for profile in batch {
+                    if Task.isCancelled { break }
+                    do {
+                        if remoteIDs.contains(profile.id) {
+                            guard let download = downloads[profile.id] else {
+                                failures += 1
+                                continue
+                            }
+                            try await profile.origin.updateRemoteProfile(download: download)
+                        } else {
+                            try await refreshOne(profile)
+                        }
+                        successes += 1
+                    } catch { failures += 1 }
+                }
             }
             batchSummary = "Обновлено: \(successes) из \(targets.count). Ошибок: \(failures)."
             environments.profileUpdate.send()
