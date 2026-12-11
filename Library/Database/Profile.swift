@@ -50,8 +50,9 @@ public class Profile: Record, Identifiable, ObservableObject {
         remoteURL = row[Columns.remoteURL] ?? ""
         autoUpdate = row[Columns.autoUpdate] ?? false
         autoUpdateInterval = row[Columns.autoUpdateInterval] ?? 0
-        persistedLastUpdated = row[Columns.lastUpdated]
-        lastUpdated = persistedLastUpdated ?? Date()
+        let storedTimestamp: Date? = row[Columns.lastUpdated]
+        persistedLastUpdated = storedTimestamp
+        lastUpdated = storedTimestamp ?? Date()
         try super.init(row: row)
     }
 
