@@ -8,11 +8,11 @@ import SwiftUI
 @MainActor
 public struct ConfigStudioView: View {
     public init() {}
-    public var body: some View { StudioProfileSettingsView() }
+    public var body: some View { StudioEffectiveProfileView() }
 }
 
 @MainActor
-private struct StudioProfileSettingsView: View {
+struct StudioProfileSettingsView: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
     @State private var profileID: Int64?
     @State private var profileName = ""
