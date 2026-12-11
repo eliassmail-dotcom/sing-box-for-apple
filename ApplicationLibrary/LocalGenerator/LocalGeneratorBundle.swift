@@ -4017,6 +4017,7 @@ globalThis.__localYcGenerator=function(payload){
       const dnsAnchor=profile.dns.rules.findIndex(item=>item.tag==='dns-eval-proxy-srs');
       profile=compileServicePolicies(profile,cs2Services??[],{route:routeAnchor,dns:dnsAnchor},input.policy?.addressGroups);
     }
+    const baselineJSON=input.policy?.graphEdits?.length ? JSON.stringify(profile,null,2)+'\n' : undefined;
     profile=applyEffectiveGraphEdits(profile,input.policy?.graphEdits);
     const byID=new Map();
     for(const node of profile.outbounds){
@@ -4036,7 +4037,7 @@ globalThis.__localYcGenerator=function(payload){
       walk(tag);
     }
     for(const row of studio.rows){row.effectiveJSON=JSON.stringify(byID.get(row.id)||[],null,2);row.included=byID.has(row.id);row.generatorPools=memberships.get(row.id)||[];}
-    return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',catalog:studio.rows,profiles:studio.profiles,nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length,generationError:null});
+    return JSON.stringify({ok:true,json:JSON.stringify(profile,null,2)+'\n',baselineJSON,catalog:studio.rows,profiles:studio.profiles,nodeCount:profile.outbounds.filter(x=>x.type==='vless'&&!x.detour).length,sourceNodeCount:nodes.length,generationError:null});
   }catch(e){
     if(input.mode!=='inspect')throw e;
     const generationError=/^[A-Z0-9_]{1,100}$/.test(String(e?.message||''))?e.message:'GENERATION_FAILED';
