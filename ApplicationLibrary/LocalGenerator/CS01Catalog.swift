@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import CryptoKit
+import Library
 
 struct CS01Rule: Codable, Hashable, Identifiable {
     var id = UUID()
@@ -440,7 +441,8 @@ struct CS01Policy: Codable, Hashable {
     var presetSelections: [CS2PresetSelection]? = nil
     var addressGroups: [CS2AddressGroup]? = nil
     var resources: CS2Resources? = nil
-    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) && (services ?? []).isEmpty && (topology?.isEmpty ?? true) && (presetSelections ?? []).isEmpty && (addressGroups ?? []).isEmpty && (resources?.isEmpty ?? true) }
+    var graphEdits: [LXGraphEdit]? = nil
+    var isEmpty: Bool { criteria.isEmpty && filters.isEmpty && overrides.values.allSatisfy(\.isEmpty) && (services ?? []).isEmpty && (topology?.isEmpty ?? true) && (presetSelections ?? []).isEmpty && (addressGroups ?? []).isEmpty && (resources?.isEmpty ?? true) && (graphEdits ?? []).isEmpty }
 }
 
 struct CS01ProviderProfile: Codable, Identifiable, Hashable {
@@ -730,6 +732,7 @@ struct CS01Store: Codable {
     var presetSelections: [CS2PresetSelection]? = nil
     var addressGroups: [CS2AddressGroup]? = nil
     var resources: CS2Resources? = nil
+    var graphEdits: [LXGraphEdit]? = nil
     var templateBinding: CS2Template? = nil
     var templateConflicts: [String]? = nil
 
@@ -1489,7 +1492,7 @@ struct CS01Store: Codable {
             let manual = effectiveManual(record)
             if !manual.isEmpty { mapped[record.sourceKey] = manual }
         }
-        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections, addressGroups: addressGroups, resources: resources)
+        return CS01Policy(criteria: criteria, filters: filters, overrides: mapped, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections, addressGroups: addressGroups, resources: resources, graphEdits: graphEdits)
     }
     var policySignature: String {
         var manual = Dictionary(uniqueKeysWithValues: records.filter { !$0.manual.isEmpty }.map { ($0.id.uuidString, $0.manual) })
@@ -1498,7 +1501,7 @@ struct CS01Store: Codable {
             if let legacy = record.legacyInherited, !legacy.isEmpty { manual["legacy:" + record.id.uuidString] = legacy }
         }
         for connection in connections ?? [] where !connection.manual.isEmpty { manual["connection:" + connection.id.uuidString] = connection.manual }
-        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections, addressGroups: addressGroups, resources: resources)
+        let p = CS01Policy(criteria: criteria, filters: filters, overrides: manual, services: services, topology: topology, identityRefs: topologyIdentityRefs, presetSelections: presetSelections, addressGroups: addressGroups, resources: resources, graphEdits: graphEdits)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         return (try? encoder.encode(p).base64EncodedString()) ?? ""
     }
