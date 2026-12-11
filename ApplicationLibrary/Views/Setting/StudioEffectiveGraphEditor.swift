@@ -217,13 +217,14 @@ struct StudioEffectiveGraphEditor: View {
     let title: String
     let onCommit: (String) async throws -> Void
     let focus: [String]?
+    let profileTools: Bool
     @State private var draft: StudioGraphValue
     @State private var original: StudioGraphValue
     @State private var busy = false
     @State private var error: String?
     @State private var showDiscard = false
-    init(title:String,value:StudioGraphValue,focus:[String]? = nil,onCommit:@escaping (String) async throws -> Void) {
-        self.title=title; self.focus=focus; self.onCommit=onCommit
+    init(title:String,value:StudioGraphValue,focus:[String]? = nil,profileTools: Bool = false,onCommit:@escaping (String) async throws -> Void) {
+        self.title=title; self.focus=focus; self.profileTools=profileTools; self.onCommit=onCommit
         _draft=State(initialValue:value); _original=State(initialValue:value)
     }
     private var changed: Bool { draft != original }
@@ -277,6 +278,15 @@ struct StudioEffectiveGraphEditor: View {
                         label:{ Label("Все параметры, включая дополнительные",systemImage:"list.bullet.indent") }
                 }
             }
+            if profileTools {
+                Section("Источники и инструменты") {
+                    NavigationLink { CS01WorkspaceView() } label: { Label("Источники и узлы",systemImage:"square.stack.3d.up") }
+                    NavigationLink { LocalGeneratorView() } label: { Label("Локальная генерация",systemImage:"slider.horizontal.3") }
+                    NavigationLink { LXRuntimeSettingsView() } label: { Label("Стратегии и устойчивость LX",systemImage:"bolt.shield") }
+                    NavigationLink { StudioProfileSettingsView() } label: { Label("Прежние быстрые настройки",systemImage:"gearshape") }
+                    NavigationLink { StudioTechnicalConfigView() } label: { Label("Конфигурация и состояние ядра",systemImage:"curlybraces") }
+                }.disabled(changed || busy)
+            }
             Section {
                 Button("Сохранить конфигурацию") {
                     guard !busy else { return }
@@ -299,6 +309,123 @@ struct StudioEffectiveGraphEditor: View {
             Button("Отменить изменения",role:.destructive) { draft=original;error=nil;dismiss() }
             Button("Продолжить редактирование",role:.cancel) {}
         }
+    }
+}
+@MainActor
+struct StudioEffectiveSourceView: View {
+    @ObservedObject var session: CS01Session
+    var focus: [String]? = nil
+    private struct Snapshot {
+        let baseline: String
+        let current: StudioGraphValue
+        let revision: Int
+        let source: UUID
+    }
+    @State private var snapshot: Snapshot?
+    @State private var error: String?
+    var body: some View {
+        Group {
+            if let snapshot {
+                StudioEffectiveGraphEditor(title:"Конфигурация источника",value:snapshot.current,focus:focus) { draft in
+                    try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:draft,revision:snapshot.revision,source:snapshot.source)
+                }
+            } else if let error {
+                VStack(spacing:12) { Text(error).font(.footnote); Button("Перечитать") { Task { await load() } } }.padding()
+            } else { ProgressView("Читаем конфигурацию…") }
+        }.task { if snapshot == nil { await load() } }
+    }
+    private func load() async {
+        error=nil
+        do {
+            let graph=try await session.effectiveGraph()
+            snapshot=try Snapshot(baseline:graph.baseline,current:StudioGraphValue(json:graph.current),revision:graph.revision,source:graph.source)
+        } catch { self.error=error.localizedDescription }
+    }
+}
+
+@MainActor
+struct StudioEffectiveProfileView: View {
+    @EnvironmentObject private var environments: ExtensionEnvironments
+    private struct Snapshot {
+        let id: Int64
+        let name: String
+        let source: String
+        let previous: String
+        let baseline: String
+        let current: StudioGraphValue
+    }
+    @State private var snapshot: Snapshot?
+    @State private var error: String?
+    @State private var loading=false
+    var body: some View {
+        Group {
+            if let snapshot {
+                StudioEffectiveGraphEditor(title:"Настройки · "+snapshot.name,value:snapshot.current,profileTools:true) { draft in
+                    try await apply(snapshot,draft)
+                }.id(snapshot.id)
+            } else {
+                Form {
+                    if loading { ProgressView("Читаем профиль…") }
+                    if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
+                    Button("Перечитать профиль") { Task { await load() } }.disabled(loading)
+                    NavigationLink { CS01WorkspaceView() } label: { Label("Источники и узлы",systemImage:"square.stack.3d.up") }
+                    NavigationLink { LocalGeneratorView() } label: { Label("Локальная генерация",systemImage:"slider.horizontal.3") }
+                    NavigationLink { StudioProfileSettingsView() } label: { Label("Прежние настройки",systemImage:"gearshape") }
+                }.navigationTitle("Настройки профиля")
+            }
+        }.task { if snapshot == nil { await load() } }
+    }
+    private func load() async {
+        guard !loading else { return }
+        loading=true;error=nil
+        defer { loading=false }
+        do {
+            let id=await SharedPreferences.selectedProfileID.get()
+            guard let profile=try await ProfileManager.get(id) else { throw NSError(domain:"ConfigStudio",code:110,userInfo:[NSLocalizedDescriptionKey:"Выберите VPN-профиль."]) }
+            let source=try await profile.readAsync(), previous=await SharedPreferences.lxOverridesJSON.get()
+            var store=try LXOverridesStore.decode(previous)
+            store.graphEdits=nil
+            let baseline=try LXProfileOverrides.apply(source,profileID:id,storedJSON:store.encode())
+            let current=try LXProfileOverrides.apply(source,profileID:id,storedJSON:previous)
+            guard await SharedPreferences.selectedProfileID.get() == id else { throw NSError(domain:"ConfigStudio",code:111,userInfo:[NSLocalizedDescriptionKey:"Профиль изменился."]) }
+            snapshot=try Snapshot(id:id,name:profile.name,source:source,previous:previous,baseline:baseline,current:StudioGraphValue(json:current))
+        } catch { self.error=error.localizedDescription }
+    }
+    private func apply(_ snapshot: Snapshot,_ draft: String) async throws {
+        let id=snapshot.id, previous=snapshot.previous
+        func stale() -> NSError { NSError(domain:"ConfigStudio",code:112,userInfo:[NSLocalizedDescriptionKey:"Профиль или настройки изменились. Перечитайте профиль."]) }
+        guard environments.remoteServer == nil,await SharedPreferences.selectedProfileID.get() == id,
+              let profile=try await ProfileManager.get(id),try await profile.readAsync() == snapshot.source,
+              await SharedPreferences.lxOverridesJSON.get() == previous else { throw stale() }
+        var store=try LXOverridesStore.decode(previous), all=store.graphEdits ?? [:]
+        let edits=try LXEffectiveGraph.edits(from:snapshot.baseline,to:draft)
+        if edits.isEmpty { all.removeValue(forKey:String(id)) } else { all[String(id)]=edits }
+        store.graphEdits=all.isEmpty ? nil : all
+        let desired=try store.encode()
+        let candidate=try LXProfileOverrides.apply(snapshot.source,profileID:id,storedJSON:desired)
+        guard try LXEffectiveGraph.edits(from:candidate,to:draft).isEmpty else { throw stale() }
+        try await BlockingIO.run {
+            var validationError: NSError?
+            LibboxCheckConfig(candidate,&validationError)
+            if let validationError { throw validationError }
+        }
+        guard await SharedPreferences.selectedProfileID.get() == id,try await profile.readAsync() == snapshot.source,
+              await SharedPreferences.lxOverridesJSON.get() == previous else { throw stale() }
+        await SharedPreferences.lxOverridesJSON.set(desired)
+        do {
+            guard await SharedPreferences.lxOverridesJSON.get() == desired else { throw stale() }
+            try await profile.onProfileUpdated()
+            guard await SharedPreferences.selectedProfileID.get() == id else { throw stale() }
+        } catch {
+            let failure=error
+            guard await SharedPreferences.lxOverridesJSON.get() == desired else { throw failure }
+            await SharedPreferences.lxOverridesJSON.set(previous)
+            do { try await profile.onProfileUpdated() }
+            catch { throw NSError(domain:"ConfigStudio",code:113,userInfo:[NSLocalizedDescriptionKey:"Не удалось применить настройки и полностью восстановить VPN."]) }
+            throw failure
+        }
+        NotificationCenter.default.post(name:.lxResilienceSettingsChanged,object:nil)
+        environments.profileUpdate.send()
     }
 }
 #endif
