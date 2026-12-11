@@ -30,6 +30,12 @@ final class LXProfileOverridesTests: XCTestCase {
         XCTAssertFalse(download.matches(id: 42, path: "profile.json", url: "https://example.invalid/other", lastUpdated: stamp, content: "old"))
         XCTAssertFalse(download.matches(id: 42, path: "profile.json", url: "https://example.invalid/sub", lastUpdated: stamp.addingTimeInterval(1), content: "old"))
         XCTAssertFalse(download.matches(id: 42, path: "profile.json", url: "https://example.invalid/sub", lastUpdated: stamp, content: "edited"))
+        let legacy = RemoteProfileDownload(profileID: 42, path: "profile.json", url: nil,
+                                           lastUpdated: nil, previousContent: "old", remoteContent: "new")
+        XCTAssertTrue(legacy.matches(id: 42, path: "profile.json", url: nil, lastUpdated: nil, content: "old"))
+        XCTAssertFalse(legacy.matches(id: 42, path: "profile.json", url: nil, lastUpdated: stamp, content: "old"))
+        let profile = Profile(name: "legacy", type: .remote, path: "profile.json")
+        XCTAssertNil(profile.persistedLastUpdated)
     }
 
     func testB106RefreshGateIsPerProfileAndReleases() async {
