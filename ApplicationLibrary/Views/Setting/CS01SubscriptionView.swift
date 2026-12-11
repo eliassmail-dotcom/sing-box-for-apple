@@ -232,7 +232,39 @@ final class CS01Session: ObservableObject {
         return (Array(Set(builtins)).sorted(), Array(Set(dns + (store.resources?.dnsServers.map(\.tag) ?? []))).sorted())
     }
 
-    private func commitConfiguration(_ candidate: CS01Store, source: UUID) async throws {
+    // Load both revisions from the accepted subscription snapshot. No network
+    // request and no synthetic defaults on opening the editor.
+    func effectiveGraph() async throws -> (baseline: String, current: String, revision: Int, source: UUID) {
+        guard ready, !busy else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог занят или ещё не загружен.") }
+        busy = true
+        defer { busy = false }
+        let revision = applicationInputRevision, source = sourceID
+        var policy = store.policy
+        policy.graphEdits = nil
+        let baseline = try await engine.execute(variables: env, subscription: raw, query: query, policy: policy)
+        guard let base = baseline.json else { throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT") }
+        let current: String
+        if (store.graphEdits ?? []).isEmpty { current = base }
+        else {
+            let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: store.policy)
+            guard let json = result.json else { throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT") }
+            current = json
+        }
+        try Task.checkCancellation()
+        return (base,current,revision,source)
+    }
+
+    func saveEffectiveGraph(baseline: String, draft: String, revision: Int, source: UUID) async throws {
+        guard revision == applicationInputRevision, source == sourceID, ready, !busy else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник изменился. Перечитайте конфигурацию.")
+        }
+        var candidate = store
+        let edits = try LXEffectiveGraph.edits(from: baseline,to:draft)
+        candidate.graphEdits = edits.isEmpty ? nil : edits
+        try await commitConfiguration(candidate,source:source,expectedJSON:draft)
+    }
+
+    private func commitConfiguration(_ candidate: CS01Store, source: UUID, expectedJSON: String? = nil) async throws {
         guard ready, !busy, source == sourceID else { throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник изменился или каталог занят.") }
         busy = true
         defer { busy = false }
@@ -240,6 +272,9 @@ final class CS01Session: ObservableObject {
         let result = try await engine.execute(variables: env, subscription: raw, query: query, policy: next.policy)
         guard let json = result.json, let graph = result.catalog else {
             throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
+        }
+        if let expectedJSON, try !LXEffectiveGraph.edits(from: json,to:expectedJSON).isEmpty {
+            throw LocalGeneratorEngine.GeneratorError.generation("CS2_EFFECTIVE_GRAPH_ROUNDTRIP_MISMATCH")
         }
         guard try await LocalGeneratorEngine.validateGraph(json, query: query) == true else {
             throw LocalGeneratorEngine.GeneratorError.invalidInput("Для сохранения необходима проверка конфигурации ядром iOS.")
@@ -482,11 +517,26 @@ struct CS01WorkspaceView: View {
                     if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
                 }
                 Section("Конфигурация") {
+                    NavigationLink { StudioEffectiveSourceView(session:session) } label: { Label("Все настройки конфигурации",systemImage:"slider.horizontal.3") }
+                        .disabled(!session.ready || session.busy || openingSource)
+                    NavigationLink { StudioEffectiveSourceView(session:session,focus:["route","rule_set"]) } label: { Label("Наборы правил",systemImage:"list.bullet.rectangle") }
+                        .disabled(!session.ready || session.busy || openingSource)
+                    NavigationLink { StudioEffectiveSourceView(session:session,focus:["route","rules"]) } label: { Label("Маршрутизация",systemImage:"arrow.triangle.branch") }
+                        .disabled(!session.ready || session.busy || openingSource)
+                    NavigationLink { StudioEffectiveSourceView(session:session,focus:["dns","servers"]) } label: { Label("DNS-серверы",systemImage:"network") }
+                        .disabled(!session.ready || session.busy || openingSource)
+                    NavigationLink { StudioEffectiveSourceView(session:session,focus:["dns","rules"]) } label: { Label("DNS-правила",systemImage:"globe") }
+                        .disabled(!session.ready || session.busy || openingSource)
+                }
+                Section("Исходные политики генератора") {
+                    Text("Дополнительные политики и шаблоны прежних версий. Они сохраняются при миграции; для редактирования фактических значений используйте конфигурацию выше.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Дополнительные политики") {
                     NavigationLink {
                         CS2ServicePoliciesView(session: session)
                     } label: {
                         HStack {
-                            Label("Маршрутизация", systemImage: "arrow.triangle.branch")
+                            Label("Дополнительная маршрутизация", systemImage: "arrow.triangle.branch")
                             Spacer()
                             Text("\(session.store.services?.count ?? 0)").foregroundStyle(.secondary)
                         }
@@ -508,11 +558,11 @@ struct CS01WorkspaceView: View {
                     }
                 }
                 Section {
-                    NavigationLink { CS2ResourcesView(session: session, page: .dns) } label: { Label("DNS", systemImage: "network") }
+                    NavigationLink { CS2ResourcesView(session: session, page: .dns) } label: { Label("Дополнительные DNS", systemImage: "network") }
                         .disabled(!session.ready || session.busy || openingSource)
-                    NavigationLink { CS2ResourcesView(session: session, page: .rules) } label: { Label("Наборы правил", systemImage: "list.bullet") }
+                    NavigationLink { CS2ResourcesView(session: session, page: .rules) } label: { Label("Дополнительные наборы", systemImage: "list.bullet") }
                         .disabled(!session.ready || session.busy || openingSource)
-                    NavigationLink { CS2ResourcesView(session: session, page: .defaults) } label: { Label("По умолчанию", systemImage: "arrow.turn.down.right") }
+                    NavigationLink { CS2ResourcesView(session: session, page: .defaults) } label: { Label("Дополнительные значения по умолчанию", systemImage: "arrow.turn.down.right") }
                         .disabled(!session.ready || session.busy || openingSource)
                 }
                 Section {
