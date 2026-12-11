@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 @MainActor
@@ -28,4 +29,19 @@ open class BaseViewModel: ObservableObject {
             }
         }
     }
+}
+
+// A new run invalidates every callback and late session from the previous run.
+struct DiagnosticRunGate {
+    private(set) var active: UUID?
+
+    mutating func begin() -> UUID {
+        let id = UUID()
+        active = id
+        return id
+    }
+
+    func accepts(_ id: UUID) -> Bool { active == id }
+
+    mutating func end() { active = nil }
 }
