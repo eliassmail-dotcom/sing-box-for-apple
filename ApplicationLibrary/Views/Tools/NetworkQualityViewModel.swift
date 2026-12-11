@@ -30,6 +30,7 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
     @Published public var downloadRPMAccuracy: Int32 = 0
     @Published public var uploadRPMAccuracy: Int32 = 0
     @Published public var isRunning = false
+    private var runGate = DiagnosticRunGate()
     @Published public var selectedOutbound: String = ""
 
     @Published public var configURL: String = LibboxNetworkQualityDefaultConfigURL {
@@ -119,6 +120,8 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
     }
 
     public func startTest(vpnConnected: Bool) {
+        guard !isRunning else { return }
+        let runID = runGate.begin()
         phase = -1
         idleLatencyMs = 0
         downloadCapacity = 0
@@ -138,15 +141,21 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
         let maxRuntimeSeconds = Int32(maxRuntime.rawValue)
 
         if vpnConnected {
-            let handler = TestHandler(self)
+            let handler = TestHandler(self, runID: runID)
             Task { [weak self] in
                 do {
                     let session = try await Task.detached {
                         try CommandTarget.standaloneClient().startNetworkQualityTest(configURL, outboundTag: outboundTag, serial: serial, maxRuntimeSeconds: maxRuntimeSeconds, http3: http3, handler: handler)
                     }.value
-                    self?.nqSession = session
+                    guard let self, self.runGate.accepts(runID) else {
+                        // Cancelled, completed, or replaced while the RPC was opening.
+                        Task.detached { try? session.close() }
+                        return
+                    }
+                    self.nqSession = session
                 } catch {
-                    guard let self else { return }
+                    guard let self, self.runGate.accepts(runID) else { return }
+                    self.runGate.end()
                     self.isRunning = false
                     self.alert = AlertState(action: "network quality test", error: error)
                 }
@@ -154,7 +163,7 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
         } else {
             let test = LibboxNewNetworkQualityTest()!
             standaloneTest = test
-            let handler = TestHandler(self)
+            let handler = TestHandler(self, runID: runID)
             test.start(configURL, serial: serial, maxRuntimeSeconds: maxRuntimeSeconds, http3: http3, handler: handler)
         }
     }
@@ -173,6 +182,7 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
     }
 
     public func cancel() {
+        runGate.end()
         try? nqSession?.close()
         nqSession = nil
         runningTask?.cancel()
@@ -184,9 +194,11 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
 
     private final class TestHandler: NSObject, LibboxNetworkQualityTestHandlerProtocol, @unchecked Sendable {
         private weak var viewModel: NetworkQualityViewModel?
+        private let runID: UUID
 
-        init(_ viewModel: NetworkQualityViewModel?) {
+        init(_ viewModel: NetworkQualityViewModel?, runID: UUID) {
             self.viewModel = viewModel
+            self.runID = runID
         }
 
         func onProgress(_ progress: LibboxNetworkQualityProgress?) {
@@ -202,7 +214,7 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
             let downloadRPMAccuracy = progress.downloadRPMAccuracy
             let uploadRPMAccuracy = progress.uploadRPMAccuracy
             DispatchQueue.main.async { [self] in
-                guard let viewModel, viewModel.isRunning else { return }
+                guard let viewModel, viewModel.runGate.accepts(runID) else { return }
                 viewModel.applyMetrics(phase: phase, idleLatencyMs: idleLatencyMs, downloadCapacity: downloadCapacity, uploadCapacity: uploadCapacity, downloadRPM: downloadRPM, uploadRPM: uploadRPM, downloadCapacityAccuracy: downloadCapacityAccuracy, uploadCapacityAccuracy: uploadCapacityAccuracy, downloadRPMAccuracy: downloadRPMAccuracy, uploadRPMAccuracy: uploadRPMAccuracy)
             }
         }
@@ -219,8 +231,9 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
             let downloadRPMAccuracy = result.downloadRPMAccuracy
             let uploadRPMAccuracy = result.uploadRPMAccuracy
             DispatchQueue.main.async { [self] in
-                guard let viewModel, viewModel.isRunning else { return }
+                guard let viewModel, viewModel.runGate.accepts(runID) else { return }
                 viewModel.applyMetrics(phase: LibboxNetworkQualityPhaseDone, idleLatencyMs: idleLatencyMs, downloadCapacity: downloadCapacity, uploadCapacity: uploadCapacity, downloadRPM: downloadRPM, uploadRPM: uploadRPM, downloadCapacityAccuracy: downloadCapacityAccuracy, uploadCapacityAccuracy: uploadCapacityAccuracy, downloadRPMAccuracy: downloadRPMAccuracy, uploadRPMAccuracy: uploadRPMAccuracy)
+                viewModel.runGate.end()
                 viewModel.isRunning = false
                 viewModel.nqSession = nil
                 viewModel.runningTask = nil
@@ -230,7 +243,8 @@ public final class NetworkQualityViewModel: BaseViewModel, OutboundSelectable {
 
         func onError(_ message: String?) {
             DispatchQueue.main.async { [self] in
-                guard let viewModel, viewModel.isRunning else { return }
+                guard let viewModel, viewModel.runGate.accepts(runID) else { return }
+                viewModel.runGate.end()
                 viewModel.isRunning = false
                 viewModel.nqSession = nil
                 viewModel.runningTask = nil
