@@ -12,6 +12,7 @@ public final class STUNTestViewModel: BaseViewModel, OutboundSelectable {
     @Published public var natFiltering: Int32 = 0
     @Published public var natTypeSupported: Bool = false
     @Published public var isRunning = false
+    private var runGate = DiagnosticRunGate()
     @Published public var selectedOutbound: String = ""
 
     @Published public var server: String = LibboxSTUNDefaultServer {
@@ -42,6 +43,8 @@ public final class STUNTestViewModel: BaseViewModel, OutboundSelectable {
     }
 
     public func startTest(vpnConnected: Bool) {
+        guard !isRunning else { return }
+        let runID = runGate.begin()
         phase = -1
         externalAddr = ""
         latencyMs = 0
@@ -54,15 +57,21 @@ public final class STUNTestViewModel: BaseViewModel, OutboundSelectable {
         let outboundTag = selectedOutbound
 
         if vpnConnected {
-            let handler = TestHandler(self)
+            let handler = TestHandler(self, runID: runID)
             Task { [weak self] in
                 do {
                     let session = try await Task.detached {
                         try CommandTarget.standaloneClient().startSTUNTest(server, outboundTag: outboundTag, handler: handler)
                     }.value
-                    self?.stunSession = session
+                    guard let self, self.runGate.accepts(runID) else {
+                        // Cancelled, completed, or replaced while the RPC was opening.
+                        Task.detached { try? session.close() }
+                        return
+                    }
+                    self.stunSession = session
                 } catch {
-                    guard let self else { return }
+                    guard let self, self.runGate.accepts(runID) else { return }
+                    self.runGate.end()
                     self.isRunning = false
                     self.alert = AlertState(action: "STUN test", error: error)
                 }
@@ -70,12 +79,13 @@ public final class STUNTestViewModel: BaseViewModel, OutboundSelectable {
         } else {
             let test = LibboxNewSTUNTest()!
             standaloneTest = test
-            let handler = TestHandler(self)
+            let handler = TestHandler(self, runID: runID)
             test.start(server, handler: handler)
         }
     }
 
     public func cancel() {
+        runGate.end()
         try? stunSession?.close()
         stunSession = nil
         runningTask?.cancel()
@@ -87,9 +97,11 @@ public final class STUNTestViewModel: BaseViewModel, OutboundSelectable {
 
     private final class TestHandler: NSObject, LibboxSTUNTestHandlerProtocol, @unchecked Sendable {
         private weak var viewModel: STUNTestViewModel?
+        private let runID: UUID
 
-        init(_ viewModel: STUNTestViewModel?) {
+        init(_ viewModel: STUNTestViewModel?, runID: UUID) {
             self.viewModel = viewModel
+            self.runID = runID
         }
 
         func onProgress(_ progress: LibboxSTUNTestProgress?) {
@@ -100,7 +112,7 @@ public final class STUNTestViewModel: BaseViewModel, OutboundSelectable {
             let natMapping = progress.natMapping
             let natFiltering = progress.natFiltering
             DispatchQueue.main.async { [self] in
-                guard let viewModel, viewModel.isRunning else { return }
+                guard let viewModel, viewModel.runGate.accepts(runID) else { return }
                 viewModel.phase = phase
                 if !externalAddr.isEmpty {
                     viewModel.externalAddr = externalAddr
@@ -121,13 +133,14 @@ public final class STUNTestViewModel: BaseViewModel, OutboundSelectable {
             let natFiltering = result.natFiltering
             let natTypeSupported = result.natTypeSupported
             DispatchQueue.main.async { [self] in
-                guard let viewModel, viewModel.isRunning else { return }
+                guard let viewModel, viewModel.runGate.accepts(runID) else { return }
                 viewModel.phase = LibboxSTUNPhaseDone
                 viewModel.externalAddr = externalAddr
                 viewModel.latencyMs = latencyMs
                 viewModel.natMapping = natMapping
                 viewModel.natFiltering = natFiltering
                 viewModel.natTypeSupported = natTypeSupported
+                viewModel.runGate.end()
                 viewModel.isRunning = false
                 viewModel.stunSession = nil
                 viewModel.runningTask = nil
@@ -137,7 +150,8 @@ public final class STUNTestViewModel: BaseViewModel, OutboundSelectable {
 
         func onError(_ message: String?) {
             DispatchQueue.main.async { [self] in
-                guard let viewModel, viewModel.isRunning else { return }
+                guard let viewModel, viewModel.runGate.accepts(runID) else { return }
+                viewModel.runGate.end()
                 viewModel.isRunning = false
                 viewModel.stunSession = nil
                 viewModel.runningTask = nil
