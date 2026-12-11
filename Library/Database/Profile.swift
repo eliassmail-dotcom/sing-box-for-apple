@@ -16,6 +16,8 @@ public class Profile: Record, Identifiable, ObservableObject {
     @Published public var autoUpdate: Bool
     @Published public var autoUpdateInterval: Int32
     public var lastUpdated: Date?
+    // Raw persisted revision; the UI/scheduler fallback for old records is not a revision.
+    let persistedLastUpdated: Date?
 
     public init(id: Int64? = nil, name: String, order: UInt32 = 0, type: ProfileType, path: String, remoteURL: String? = nil, autoUpdate: Bool = false, autoUpdateInterval: Int32 = 0, lastUpdated: Date? = nil) {
         self.id = id
@@ -27,6 +29,7 @@ public class Profile: Record, Identifiable, ObservableObject {
         self.autoUpdate = autoUpdate
         self.autoUpdateInterval = autoUpdateInterval
         self.lastUpdated = lastUpdated
+        persistedLastUpdated = lastUpdated
         super.init()
     }
 
@@ -47,7 +50,8 @@ public class Profile: Record, Identifiable, ObservableObject {
         remoteURL = row[Columns.remoteURL] ?? ""
         autoUpdate = row[Columns.autoUpdate] ?? false
         autoUpdateInterval = row[Columns.autoUpdateInterval] ?? 0
-        lastUpdated = row[Columns.lastUpdated] ?? Date()
+        persistedLastUpdated = row[Columns.lastUpdated]
+        lastUpdated = persistedLastUpdated ?? Date()
         try super.init(row: row)
     }
 
