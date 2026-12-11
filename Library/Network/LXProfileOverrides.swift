@@ -161,6 +161,7 @@ public struct LXProfileSettings: Codable, Equatable {
 public struct LXOverridesStore: Codable, Equatable {
     public var profiles: [String: LXProfileSettings] = [:]
     public var studioEdits: [String: [LXStudioEdit]]? = nil
+    public var graphEdits: [String: [LXGraphEdit]]? = nil
     public init() {}
 
     public static func decode(_ json: String) throws -> Self {
@@ -535,13 +536,14 @@ public enum LXProfileOverrides {
         let store = try LXOverridesStore.decode(storedJSON)
         let settings = store.profiles[String(profileID)] ?? LXProfileSettings()
         let studioEdits = store.studioEdits?[String(profileID)] ?? []
+        let graphEdits = store.graphEdits?[String(profileID)] ?? []
         // No user overrides and no compatible base/white groups: byte-identical.
         // The fallback group's presence no longer depends on a separate toggle.
         let injectFallback = supportsWhiteFallback(source)
         let injectGemini = LXGeminiBuilder.hasSource(source)
         if settings.isEmpty && !injectFallback && !injectGemini {
             // Preserve the exact bytes of already compatible profiles.
-            return try LXStudioConfiguration.apply(normalizeWireGuardIdleForLX36(source), edits: studioEdits)
+            return try LXEffectiveGraph.apply(LXStudioConfiguration.apply(normalizeWireGuardIdleForLX36(source), edits: studioEdits), edits: graphEdits)
         }
 
         var root = try document(source)
@@ -768,7 +770,7 @@ public enum LXProfileOverrides {
         }
 
         let base = changed ? try encodeDocument(root) : source
-        return try LXStudioConfiguration.apply(base, edits: studioEdits)
+        return try LXEffectiveGraph.apply(LXStudioConfiguration.apply(base, edits: studioEdits), edits: graphEdits)
     }
 }
 
