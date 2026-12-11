@@ -10,14 +10,45 @@ actor RemoteProfileRefreshGate {
     func end(_ id: Int64) { active.remove(id) }
 }
 
+// A download is an immutable snapshot. Applying it still goes through the
+// existing per-profile transaction gate, and stale snapshots are rejected.
+public struct RemoteProfileDownload: Sendable {
+    let profileID: Int64
+    let path: String
+    let url: String?
+    let lastUpdated: Date?
+    let previousContent: String
+    let remoteContent: String
+
+    nonisolated func matches(id: Int64, path: String, url: String?, lastUpdated: Date?, content: String) -> Bool {
+        profileID == id && self.path == path && self.url == url &&
+            self.lastUpdated == lastUpdated && previousContent == content
+    }
+}
+
 public extension Profile {
-    nonisolated func updateRemoteProfile() async throws {
+    nonisolated static func downloadRemoteProfile(_ profileID: Int64) async throws -> RemoteProfileDownload {
+        try Task.checkCancellation()
+        guard let current = try await ProfileManager.get(profileID), current.type == .remote else {
+            throw Self.remoteUpdateConflict()
+        }
+        let sourcePath = current.path
+        let sourceURL = current.remoteURL
+        let timestamp = current.lastUpdated
+        let previousContent = try await current.readAsync()
+        let remoteContent = try await HTTPClient.getStringAsync(sourceURL)
+        try Task.checkCancellation()
+        return RemoteProfileDownload(profileID: profileID, path: sourcePath, url: sourceURL,
+                                     lastUpdated: timestamp, previousContent: previousContent, remoteContent: remoteContent)
+    }
+
+    nonisolated func updateRemoteProfile(download: RemoteProfileDownload? = nil) async throws {
         guard type == .remote, let profileID = id else { return }
         guard await RemoteProfileRefreshGate.shared.begin(profileID) else {
             throw Self.remoteUpdateConflict()
         }
         do {
-            try await updateRemoteProfileTransaction(profileID)
+            try await updateRemoteProfileTransaction(profileID, download: download)
             await RemoteProfileRefreshGate.shared.end(profileID)
         } catch {
             await RemoteProfileRefreshGate.shared.end(profileID)
@@ -31,16 +62,26 @@ public extension Profile {
         ])
     }
 
-    private nonisolated func updateRemoteProfileTransaction(_ profileID: Int64) async throws {
+    private nonisolated func updateRemoteProfileTransaction(_ profileID: Int64, download: RemoteProfileDownload?) async throws {
         guard let current = try await ProfileManager.get(profileID),
               current.type == .remote, current.path == path, current.remoteURL == remoteURL else {
             throw Self.remoteUpdateConflict()
         }
         let sourcePath = current.path
         let sourceURL = current.remoteURL
+        let timestampBeforeDownload = current.lastUpdated
         let previousContent = try await current.readAsync()
         let overrides = await SharedPreferences.lxOverridesJSON.get()
-        let remoteContent = try await HTTPClient.getStringAsync(sourceURL)
+        let remoteContent: String
+        if let download {
+            guard download.matches(id: profileID, path: sourcePath, url: sourceURL,
+                                   lastUpdated: timestampBeforeDownload, content: previousContent) else {
+                throw Self.remoteUpdateConflict()
+            }
+            remoteContent = download.remoteContent
+        } else {
+            remoteContent = try await HTTPClient.getStringAsync(sourceURL)
+        }
         try await BlockingIO.run {
             var error: NSError?
             LibboxCheckConfig(try LXProfileOverrides.normalizeWireGuardIdleForLX36(remoteContent), &error)
@@ -52,6 +93,7 @@ public extension Profile {
         try Task.checkCancellation()
         guard let accepted = try await ProfileManager.get(profileID),
               accepted.type == .remote, accepted.path == sourcePath, accepted.remoteURL == sourceURL,
+              accepted.lastUpdated == timestampBeforeDownload,
               try await accepted.readAsync() == previousContent,
               await SharedPreferences.lxOverridesJSON.get() == overrides else {
             throw Self.remoteUpdateConflict()
