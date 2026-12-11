@@ -20,6 +20,18 @@ final class LXProfileOverridesTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
     }
 
+    func testB107RemoteDownloadRejectsStaleSnapshots() {
+        let stamp = Date(timeIntervalSince1970: 1234)
+        let download = RemoteProfileDownload(profileID: 42, path: "profile.json", url: "https://example.invalid/sub",
+                                             lastUpdated: stamp, previousContent: "old", remoteContent: "new")
+        XCTAssertTrue(download.matches(id: 42, path: "profile.json", url: "https://example.invalid/sub", lastUpdated: stamp, content: "old"))
+        XCTAssertFalse(download.matches(id: 43, path: "profile.json", url: "https://example.invalid/sub", lastUpdated: stamp, content: "old"))
+        XCTAssertFalse(download.matches(id: 42, path: "other.json", url: "https://example.invalid/sub", lastUpdated: stamp, content: "old"))
+        XCTAssertFalse(download.matches(id: 42, path: "profile.json", url: "https://example.invalid/other", lastUpdated: stamp, content: "old"))
+        XCTAssertFalse(download.matches(id: 42, path: "profile.json", url: "https://example.invalid/sub", lastUpdated: stamp.addingTimeInterval(1), content: "old"))
+        XCTAssertFalse(download.matches(id: 42, path: "profile.json", url: "https://example.invalid/sub", lastUpdated: stamp, content: "edited"))
+    }
+
     func testB106RefreshGateIsPerProfileAndReleases() async {
         let gate = RemoteProfileRefreshGate()
         let first = await gate.begin(42)
