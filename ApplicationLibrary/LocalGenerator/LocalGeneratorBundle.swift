@@ -3914,6 +3914,71 @@ function resolveServiceDnsSchemes(services, schemes) {
   });
 }
 
+// B109: actual effective document edits, applied after the legacy template
+// compiler, before validation/serialization/passports. Preserve every unknown
+// field. Identical base without edits retains the old exact output.
+function applyEffectiveGraphEdits(profile, edits) {
+  if (edits == null || Array.isArray(edits) && edits.length === 0) return profile;
+  const fail=()=>{throw new Error('CS2_EFFECTIVE_GRAPH_CONFLICT');};
+  if(!Array.isArray(edits)||edits.length>2048)fail();
+  const forbidden=new Set(['__proto__','constructor','prototype']);
+  const obj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+  const own=(v,k)=>Object.prototype.hasOwnProperty.call(v,k);
+  const equal=(a,b)=>{
+    if(a===b)return true;
+    if(Array.isArray(a)&&Array.isArray(b))return a.length===b.length&&a.every((v,i)=>equal(v,b[i]));
+    if(obj(a)&&obj(b)){const keys=Object.keys(a);return keys.length===Object.keys(b).length&&keys.every(k=>own(b,k)&&equal(a[k],b[k]));}
+    return false;
+  };
+  const decode=v=>v==null?undefined:typeof v==='string'?JSON.parse(v):fail();
+  const strings=v=>Array.isArray(v)&&v.every(s=>typeof s==='string')&&new Set(v).size===v.length;
+  const tagged=v=>Array.isArray(v)&&v.every(x=>obj(x)&&typeof x.tag==='string'&&x.tag.length>0)&&new Set(v.map(x=>x.tag)).size===v.length;
+  const kind=v=>typeof v.type==='string'?v.type:'';
+  const root=JSON.parse(JSON.stringify(profile)),seen=new Set();
+  function replace(current,e,depth){
+    if(depth===e.path.length){
+      const expected=decode(e.expected),desired=decode(e.value);
+      if(equal(current,desired))return current;
+      if(equal(current,expected))return desired;
+      if(['outbounds','servers'].includes(e.path.at(-1)?.key)&&e.path.some(p=>p.tag!=null)&&strings(expected)&&strings(desired)&&strings(current)){
+        const removed=new Set(expected.filter(v=>!desired.includes(v))),added=desired.filter(v=>!expected.includes(v));
+        if(equal(desired,[...expected.filter(v=>!removed.has(v)),...added])){
+          const retained=current.filter(v=>!removed.has(v));return [...retained,...added.filter(v=>!retained.includes(v))];
+        }
+      }
+      fail();
+    }
+    const p=e.path[depth];
+    if(!obj(p))fail();
+    if(typeof p.key==='string'&&p.tag==null&&p.kind==null&&!forbidden.has(p.key)&&obj(current)){
+      const next=replace(own(current,p.key)?current[p.key]:undefined,e,depth+1);
+      if(next===undefined)delete current[p.key];else current[p.key]=next;
+      return current;
+    }
+    if(typeof p.tag==='string'&&typeof p.kind==='string'&&p.key==null&&tagged(current)){
+      const i=current.findIndex(x=>x.tag===p.tag);
+      if(i>=0){
+        if(kind(current[i])!==p.kind)fail();
+        const next=replace(current[i],e,depth+1);
+        if(next===undefined)current.splice(i,1);else{if(!obj(next)||next.tag!==p.tag)fail();current[i]=next;}
+      }else{
+        if(depth+1!==e.path.length)fail();
+        const next=replace(undefined,e,depth+1);
+        if(next!==undefined){if(!obj(next)||next.tag!==p.tag||kind(next)!==p.kind)fail();current.push(next);}
+      }
+      return current;
+    }
+    fail();
+  }
+  for(const e of edits){
+    if(!obj(e)||!Array.isArray(e.path)||e.path.length===0||e.path.length>32)fail();
+    const id=JSON.stringify(e.path.map(p=>[p?.key??null,p?.tag??null,p?.kind??null]));
+    if(seen.has(id))fail();seen.add(id);
+    replace(root,e,0);
+  }
+  return root;
+}
+
 globalThis.__localYcGenerator=function(payload){
  try {
   const input=JSON.parse(payload), env=input.env||{}, query=input.query||{};
@@ -3952,6 +4017,7 @@ globalThis.__localYcGenerator=function(payload){
       const dnsAnchor=profile.dns.rules.findIndex(item=>item.tag==='dns-eval-proxy-srs');
       profile=compileServicePolicies(profile,cs2Services??[],{route:routeAnchor,dns:dnsAnchor},input.policy?.addressGroups);
     }
+    profile=applyEffectiveGraphEdits(profile,input.policy?.graphEdits);
     const byID=new Map();
     for(const node of profile.outbounds){
       const id=studio.outboundIDs.get(node.tag);
