@@ -1,0 +1,304 @@
+#if os(iOS)
+import CoreFoundation
+import Foundation
+import Libbox
+import Library
+import SwiftUI
+
+/// The editable value is the original JSON value, not a reduced view model.
+/// Every field, including unsupported future options, survives opening/saving.
+struct StudioGraphValue: Equatable {
+    let json: String
+    init(_ value: Any) throws { json = try LXEffectiveGraph.encode(value) }
+    init(json: String) throws { try self.init(LXEffectiveGraph.decode(json)) }
+    var value: Any { (try? LXEffectiveGraph.decode(json)) ?? NSNull() }
+    var object: [String: Any]? { value as? [String: Any] }
+    var array: [Any]? { value as? [Any] }
+    var kind: String {
+        if object != nil { return "object" }
+        if array != nil { return "array" }
+        if value is String { return "string" }
+        if let n = value as? NSNumber { return CFGetTypeID(n) == CFBooleanGetTypeID() ? "boolean" : "number" }
+        return "null"
+    }
+    func child(_ path: [String]) -> Any? {
+        var current: Any? = value
+        for key in path { current = (current as? [String: Any])?[key] }
+        return current
+    }
+    func replacing(_ path: [String], with next: StudioGraphValue) throws -> Self {
+        func change(_ current: Any, _ rest: ArraySlice<String>) throws -> Any {
+            guard let key = rest.first else { return next.value }
+            guard var object = current as? [String: Any] else { throw NSError(domain: "ConfigStudio", code: 109) }
+            object[key] = try change(object[key] ?? [String: Any](), rest.dropFirst())
+            return object
+        }
+        return try Self(change(value,path[...]))
+    }
+    static func label(_ value: Any, fallback: String) -> String {
+        guard let object = value as? [String: Any] else { return fallback }
+        if let tag = object["tag"] as? String { return tag }
+        if let target = object["outbound"] as? String ?? object["server"] as? String {
+            return fallback + " → " + target
+        }
+        return fallback
+    }
+    static func detail(_ value: Any, key: String = "") -> String {
+        if let object = value as? [String: Any] {
+            let keys = ["type","format","action","url","domain","domain_suffix","ip_cidr","port","port_range","rule_set","server","outbound"]
+            return keys.compactMap { k in object[k].map { k + ": " + StudioDocumentFormatter.summary($0,key:k) } }.prefix(4).joined(separator:" · ")
+        }
+        return StudioDocumentFormatter.summary(value,key:key)
+    }
+    static func initial(_ kind: String) -> Any {
+        switch kind {
+        case "object": return [String: Any]()
+        case "array": return [Any]()
+        case "boolean": return false
+        case "number": return 0
+        case "null": return NSNull()
+        default: return ""
+        }
+    }
+}
+
+@MainActor
+private struct StudioGraphAddView: View {
+    @Environment(\.dismiss) private var dismiss
+    let needsKey: Bool
+    let existing: Set<String>
+    let onAdd: (String, StudioGraphValue) -> Void
+    @State private var key = ""
+    @State private var kind = "string"
+    private var valid: Bool { !needsKey || (!key.isEmpty && !existing.contains(key) && !["__proto__","constructor","prototype"].contains(key)) }
+    var body: some View {
+        NavigationStack {
+            Form {
+                if needsKey { TextField("Имя параметра",text:$key).textInputAutocapitalization(.never).autocorrectionDisabled() }
+                Picker("Тип значения",selection:$kind) {
+                    Text("Строка").tag("string")
+                    Text("Число").tag("number")
+                    Text("Да / нет").tag("boolean")
+                    Text("Список").tag("array")
+                    Text("Объект / правило").tag("object")
+                    Text("Null").tag("null")
+                }
+                Button("Добавить") {
+                    if let value = try? StudioGraphValue(StudioGraphValue.initial(kind)) { onAdd(key,value); dismiss() }
+                }.disabled(!valid)
+            }.navigationTitle("Добавление")
+                .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Отмена") { dismiss() } } }
+        }
+    }
+}
+
+/// A recursive native editor: arrays preserve order, nested logical rules are
+/// editable, scalar types are preserved. No raw JSON text is required.
+@MainActor
+struct StudioGraphValueEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let field: String
+    let onSave: (StudioGraphValue) -> Void
+    @State private var draft: StudioGraphValue
+    @State private var text: String
+    @State private var adding = false
+    @State private var error: String?
+    @State private var search = ""
+    init(title: String, field: String = "", value: StudioGraphValue, onSave: @escaping (StudioGraphValue) -> Void) {
+        self.title = title; self.field = field; self.onSave = onSave
+        _draft = State(initialValue:value)
+        _text = State(initialValue:(value.value as? String) ?? value.json)
+    }
+    private func assign(_ value: Any) {
+        do { draft = try StudioGraphValue(value); error = nil }
+        catch { self.error = "Некорректное значение" }
+    }
+    private func update(key: String, value: StudioGraphValue?) {
+        guard var object = draft.object else { return }
+        object[key] = value?.value; assign(object)
+    }
+    private func update(index: Int, value: StudioGraphValue) {
+        guard var array = draft.array, array.indices.contains(index) else { return }
+        array[index] = value.value; assign(array)
+    }
+    private func save() {
+        do {
+            switch draft.kind {
+            case "string": onSave(try StudioGraphValue(text))
+            case "number":
+                let candidate = try StudioGraphValue(json:text)
+                guard candidate.kind == "number" else { throw NSError(domain:"ConfigStudio",code:109) }
+                onSave(candidate)
+            default: onSave(draft)
+            }
+            dismiss()
+        } catch { self.error = "Введите корректное число." }
+    }
+    private func row(_ value: Any, title: String, key: String = "") -> some View {
+        VStack(alignment:.leading,spacing:4) {
+            Text(title)
+            let detail = StudioGraphValue.detail(value,key:key)
+            if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(4) }
+        }
+    }
+    var body: some View {
+        Form {
+            if let object = draft.object {
+                Section("Параметры · \(object.count)") {
+                    ForEach(object.keys.sorted(),id:\.self) { key in
+                        if let value = object[key], search.isEmpty || key.localizedCaseInsensitiveContains(search) || StudioGraphValue.detail(value,key:key).localizedCaseInsensitiveContains(search),
+                           let child = try? StudioGraphValue(value) {
+                            NavigationLink {
+                                AnyView(StudioGraphValueEditor(title:StudioHumanFields.label(key),field:key,value:child) { update(key:key,value:$0) })
+                            } label: { row(value,title:StudioHumanFields.label(key),key:key) }
+                            .swipeActions { Button(role:.destructive) { update(key:key,value:nil) } label: { Label("Удалить",systemImage:"trash") } }
+                        }
+                    }
+                    Button { adding = true } label: { Label("Добавить параметр",systemImage:"plus") }
+                }
+            } else if let array = draft.array {
+                Section("Элементы · \(array.count)") {
+                    ForEach(Array(array.indices),id:\.self) { index in
+                        let value = array[index]
+                        let name = StudioGraphValue.label(value,fallback:"№\(index+1)")
+                        if search.isEmpty || name.localizedCaseInsensitiveContains(search) || StudioGraphValue.detail(value).localizedCaseInsensitiveContains(search) {
+                            if let child = try? StudioGraphValue(value) {
+                                NavigationLink {
+                                    AnyView(StudioGraphValueEditor(title:name,field:field,value:child) { update(index:index,value:$0) })
+                                } label: { row(value,title:name,key:field) }
+                            }
+                        }
+                    }
+                    .onDelete { indices in
+                        guard search.isEmpty else { return }
+                        var next = array; next.remove(atOffsets:indices); assign(next)
+                    }
+                    .onMove { from,to in
+                        guard search.isEmpty else { return }
+                        var next = array; next.move(fromOffsets:from,toOffset:to); assign(next)
+                    }
+                    Button { adding = true } label: { Label("Добавить элемент",systemImage:"plus") }
+                }
+            } else {
+                Section("Значение") {
+                    if draft.kind == "boolean" {
+                        Toggle("Включено",isOn:Binding(get:{ draft.value as? Bool ?? false },set:{ assign($0) }))
+                    } else if draft.kind == "null" {
+                        Text("Null · не задано").foregroundStyle(.secondary)
+                    } else if StudioDocumentFormatter.isSensitiveKey(field) {
+                        SecureField("Значение",text:$text).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    } else {
+                        TextField("Значение",text:$text,axis:.vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                }
+            }
+            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+            Section {
+                Button("Готово") { save() }
+                Button("Отменить",role:.cancel) { dismiss() }
+            }
+        }
+        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .searchable(text:$search,prompt:"Найти")
+        .toolbar { if draft.array != nil && search.isEmpty { ToolbarItem(placement:.navigationBarTrailing) { EditButton() } } }
+        .sheet(isPresented:$adding) {
+            StudioGraphAddView(needsKey:draft.object != nil,existing:Set(draft.object?.keys.map{$0} ?? [])) { key,value in
+                if draft.object != nil { update(key:key,value:value) }
+                else if var array = draft.array { array.append(value.value); assign(array) }
+            }
+        }
+    }
+}
+
+@MainActor
+struct StudioEffectiveGraphEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let onCommit: (String) async throws -> Void
+    let focus: [String]?
+    @State private var draft: StudioGraphValue
+    @State private var original: StudioGraphValue
+    @State private var busy = false
+    @State private var error: String?
+    @State private var showDiscard = false
+    init(title:String,value:StudioGraphValue,focus:[String]? = nil,onCommit:@escaping (String) async throws -> Void) {
+        self.title=title; self.focus=focus; self.onCommit=onCommit
+        _draft=State(initialValue:value); _original=State(initialValue:value)
+    }
+    private var changed: Bool { draft != original }
+    private let sections: [([String],String,String)] = [
+        (["route","rule_set"],"Наборы правил","list.bullet.rectangle"),
+        (["route","rules"],"Маршрутизация · правила","arrow.triangle.branch"),
+        (["dns","servers"],"DNS-серверы и группы","network"),
+        (["dns","rules"],"DNS · правила","globe"),
+        (["outbounds"],"Выходы, группы, стратегии и цепочки","point.3.connected.trianglepath.dotted"),
+        (["endpoints"],"Endpoints · корпоративные и Tailscale","building.2"),
+        (["inbounds"],"Входы · TUN и локальные сети","arrow.down.to.line"),
+        (["http_clients"],"HTTP-клиенты","network"),
+        (["route"],"Все параметры маршрутизации","map"),
+        (["dns"],"Все параметры DNS","globe"),
+        (["experimental"],"API и кэш","gearshape"),
+        (["lx"],"Параметры LX","bolt.horizontal")
+    ]
+    private func update(_ path:[String],_ value:StudioGraphValue) {
+        do { draft=try draft.replacing(path,with:value);error=nil }
+        catch { self.error="Не удалось изменить черновик." }
+    }
+    private func link(_ path:[String],_ name:String,_ icon:String) -> some View {
+        let value=draft.child(path) ?? (path.last == "rules" || path.last == "rule_set" || path.last == "servers" || ["outbounds","endpoints","inbounds","http_clients"].contains(path.last ?? "") ? [Any]() as Any : [String:Any]() as Any)
+        return NavigationLink {
+            if let child=try? StudioGraphValue(value) {
+                StudioGraphValueEditor(title:name,field:path.last ?? "",value:child) { update(path,$0) }
+            }
+        } label: {
+            HStack {
+                Label(name,systemImage:icon)
+                Spacer()
+                if let list=value as? [Any] { Text("\(list.count)").foregroundStyle(.secondary) }
+                else if draft.child(path) == nil { Text("Не задано").foregroundStyle(.secondary) }
+            }
+        }
+    }
+    var body: some View {
+        Form {
+            Section {
+                Text("Фактические настройки сформированного профиля. Изменения заменяют значения, а не добавляют вторые правила. Все изменения применяются после проверки ядром.").font(.footnote).foregroundStyle(.secondary)
+                if changed { Text("Есть несохранённые изменения").foregroundStyle(.orange).font(.caption) }
+                if let error { Text(error).foregroundStyle(.red).font(.footnote) }
+            }
+            Section("Конфигурация") {
+                ForEach(sections.indices,id:\.self) { i in
+                    let item=sections[i]
+                    if focus == nil || focus == item.0 { link(item.0,item.1,item.2) }
+                }
+                if focus == nil {
+                    NavigationLink { StudioGraphValueEditor(title:"Все параметры",value:draft) { update([],$0) } }
+                        label:{ Label("Все параметры, включая дополнительные",systemImage:"list.bullet.indent") }
+                }
+            }
+            Section {
+                Button("Сохранить конфигурацию") {
+                    guard !busy else { return }
+                    if !changed { dismiss(); return }
+                    busy=true
+                    Task {
+                        defer { busy=false }
+                        do { try await onCommit(draft.json); original=draft; dismiss() }
+                        catch { self.error=error.localizedDescription }
+                    }
+                }.disabled(busy)
+                if changed { Button("Отменить изменения",role:.destructive) { showDiscard=true }.disabled(busy) }
+                if busy { ProgressView() }
+            }
+        }
+        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(busy || changed)
+        .disabled(busy)
+        .confirmationDialog("Отменить изменения?",isPresented:$showDiscard,titleVisibility:.visible) {
+            Button("Отменить изменения",role:.destructive) { draft=original;error=nil;dismiss() }
+            Button("Продолжить редактирование",role:.cancel) {}
+        }
+    }
+}
+#endif
