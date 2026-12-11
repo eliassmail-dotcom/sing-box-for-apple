@@ -100,6 +100,12 @@ public struct GroupContentView: View {
     private let group: OutboundGroup
 
     @State private var contentWidth: CGFloat = 0
+    @State private var nodeFilter = ""
+
+    private var filteredItems: [OutboundGroupItem] {
+        let query = nodeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        return query.isEmpty ? group.items : group.items.filter { $0.tag.localizedCaseInsensitiveContains(query) }
+    }
 
     public init(group: OutboundGroup) {
         self.group = group
@@ -116,6 +122,9 @@ public struct GroupContentView: View {
                     } else if let last = group.lastCheckTime, last > 0 {
                         Text(Date(timeIntervalSince1970: Double(last)), style: .relative)
                     }
+                    if let interval = group.intervalSeconds, interval > 0 {
+                        Text("Интервал: \(interval) с")
+                    }
                     if let reason = group.lastSwitchReason, !reason.isEmpty {
                         Text(switchReason(reason))
                     }
@@ -125,8 +134,18 @@ public struct GroupContentView: View {
                 .padding(.bottom, 8)
             }
             if group.isExpand {
+                #if !os(tvOS)
+                    if group.items.count > 1 {
+                        TextField("Фильтр узлов", text: $nodeFilter)
+                            .textFieldStyle(.roundedBorder)
+                            .padding(.bottom, 8)
+                    }
+                    if filteredItems.isEmpty, !nodeFilter.isEmpty {
+                        Text("Нет совпадений").font(.caption).foregroundStyle(.secondary)
+                    }
+                #endif
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: GroupsLayout.itemMinWidth), spacing: 10)], spacing: 10) {
-                    ForEach(group.items, id: \.tag) { item in
+                    ForEach(filteredItems, id: \.tag) { item in
                         GroupItemView(
                             groupTag: group.tag,
                             selectable: group.selectable,
