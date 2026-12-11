@@ -103,7 +103,7 @@ public class ConnectionDataModel: ObservableObject {
                 rule: goConnection.rule,
                 outbound: goConnection.outbound,
                 outboundType: goConnection.outboundType,
-                chain: goConnection.chain()!.toArray()
+                chain: goConnection.chain()?.toArray() ?? []
             ))
         }
         return connections
