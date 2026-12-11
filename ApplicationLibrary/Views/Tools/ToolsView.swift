@@ -128,6 +128,13 @@ public struct ToolsView: View {
             }
 
             Section("Network") {
+                #if os(iOS)
+                    FormNavigationLink {
+                        ConnectionTraceView()
+                    } label: {
+                        Label("Трассировка DNS и маршрута", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                    }
+                #endif
                 FormNavigationLink {
                     NetworkQualityView()
                 } label: {
