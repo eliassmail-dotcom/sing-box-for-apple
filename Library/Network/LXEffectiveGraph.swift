@@ -1,0 +1,151 @@
+import Foundation
+
+/// A sparse, lossless revision of the *actual* emitted configuration. No
+/// synthetic rule tags and no duplicated built-in rules. A missing value is
+/// distinct from the JSON value null. Tagged arrays are addressed by identity,
+/// not index; ordered untagged rule arrays are replaced as a unit.
+public struct LXGraphPath: Codable, Equatable, Hashable, Sendable {
+    public let key: String?
+    public let tag: String?
+    public let kind: String?
+    public init(key: String) { self.key = key; self.tag = nil; self.kind = nil }
+    public init(tag: String, kind: String) { self.key = nil; self.tag = tag; self.kind = kind }
+}
+public struct LXGraphEdit: Codable, Equatable, Hashable, Sendable {
+    public let path: [LXGraphPath]
+    public let expected: String?
+    public let value: String?
+}
+
+public enum LXEffectiveGraph {
+    private static let forbidden = Set(["__proto__", "constructor", "prototype"])
+    private static func conflict() -> NSError {
+        NSError(domain: "ConfigStudio", code: 109, userInfo: [NSLocalizedDescriptionKey: "Конфигурация источника изменилась или изменение неоднозначно. Перечитайте профиль и согласуйте изменения."])
+    }
+    public static func decode(_ text: String) throws -> Any {
+        try JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed])
+    }
+    public static func encode(_ value: Any) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes]), as: UTF8.self)
+    }
+    private static func equal(_ a: Any?, _ b: Any?) throws -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        return try encode(a) == encode(b)
+    }
+    private static func tagged(_ list: [Any]) -> [(String, String, Any)]? {
+        var seen = Set<String>()
+        var result: [(String, String, Any)] = []
+        for value in list {
+            guard let item = value as? [String: Any], let tag = item["tag"] as? String,
+                  !tag.isEmpty, seen.insert(tag).inserted else { return nil }
+            result.append((tag, item["type"] as? String ?? "", value))
+        }
+        return result
+    }
+    public static func edits(from baseline: String, to draft: String) throws -> [LXGraphEdit] {
+        guard let old = try decode(baseline) as? [String: Any],
+              let new = try decode(draft) as? [String: Any] else { throw conflict() }
+        var result: [LXGraphEdit] = []
+        func emit(_ path: [LXGraphPath], _ a: Any?, _ b: Any?) throws {
+            guard !path.isEmpty, path.count <= 32, result.count < 2048 else { throw conflict() }
+            result.append(.init(path: path, expected: try a.map(encode), value: try b.map(encode)))
+        }
+        func walk(_ path: [LXGraphPath], _ a: Any?, _ b: Any?) throws {
+            if try equal(a,b) { return }
+            if let a = a as? [String: Any], let b = b as? [String: Any] {
+                for key in Set(a.keys).union(b.keys).sorted() {
+                    guard !forbidden.contains(key) else { throw conflict() }
+                    try walk(path + [.init(key: key)], a[key], b[key])
+                }
+                return
+            }
+            if let a = a as? [Any], let b = b as? [Any],
+               let x = tagged(a), let y = tagged(b) {
+                let oldTags = x.map { $0.0 }, newTags = y.map { $0.0 }
+                let oldSet = Set(oldTags), newSet = Set(newTags)
+                let retained = oldTags.filter { newSet.contains($0) }
+                let added = newTags.filter { !oldSet.contains($0) }
+                if newTags == retained + added {
+                    let oldMap = Dictionary(uniqueKeysWithValues: x.map { ($0.0, ($0.1,$0.2)) })
+                    let newMap = Dictionary(uniqueKeysWithValues: y.map { ($0.0, ($0.1,$0.2)) })
+                    for (tag, kind, value) in x {
+                        let p = path + [.init(tag: tag, kind: kind)]
+                        guard let next = newMap[tag] else { try emit(p, value, nil); continue }
+                        // A provider leaf must not silently become another connection
+                        // with a reused name. Check its complete old object.
+                        let leaf = ["outbounds","endpoints"].contains(path.first?.key ?? "") &&
+                            !["selector","urltest","chain","direct","block","dns"].contains(kind)
+                        if next.0 != kind || leaf {
+                            if try !equal(value,next.1) { try emit(p,value,next.1) }
+                        } else { try walk(p, value, next.1) }
+                    }
+                    for (tag, kind, value) in y where oldMap[tag] == nil {
+                        try emit(path + [.init(tag: tag,kind: kind)], nil, value)
+                    }
+                    return
+                }
+            }
+            try emit(path,a,b)
+        }
+        try walk([],old,new)
+        return result
+    }
+    public static func apply(_ json: String, edits: [LXGraphEdit]) throws -> String {
+        guard !edits.isEmpty else { return json }
+        guard edits.count <= 2048, var root = try decode(json) as? [String: Any] else { throw conflict() }
+        var seen = Set<[LXGraphPath]>()
+        func replace(_ current: Any?, _ edit: LXGraphEdit, _ depth: Int) throws -> Any? {
+            if depth == edit.path.count {
+                let expected = try edit.expected.map(decode), desired = try edit.value.map(decode)
+                if try equal(current, desired) { return current }
+                if try equal(current, expected) { return desired }
+                // Rebase explicit removals/appends in dynamic group membership.
+                if ["outbounds","servers"].contains(edit.path.last?.key ?? ""),
+                   edit.path.contains(where: { $0.tag != nil }),
+                   let before = expected as? [String], let after = desired as? [String],
+                   let now = current as? [String], Set(before).count == before.count,
+                   Set(after).count == after.count, Set(now).count == now.count {
+                    let removed = Set(before).subtracting(after)
+                    let added = after.filter { !before.contains($0) }
+                    if after == before.filter({ !removed.contains($0) }) + added {
+                        let keep = now.filter { !removed.contains($0) }
+                        return keep + added.filter { !keep.contains($0) }
+                    }
+                }
+                throw conflict()
+            }
+            let step = edit.path[depth]
+            if let key = step.key, step.tag == nil, step.kind == nil, !forbidden.contains(key),
+               var object = current as? [String: Any] {
+                object[key] = try replace(object[key],edit,depth+1)
+                return object
+            }
+            if let tag = step.tag, let kind = step.kind, step.key == nil,
+               var array = current as? [Any], let entries = tagged(array) {
+                if let index = entries.firstIndex(where: { $0.0 == tag }) {
+                    guard entries[index].1 == kind else { throw conflict() }
+                    if let next = try replace(array[index],edit,depth+1) {
+                        guard let obj = next as? [String: Any], obj["tag"] as? String == tag else { throw conflict() }
+                        array[index] = next
+                    } else { array.remove(at:index) }
+                } else {
+                    guard depth+1 == edit.path.count else { throw conflict() }
+                    if let next = try replace(nil,edit,depth+1) {
+                        guard let obj = next as? [String: Any], obj["tag"] as? String == tag,
+                              (obj["type"] as? String ?? "") == kind else { throw conflict() }
+                        array.append(next)
+                    }
+                }
+                return array
+            }
+            throw conflict()
+        }
+        for edit in edits {
+            guard !edit.path.isEmpty, edit.path.count <= 32, seen.insert(edit.path).inserted,
+                  let changed = try replace(root,edit,0) as? [String: Any] else { throw conflict() }
+            root = changed
+        }
+        let output = try encode(root)
+        return try equal(root,decode(json)) ? json : output
+    }
+}
