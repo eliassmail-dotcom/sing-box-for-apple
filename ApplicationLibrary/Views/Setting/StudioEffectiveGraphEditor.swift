@@ -100,13 +100,15 @@ struct StudioGraphValueEditor: View {
     let title: String
     let field: String
     let onSave: (StudioGraphValue) -> Void
+    let onCommit: ((StudioGraphValue) async throws -> Void)?
+    @State private var saving = false
     @State private var draft: StudioGraphValue
     @State private var text: String
     @State private var adding = false
     @State private var error: String?
     @State private var search = ""
-    init(title: String, field: String = "", value: StudioGraphValue, onSave: @escaping (StudioGraphValue) -> Void) {
-        self.title = title; self.field = field; self.onSave = onSave
+    init(title: String, field: String = "", value: StudioGraphValue, onCommit: ((StudioGraphValue) async throws -> Void)? = nil, onSave: @escaping (StudioGraphValue) -> Void = { _ in }) {
+        self.title = title; self.field = field; self.onSave = onSave; self.onCommit = onCommit
         _draft = State(initialValue:value)
         _text = State(initialValue:(value.value as? String) ?? value.json)
     }
@@ -124,15 +126,22 @@ struct StudioGraphValueEditor: View {
     }
     private func save() {
         do {
+            let result: StudioGraphValue
             switch draft.kind {
-            case "string": onSave(try StudioGraphValue(text))
+            case "string": result = try StudioGraphValue(text)
             case "number":
-                let candidate = try StudioGraphValue(json:text)
-                guard candidate.kind == "number" else { throw NSError(domain:"ConfigStudio",code:109) }
-                onSave(candidate)
-            default: onSave(draft)
+                result = try StudioGraphValue(json:text)
+                guard result.kind == "number" else { throw NSError(domain:"ConfigStudio",code:109) }
+            default: result = draft
             }
-            dismiss()
+            if let onCommit {
+                saving = true
+                Task {
+                    defer { saving = false }
+                    do { try await onCommit(result); dismiss() }
+                    catch { self.error = error.localizedDescription }
+                }
+            } else { onSave(result); dismiss() }
         } catch { self.error = "Введите корректное число." }
     }
     private func row(_ value: Any, title: String, key: String = "") -> some View {
@@ -195,11 +204,14 @@ struct StudioGraphValueEditor: View {
             }
             if let error { Text(error).font(.footnote).foregroundStyle(.red) }
             Section {
-                Button("Готово") { save() }
+                Button(onCommit == nil ? "Готово" : "Сохранить") { save() }.disabled(saving)
+                if saving { ProgressView() }
                 Button("Отменить",role:.cancel) { dismiss() }
             }
         }
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .disabled(saving)
+        .navigationBarBackButtonHidden(saving)
         .searchable(text:$search,prompt:"Найти")
         .toolbar { if draft.array != nil && search.isEmpty { ToolbarItem(placement:.navigationBarTrailing) { EditButton() } } }
         .sheet(isPresented:$adding) {
@@ -326,8 +338,17 @@ struct StudioEffectiveSourceView: View {
     var body: some View {
         Group {
             if let snapshot {
-                StudioEffectiveGraphEditor(title:"Конфигурация источника",value:snapshot.current,focus:focus) { draft in
-                    try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:draft,revision:snapshot.revision,source:snapshot.source)
+                if let focus, let value=try? StudioGraphValue(snapshot.current.child(focus) ?? [Any]()) {
+                    let title=focus == ["route","rule_set"] ? "Наборы правил" : focus == ["route","rules"] ? "Маршрутизация" : focus == ["dns","servers"] ? "DNS-серверы" : "DNS-правила"
+                    StudioGraphValueEditor(title:title,field:focus.last ?? "",value:value,onCommit:{ edited in
+                        guard edited != value else { return }
+                        let draft=try snapshot.current.replacing(focus,with:edited)
+                        try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:draft.json,revision:snapshot.revision,source:snapshot.source)
+                    })
+                } else {
+                    StudioEffectiveGraphEditor(title:"Конфигурация источника",value:snapshot.current) { draft in
+                        try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:draft,revision:snapshot.revision,source:snapshot.source)
+                    }
                 }
             } else if let error {
                 VStack(spacing:12) { Text(error).font(.footnote); Button("Перечитать") { Task { await load() } } }.padding()
