@@ -42,42 +42,32 @@ public struct Connection: Codable, Hashable, Equatable {
             lhs.closedAt == rhs.closedAt
     }
 
+    // Search the observed route, not just the destination. Only recognized
+    // prefixes are parsed as fields, so IPv6 and host:port remain searchable.
     func performSearch(_ content: String) -> Bool {
-        for item in content.components(separatedBy: " ") {
-            let itemSep = item.components(separatedBy: ":")
-            if itemSep.count == 2 {
-                if !performSearchType(type: itemSep[0], value: itemSep[1]) {
-                    return false
+        let filters: [String: [String]] = [
+            "network": [network], "inbound": [inbound], "inbound.type": [inboundType],
+            "source": [source], "destination": [destination, displayDestination],
+            "domain": [domain], "protocol": [protocolName], "outbound": [outbound, fromOutbound],
+            "outbound.type": [outboundType], "rule": [rule], "chain": chain,
+            "ip": [String(ipVersion)], "state": [closedAt == nil ? "active" : "closed"]
+        ]
+        let exact: Set<String> = ["network", "inbound.type", "outbound.type", "ip", "state"]
+        return content.split(whereSeparator: { $0.isWhitespace }).allSatisfy { word in
+            let token = String(word)
+            if let colon = token.firstIndex(of: ":") {
+                let field = String(token[..<colon]).lowercased()
+                if let values = filters[field] {
+                    let value = String(token[token.index(after: colon)...])
+                    guard !value.isEmpty else { return false }
+                    return values.contains {
+                        exact.contains(field) ? $0.caseInsensitiveCompare(value) == .orderedSame : $0.localizedCaseInsensitiveContains(value)
+                    }
                 }
-                continue
             }
-            if !performSearchPlain(item) {
-                return false
-            }
-        }
-        return true
-    }
-
-    private func performSearchPlain(_ content: String) -> Bool {
-        destination.contains(content) ||
-            domain.contains(content)
-    }
-
-    private func performSearchType(type: String, value: String) -> Bool {
-        switch type {
-        // TODO: impl more
-        case "network":
-            return network == value
-        case "inbound":
-            return inbound.contains(value)
-        case "inbound.type":
-            return inboundType == value
-        case "source":
-            return source.contains(value)
-        case "destination":
-            return destination.contains(value)
-        default:
-            return false
+            return [destination, displayDestination, domain, outbound, fromOutbound, rule]
+                .contains { $0.localizedCaseInsensitiveContains(token) } ||
+                chain.contains { $0.localizedCaseInsensitiveContains(token) }
         }
     }
 }
