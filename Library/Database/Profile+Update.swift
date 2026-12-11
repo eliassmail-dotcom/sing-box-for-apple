@@ -34,7 +34,7 @@ public extension Profile {
         }
         let sourcePath = current.path
         let sourceURL = current.remoteURL
-        let timestamp = current.lastUpdated
+        let timestamp = current.persistedLastUpdated
         let previousContent = try await current.readAsync()
         let remoteContent = try await HTTPClient.getStringAsync(sourceURL)
         try Task.checkCancellation()
@@ -69,7 +69,7 @@ public extension Profile {
         }
         let sourcePath = current.path
         let sourceURL = current.remoteURL
-        let timestampBeforeDownload = current.lastUpdated
+        let timestampBeforeDownload = current.persistedLastUpdated
         let previousContent = try await current.readAsync()
         let overrides = await SharedPreferences.lxOverridesJSON.get()
         let remoteContent: String
@@ -93,7 +93,7 @@ public extension Profile {
         try Task.checkCancellation()
         guard let accepted = try await ProfileManager.get(profileID),
               accepted.type == .remote, accepted.path == sourcePath, accepted.remoteURL == sourceURL,
-              accepted.lastUpdated == timestampBeforeDownload,
+              accepted.persistedLastUpdated == timestampBeforeDownload,
               try await accepted.readAsync() == previousContent,
               await SharedPreferences.lxOverridesJSON.get() == overrides else {
             throw Self.remoteUpdateConflict()
