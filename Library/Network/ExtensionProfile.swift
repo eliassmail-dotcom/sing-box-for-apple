@@ -503,7 +503,9 @@ public class ExtensionProfile: ObservableObject {
             try await Task.sleep(nanoseconds: 800_000_000)
             do {
                 let reloadBegan = Date()
+                try Task.checkCancellation()
                 try await manager.loadFromPreferences()
+                try Task.checkCancellation()
                 rebindConnection()
                 DiagnosticsLog.record("vpn.recovery.reload", result: .pass, operation: operationID,
                                        durationMs: Int(Date().timeIntervalSince(reloadBegan) * 1000))
@@ -513,6 +515,7 @@ public class ExtensionProfile: ObservableObject {
                     DiagnosticsLog.record("vpn.recovery.externalConnected", result: .pass, operation: operationID)
                     return nil
                 }
+                try Task.checkCancellation()
                 guard connection?.status == .disconnected else { throw error }
                 var retryOptions = options
                 let retryAttemptID = UUID().uuidString
@@ -533,6 +536,7 @@ public class ExtensionProfile: ObservableObject {
                     throw error
                 }
             } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 let secondError = error as NSError
                 throw NSError(
                     domain: "ExtensionProfile.FirstStartRecovery",
