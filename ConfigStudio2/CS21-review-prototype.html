@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xv. • CS 2.1 — review prototype</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f4f6;--surface:#fff;--line:#e4e6eb;--ink:#17202b;--muted:#667085;--accent:#1769d2;--danger:#a42e38}
+@media(prefers-color-scheme:dark){:root{--bg:#15191f;--surface:#222831;--line:#39414d;--ink:#f3f4f6;--muted:#aab2bf;--accent:#75b5ff;--danger:#ff8f9b}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
+header{padding:18px 22px;background:var(--surface);border-bottom:1px solid var(--line);display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.brand{font-size:27px;font-weight:800;letter-spacing:-.08em}.sub{color:var(--muted);font-size:12px}
+.layout{display:grid;grid-template-columns:235px minmax(0,1fr);max-width:1180px;margin:0 auto;min-height:80vh}
+aside{padding:18px 12px;border-right:1px solid var(--line)}nav button{display:block;width:100%;text-align:left;padding:11px 12px;margin:2px 0;border:0;background:none;color:var(--ink);border-radius:8px;font:inherit;cursor:pointer}nav button.active{background:var(--surface);color:var(--accent);font-weight:650}
+main{padding:24px;min-width:0}h1{font-size:23px;margin:0 0 4px}h2{font-size:15px;margin:22px 0 8px}p{margin:6px 0;color:var(--muted)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:13px;overflow:hidden}
+.row{display:flex;align-items:center;gap:12px;padding:13px 15px;border-bottom:1px solid var(--line)}.row:last-child{border:0}.grow{flex:1;min-width:0;overflow-wrap:anywhere}.meta{font-size:12px;color:var(--muted)}.value{font-weight:550}
+button,select,input,textarea{font:inherit;color:inherit}button,select{border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:8px 11px}button{cursor:pointer}button.primary{background:var(--accent);color:white;border-color:var(--accent)}button.text{border:0;background:none;color:var(--accent);padding:4px 0;text-align:left}button:disabled,select:disabled{opacity:.55;cursor:default}
+input:not([type=checkbox]),textarea{width:100%;padding:9px;border:1px solid var(--line);border-radius:7px;background:var(--surface)}textarea{min-height:65px;resize:vertical}label.field{display:block;margin:11px 0}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:15px 0}.toolbar input{flex:1;min-width:100px}.footer{position:sticky;bottom:0;background:var(--surface);border-top:1px solid var(--line);padding:12px 20px;display:flex;gap:10px;justify-content:flex-end;align-items:center}.footer .meta{margin-right:auto}.locked{color:var(--muted)}.error{color:var(--danger)}.chip{display:inline-block;border:1px solid var(--line);border-radius:20px;padding:3px 8px;font-size:12px;margin:2px}.path{font-family:ui-monospace,monospace;font-size:12px;overflow-wrap:anywhere}
+dialog{max-width:560px;width:calc(100% - 24px);max-height:88vh;overflow:auto;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:15px;padding:22px}dialog::backdrop{background:#0007}dialog h2{margin:0 0 12px;font-size:20px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}.condition{border-left:3px solid var(--line);padding-left:12px;margin:10px 0}
+@media(max-width:680px){.layout{display:block}aside{border-right:0;border-bottom:1px solid var(--line);padding:8px}nav{display:flex;overflow:auto;gap:5px}nav button{white-space:nowrap;width:auto;padding:8px 10px}main{padding:16px 10px}.row{padding:12px 10px;gap:6px}.row select{max-width:43%;font-size:14px}header{padding:10px 14px}.footer{padding:9px 10px}.footer button{padding:7px 8px}}
+</style>
+<header><div class="brand">xv.</div><div class="grow"><b>Настройки · xv.Standard</b><div class="sub">Демонстрационные данные · не подключено к VPN · CS 2.0 / 2.1</div></div><label class="meta">Профиль <select id="profile"><option>Локальный</option><option>Удалённый</option></select></label></header>
+<div class="layout"><aside><nav id="nav"></nav></aside><main id="main"></main></div>
+<div class="footer"><span class="meta" id="status"></span><button id="discard">Отменить всё</button><button class="primary" id="apply">Проверить изменения</button></div>
+<dialog id="modal"><div id="modalContent"></div></dialog>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const clone=v=>JSON.parse(JSON.stringify(v));
+const id=()=>crypto.randomUUID?.()||String(Date.now())+"-"+Math.random();
+const initial={rules:[
+{id:"sys1",name:"Перехват DNS",locked:true,action:"hijack-dns",target:"DNS",match:{op:"or",items:[{kind:"protocol",values:["dns"]},{kind:"port",values:["53"]}]}},
+{id:"sys2",name:"Rubytech",locked:true,target:"Corp",match:{op:"or",items:[{kind:"domain_suffix",values:["corp.example.test"]}]}},
+{id:"sys3",name:"Demo CD",locked:true,target:"Demo",match:{op:"or",items:[{kind:"domain_suffix",values:["demo.example.test"]}]}},
+{id:"sys4",name:"Локальные сети / Tailscale",locked:true,target:"Системный",match:{op:"or",items:[{kind:"ip_cidr",values:["192.168.0.0/16"]}]}},
+{id:"tg",name:"Telegram",target:"Proxy",dns:"Proxy DNS",enabled:true,match:{op:"or",items:[{kind:"rule_set",values:["telegram-domains","telegram-ip"]}]}},
+{id:"apple",name:"Apple",target:"Direct",dns:"Direct DNS",enabled:true,match:{op:"or",items:[{kind:"rule_set",values:["apple-domains"]},{kind:"domain_suffix",values:["apple.com"]}]}},
+{id:"youtube",name:"YouTube",target:"Proxy",dns:"Proxy DNS",enabled:true,match:{op:"or",items:[{kind:"rule_set",values:["youtube-domains"]}]}},
+{id:"gemini",name:"Google / Gemini",target:"Gemini",dns:"Proxy DNS",enabled:true,mode:"G-Gemini",match:{op:"and",items:[{kind:"rule_set",values:["google-domains"]},{kind:"group",op:"not",items:[{kind:"domain_suffix",values:["mail.google.com"]}]}]}},
+{id:"ru",name:"Российские ресурсы",target:"Direct",dns:"Direct DNS",enabled:true,match:{op:"or",items:[{kind:"rule_set",values:["ru-domains","direct-ip","whitelist-domains"]}]}}
+],final:"Proxy",dnsFinal:"Proxy DNS",bootstrap:"System DNS",endpointDNS:"Direct DNS",schemes:[{id:"d1",name:"Direct DNS",servers:["Local DoH","System DNS"]},{id:"d2",name:"Proxy DNS",servers:["Remote DoH","Reserve DoH"]},{id:"d3",name:"Corp DNS",servers:["Corp resolver"]}],dnsServers:[{name:"Local DoH",uri:"https://dns.example.test/dns-query",detour:"Direct"},{name:"System DNS",uri:"local",detour:"Direct"},{name:"Remote DoH",uri:"https://remote.example.test/dns-query",detour:"Proxy"},{name:"Reserve DoH",uri:"https://reserve.example.test/dns-query",detour:"Proxy"},{name:"Corp resolver",uri:"udp://10.0.0.53",detour:"Corp"}],sets:["telegram-domains","telegram-ip","apple-domains","youtube-domains","google-domains","ru-domains","direct-ip","whitelist-domains"].map(t=>({tag:t,url:"https://rules.example.test/"+t+".srs",format:"binary",interval:"24h",detour:"Direct"})),nodes:[{name:"United Kingdom",variants:["Happ · VLESS · TCP","Happ · VLESS · XHTTP"],group:"Основные"},{name:"Germany",variants:["Happ · VLESS · TCP"],group:"Основные"},{name:"Russia",variants:["Happ · VLESS · REALITY"],group:"Россия"},{name:"White exit",variants:["Happ · VLESS"],group:"White"}],groups:[{name:"Основные",members:["United Kingdom","Germany"],strategy:"URLTest"},{name:"White",members:["White exit"],strategy:"Failover"},{name:"Россия",members:["Russia"],strategy:"Manual"}],strategies:[{name:"Proxy",group:"Основные",mode:"URLTest",interval:60,tolerance:50},{name:"White",group:"White",mode:"Failover",interval:60,tolerance:50},{name:"Russia",group:"Россия",mode:"Manual",interval:60,tolerance:50}],chains:[{name:"Gemini",hops:["Россия","Основные"]}],networks:{Rubytech:true,"Demo CD":false,Tailscale:"Через VPN",LocalDevVPN:true,LAN:true},transport:{SniffGuard:true,FinalMask:"extended",IPRace:false,DirectFrag:true,HybridCheck:true,MTU:1400},sources:[{name:"Happ",url:"https://provider.example.test/subscription",status:"Принят",count:4}],template:"xv.Standard"};
+let baseline=clone(initial),draft=clone(initial),page="Маршрутизация",query="";
+const pages=["Маршрутизация","DNS","Наборы правил","Узлы","Группы","Стратегии","Цепочки","Сети","Подключение","Источники","Шаблоны","Эксперт"];
+const destinations=["Direct","Proxy","White","Russia","Gemini","Reject"];
+const esc=s=>String(s??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#39;");
+const opts=(values,current)=>[...new Set([...values,current].filter(x=>x!=null))].map(x=>'<option '+(x===current?'selected':'')+'>'+esc(x)+'</option>').join("");
+const sel=(values,current,handler,locked=false)=>'<select '+(locked?'disabled ':'')+'onchange="'+handler+'">'+opts(values,current)+'</select>';
+const row=(title,desc,action)=>'<div class="row"><div class="grow"><div>'+title+'</div><div class="meta">'+desc+'</div></div>'+action+'</div>';
+const card=rows=>'<div class="card">'+rows.join("")+'</div>';
+const editButton=(name,action)=>'<button class="text" onclick="'+action+'">'+esc(name)+'</button>';
+const match=x=>!query||JSON.stringify(x).toLowerCase().includes(query.toLowerCase());
+const change=()=>{$("status").textContent=JSON.stringify(draft)===JSON.stringify(baseline)?"Нет изменений":"Есть изменения в черновике";$("apply").disabled=JSON.stringify(draft)===JSON.stringify(baseline);};
+function go(p){page=p;query="";render()}
+function set(k,v){draft[k]=v;render()}
+function render(){
+ $("nav").innerHTML=pages.map(p=>'<button class="'+(p===page?'active':'')+'" onclick="go(\''+p+'\')">'+p+'</button>').join("");
+ let h='<h1>'+page+'</h1><p>Один рабочий черновик. Показаны условные, а не реальные параметры устройства.</p>';
+ if(page==="Маршрутизация"){
+ h+='<div class="toolbar"><input placeholder="Поиск сервиса" value="'+esc(query)+'" oninput="query=this.value;renderList()"><button onclick="newRule()">+ Правило</button></div><div id="ruleList"></div>';
+ }else if(page==="DNS"){
+ h+='<h2>Назначения</h2>'+card([row("DNS при отсутствии правила","Не означает DNS для всех маршрутов",sel(draft.schemes.map(x=>x.name),draft.dnsFinal,"set('dnsFinal',this.value)")),row("Bootstrap DNS","Имена DNS-серверов",sel(draft.dnsServers.map(x=>x.name),draft.bootstrap,"set('bootstrap',this.value)")),row("DNS для адресов узлов","Подключения к прокси",sel(draft.schemes.map(x=>x.name),draft.endpointDNS,"set('endpointDNS',this.value)"))])+'<h2>Схемы и резервирование</h2>'+card(draft.schemes.map((s,i)=>row(esc(s.name),esc(s.servers.join(" → ")),editButton("Изменить","editScheme("+i+")"))))+'<h2>Серверы</h2>'+card(draft.dnsServers.map((s,i)=>row(esc(s.name),esc(s.uri+" · "+s.detour),editButton("Изменить","editRecord('dnsServers',"+i+")"))))+'<h2>Применение</h2>'+card(draft.rules.filter(r=>!r.locked).map(r=>row(esc(r.name),"Та же политика маршрутизации",sel(draft.schemes.map(x=>x.name),r.dns,"patchRule('"+r.id+"','dns',this.value)"))))+'<h2>Диагностика</h2>'+card([row("Обработка DNS","evaluate/respond/route · исходный порядок","<button onclick=\"go('Эксперт')\">Технические записи</button>")]);
+ }else if(page==="Наборы правил"){
+ h+=card(draft.sets.map((s,i)=>row(esc(s.tag),'<span class="path">'+esc(s.url)+'</span><br>'+esc(s.format+" · "+s.interval+" · через "+s.detour),editButton("Изменить","editRecord('sets',"+i+")"))));
+ }else if(page==="Узлы"){
+ h+=card(draft.nodes.map((n,i)=>row(esc(n.name),esc(n.variants.length+" подключения · "+n.group),editButton("Детали","editRecord('nodes',"+i+")"))));
+ }else if(page==="Группы"){
+ h+=card(draft.groups.map((g,i)=>row(esc(g.name),esc(g.members.join(", ")),editButton("Состав","editRecord('groups',"+i+")"))));
+ }else if(page==="Стратегии"){
+ h+=card(draft.strategies.map((s,i)=>row(esc(s.name),esc(s.group+" · "+s.interval+" с · "+s.tolerance+" мс"),sel(["Manual","URLTest","Failover","Hold","Round robin"],s.mode,"patchRecord('strategies',"+i+",'mode',this.value)")+editButton("Параметры","editRecord('strategies',"+i+")"))));
+ }else if(page==="Цепочки"){
+ h+=card(draft.chains.map((c,i)=>row(esc(c.name),esc(c.hops.map((x,j)=>(j+1)+". "+x).join(" → ")),editButton("Хопы","editRecord('chains',"+i+")"))));
+ }else if(page==="Сети"||page==="Подключение"){
+ const k=page==="Сети"?"networks":"transport", obj=draft[k];h+=card(Object.entries(obj).map(([name,value])=>row(esc(name),name==="LocalDevVPN"?"Только iOS":name==="Tailscale"?"Сохранение identity и MagicDNS":"Параметр профиля",typeof value==="boolean"?'<input type="checkbox" '+(value?"checked ":"")+'onchange="patchObject(\''+k+'\',\''+name+'\',this.checked)">':name==="Tailscale"?sel(["Выкл.","Напрямую","Через VPN"],value,"patchObject('"+k+"','"+name+"',this.value)"):'<input style="width:105px" value="'+esc(value)+'" onchange="patchObject(\''+k+'\',\''+name+'\',typeof '+JSON.stringify(value)+'===\'number\'?Number(this.value):this.value)">')));
+ }else if(page==="Источники"){
+ h+=card(draft.sources.map((s,i)=>row(esc(s.name),esc(s.status+" · "+s.count+" логических узла"),editButton("Источник","editRecord('sources',"+i+")"))))+'<p>Обновление источника — отдельная операция: проверить и слияние пользовательских изменений, затем применить.</p>';
+ }else if(page==="Шаблоны"){
+ h+=card([row("Текущий шаблон","Независимый базовый слой",sel(["xv.Standard","Копия шаблона"],draft.template,"set('template',this.value)")),row("Пользовательские изменения","Не перезаписывают источник","<button onclick=\"review()\">Diff</button>")]);
+ }else h+='<h2>Источник · effective · running</h2><p>Ниже — модель демонстрации, не sing-box JSON и не данные реального устройства.</p><div class="card" style="padding:12px"><pre>'+esc(JSON.stringify(draft,null,2))+'</pre></div>';
+ $("main").innerHTML=h;if(page==="Маршрутизация")renderList();change();
+}
+function renderList(){
+ $("ruleList").innerHTML=card(draft.rules.filter(match).map(r=>{
+ const detail=(r.mode?r.mode+" · ":"")+r.match.op.toUpperCase()+" · "+r.match.items.length+" условий"+(r.dns?" · "+r.dns:"")+(r.enabled===false?" · выключено":"");
+ return row(editButton((r.locked?"🔒 ":"")+r.name,"editRule('"+r.id+"')"),esc(detail),sel(destinations,r.target,"patchRule('"+r.id+"','target',this.value)",r.locked));
+ }))+ '<h2>По умолчанию</h2>'+card([row("Остальной трафик","route.final",sel(destinations,draft.final,"set('final',this.value)"))]);
+}
+function patchRule(i,k,v){let r=draft.rules.find(x=>x.id===i);if(!r||r.locked)return;r[k]=v;render()}
+function patchRecord(k,i,f,v){draft[k][i][f]=v;render()}
+function patchObject(k,f,v){draft[k][f]=v;render()}
+let temp=null;
+function modal(h){$("modalContent").innerHTML=h;$("modal").showModal()}
+function closeModal(){temp=null;$("modal").close()}
+function newRule(){temp={id:id(),name:"Новое правило",target:"Proxy",dns:"Proxy DNS",enabled:true,match:{op:"or",items:[]}};drawRule(true)}
+function editRule(i){temp=clone(draft.rules.find(x=>x.id===i));drawRule(false)}
+function drawRule(isNew){
+ const r=temp,locked=r.locked===true,dis=locked?"disabled":"";
+ const field=(title,k)=>'<label class="field">'+title+'<input '+dis+' value="'+esc(r[k])+'" oninput="temp[\''+k+'\']=this.value"></label>';
+ const items=r.match.items.map((c,i)=>'<div class="condition"><b>'+esc(c.kind==="group"?"Вложенная группа "+c.op:c.kind)+'</b>'+(c.kind==="group"?'<pre>'+esc(JSON.stringify(c,null,2))+'</pre>':'<textarea '+dis+' oninput="temp.match.items['+i+'].values=this.value.split(\'\\n\')">'+esc(c.values.join("\n"))+'</textarea>')+(locked?'':'<button onclick="temp.match.items.splice('+i+',1);drawRule('+isNew+')">Удалить условие</button>')+'</div>').join("");
+ const actions=locked?'':'<button onclick="saveRule('+isNew+')" class="primary">Готово</button> <button onclick="removeRule(\''+r.id+'\')" '+(isNew?'disabled':'')+'>Удалить правило</button> <button onclick="moveRule(\''+r.id+'\',-1)" '+(isNew?'disabled':'')+'>↑</button> <button onclick="moveRule(\''+r.id+'\',1)" '+(isNew?'disabled':'')+'>↓</button>';
+ const html='<h2>'+esc(r.name)+'</h2>'+field("Название","name")+'<div class="toolbar"><label>Включено <input type="checkbox" '+(r.enabled!==false?'checked ':'')+dis+' onchange="temp.enabled=this.checked"></label></div><label class="field">Маршрут '+sel(destinations,r.target,"temp.target=this.value",locked)+'</label><label class="field">DNS '+sel(draft.schemes.map(x=>x.name),r.dns,"temp.dns=this.value",locked)+'</label><label class="field">Совпадение '+sel(["or","and"],r.match.op,"temp.match.op=this.value",locked)+'</label>'+items+(locked?'':'<div class="toolbar"><select id="kind">'+opts(["domain","domain_suffix","ip_cidr","port","protocol","rule_set"],"domain_suffix")+'</select><button onclick="temp.match.items.push({kind:document.getElementById(\'kind\').value,values:[\'\']});drawRule('+isNew+')">+ Условие</button></div>')+'<div class="toolbar">'+actions+'<button onclick="closeModal()">Отмена</button></div>';
+ if($("modal").open)$("modalContent").innerHTML=html;else modal(html);
+}
+function saveRule(isNew){if(!temp.name.trim()||!temp.match.items.length||temp.match.items.some(c=>c.kind!=="group"&&!c.values.some(v=>v.trim()))){alert("Укажите название и условия");return}if(isNew)draft.rules.push(temp);else draft.rules=draft.rules.map(x=>x.id===temp.id?temp:x);closeModal();render()}
+function removeRule(i){draft.rules=draft.rules.filter(r=>r.id!==i||r.locked);closeModal();render()}
+function moveRule(i,d){const a=draft.rules.findIndex(r=>r.id===i),b=a+d;if(a<0||b<0||b>=draft.rules.length||draft.rules[a].locked||draft.rules[b].locked)return;[draft.rules[a],draft.rules[b]]=[draft.rules[b],draft.rules[a]];closeModal();render()}
+function editScheme(i){editRecord("schemes",i)}
+let recordKey,recordIndex;
+function editRecord(k,i){recordKey=k;recordIndex=i;temp=clone(draft[k][i]);const h=Object.entries(temp).map(([f,v])=>'<label class="field">'+esc(f)+(Array.isArray(v)?'<textarea oninput="temp[\''+f+'\']=this.value.split(\'\\n\')">'+esc(v.join("\n"))+'</textarea>':'<input value="'+esc(v)+'" oninput="temp[\''+f+'\']='+ (typeof v==="number"?"Number(this.value)":"this.value")+'">')+'</label>').join("");modal('<h2>'+esc(temp.name||temp.tag)+'</h2>'+h+'<div class="toolbar"><button class="primary" onclick="saveRecord()">Готово</button><button onclick="closeModal()">Отмена</button></div>')}
+function saveRecord(){draft[recordKey][recordIndex]=temp;closeModal();render()}
+function review(){const sections=Object.keys(draft).filter(k=>JSON.stringify(draft[k])!==JSON.stringify(baseline[k]));modal('<h2>Проверка черновика</h2><p>Демонстрация diff. Реальное приложение должно проверить ссылки, циклы, защиту и конфигурацию ядром до сохранения.</p>'+card(sections.map(k=>row(esc(k),"Изменённый раздел","")))+ '<div class="toolbar"><button class="primary" onclick="baseline=clone(draft);closeModal();render()">Подтвердить в демонстрации</button><button onclick="closeModal()">Назад</button></div>')}
+$("apply").onclick=review;$("discard").onclick=()=>{draft=clone(baseline);render()};$("profile").onchange=()=>{if(JSON.stringify(draft)!==JSON.stringify(baseline)){alert("В реальном приложении сначала применить или отменить черновик");return}render()};render();
+</script></html>
