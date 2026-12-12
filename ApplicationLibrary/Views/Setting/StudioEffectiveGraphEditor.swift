@@ -72,7 +72,7 @@ private struct StudioGraphAddView: View {
     @State private var kind = "string"
     private var valid: Bool { !needsKey || (!key.isEmpty && !existing.contains(key) && !["__proto__","constructor","prototype"].contains(key)) }
     var body: some View {
-        NavigationStack {
+        NavigationView {
             Form {
                 if needsKey { TextField("Имя параметра",text:$key).textInputAutocapitalization(.never).autocorrectionDisabled() }
                 Picker("Тип значения",selection:$kind) {
@@ -88,7 +88,7 @@ private struct StudioGraphAddView: View {
                 }.disabled(!valid)
             }.navigationTitle("Добавление")
                 .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Отмена") { dismiss() } } }
-        }
+        }.navigationViewStyle(.stack)
     }
 }
 
@@ -198,7 +198,7 @@ struct StudioGraphValueEditor: View {
                     } else if StudioDocumentFormatter.isSensitiveKey(field) {
                         SecureField("Значение",text:$text).textInputAutocapitalization(.never).autocorrectionDisabled()
                     } else {
-                        TextField("Значение",text:$text,axis:.vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("Значение",text:$text).textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                 }
             }
