@@ -247,10 +247,82 @@ public enum LXStudioRouteProjection {
             }
         }
     }
+    /// For xv. profiles the unconditional private fallback is the last
+    /// mandatory system rule. Before it, do not infer editability from fields.
+    /// For other imported profiles only the previously recognized public SRS
+    /// subset is editable; unknown ordering is never treated as provenance.
+    public static func systemBoundary(_ rules: [Any]) -> Int? {
+        let matches = rules.indices.filter { i in
+            guard let rule = rules[i] as? [String:Any] else { return false }
+            return rule["ip_is_private"] as? Bool == true &&
+                (rule["action"] as? String ?? "route") == "route" &&
+                rule["outbound"] as? String == "direct" &&
+                Set(rule.keys).isSubset(of:["ip_is_private","action","outbound","type"])
+        }
+        guard matches.count == 1, let boundary = matches.first,
+              rules.prefix(boundary).contains(where: { ($0 as? [String:Any])?["action"] as? String == "hijack-dns" }),
+              rules.prefix(boundary).contains(where: { ($0 as? [String:Any])?["clash_mode"] as? String == "Global" }) else { return nil }
+        return boundary
+    }
+
+    public static let editableMatchFields: Set<String> = ["domain","domain_suffix","domain_keyword","domain_regex","ip_cidr","source_ip_cidr","port","port_range","protocol","network","rule_set","clash_mode"]
+    private static let protectedFamilies = ["corp","tailscale","localdev","bootstrap","private","lan","sso"]
+    public static func isOrdinaryScope(_ scope: [String:Any], depth: Int = 0) -> Bool {
+        guard depth < 16 else { return false }
+        let type = scope["type"] as? String ?? "default"
+        if type == "logical" {
+            guard Set(scope.keys).isSubset(of:["type","mode","rules","invert"]),
+                  ["and","or"].contains(scope["mode"] as? String ?? ""),
+                  let children = scope["rules"] as? [[String:Any]], !children.isEmpty else { return false }
+            return children.allSatisfy { isOrdinaryScope($0,depth:depth+1) }
+        }
+        guard type == "default",
+              Set(scope.keys).isSubset(of:editableMatchFields.union(["type","invert"])),
+              !Set(scope.keys).isDisjoint(with:editableMatchFields) else { return false }
+        if scope["clash_mode"] as? String == "Direct" || scope["clash_mode"] as? String == "Global" { return false }
+        if scope["source_ip_cidr"] != nil || scope["protocol"] != nil { return false }
+        if ruleSets(scope).contains(where: { tag in
+            protectedFamilies.contains { family in
+                let t=tag.lowercased();return t==family || t.hasPrefix(family+"-") || t.hasPrefix(family+"_")
+            }
+        }) { return false }
+        return true
+    }
+
+    public static func isProtected(_ rules: [Any], index: Int, endpoints: Set<String>) -> Bool {
+        guard rules.indices.contains(index), let rule = rules[index] as? [String:Any] else { return true }
+        guard let boundary=systemBoundary(rules) else { return isProtected(rule,endpoints:endpoints) }
+        guard index > boundary else { return true }
+        let action=rule["action"] as? String ?? "route"
+        guard ["route","reject"].contains(action),
+              action == "reject" || (rule["outbound"] as? String).map({ !endpoints.contains($0) && $0 != "tailscale" }) == true else { return true }
+        let scope=rule.filter { !["action","outbound"].contains($0.key) }
+        return !isOrdinaryScope(scope)
+    }
+
+    public static func validateOrdinaryRule(_ rule: [String:Any], available: Set<String>, endpoints: Set<String>) throws {
+        let action=rule["action"] as? String ?? "route"
+        guard ["route","reject"].contains(action), isOrdinaryScope(rule.filter{ !["action","outbound"].contains($0.key) }),
+              action == "reject" ? rule["outbound"] == nil : (rule["outbound"] as? String).map({available.contains($0) && !endpoints.contains($0) && $0 != "tailscale"}) == true else {
+            throw NSError(domain:"ConfigStudio",code:217,userInfo:[NSLocalizedDescriptionKey:"Укажите непустое условие и допустимое действие; системные условия защищены."])
+        }
+    }
+
+    /// Keep a move inside its contiguous editable region. It may not cross a
+    /// protected record, even if a future generator introduces one after the boundary.
+    public static func move(_ rules: [Any], index: Int, direction: Int, endpoints: Set<String>) throws -> [Any] {
+        let next=index+direction
+        guard abs(direction)==1, rules.indices.contains(index), rules.indices.contains(next),
+              !isProtected(rules,index:index,endpoints:endpoints), !isProtected(rules,index:next,endpoints:endpoints) else {
+            throw NSError(domain:"ConfigStudio",code:218,userInfo:[NSLocalizedDescriptionKey:"Нельзя менять порядок через защищённое правило."])
+        }
+        var result=rules;result.swapAt(index,next);return result
+    }
+
     public static func retarget(_ rules: [Any], index: Int, ruleSet: String?, target: String,
                                 available: Set<String>, endpoints: Set<String>) throws -> [Any] {
         guard rules.indices.contains(index), let rule = rules[index] as? [String: Any],
-              !isProtected(rule, endpoints: endpoints), available.contains(target),
+              !isProtected(rules, index: index, endpoints: endpoints), available.contains(target),
               !endpoints.contains(target), let previous = rule["outbound"] as? String else {
             throw NSError(domain: "ConfigStudio", code: 210, userInfo: [NSLocalizedDescriptionKey: "Правило защищено или назначение недоступно."])
         }

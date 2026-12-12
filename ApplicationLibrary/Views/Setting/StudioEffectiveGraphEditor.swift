@@ -224,6 +224,164 @@ struct StudioGraphValueEditor: View {
 }
 
 
+
+/// Editable matcher tree. IDs are local to the edit session; no synthetic
+/// identifiers or presentation metadata are emitted into sing-box.
+private struct StudioMatchDraft: Identifiable {
+    let id = UUID()
+    var raw: [String:Any]
+    var fields: [String:String]
+    var children: [StudioMatchDraft]
+    var logical: Bool
+    var mode: String
+    var inverted: Bool
+    init(_ raw: [String:Any]) {
+        self.raw=raw
+        logical=raw["type"] as? String == "logical"
+        mode=raw["mode"] as? String ?? "and"
+        inverted=raw["invert"] as? Bool ?? false
+        children=(raw["rules"] as? [[String:Any]] ?? []).map(StudioMatchDraft.init)
+        fields=[:]
+        for key in LXStudioRouteProjection.editableMatchFields {
+            if let value=raw[key] {
+                fields[key]=(value as? [Any] ?? [value]).map{String(describing:$0)}.joined(separator:"\n")
+            }
+        }
+    }
+    mutating func wrap() {
+        let old=self
+        self=StudioMatchDraft(["type":"logical","mode":"and"])
+        children=[old]
+    }
+    func compiled() throws -> [String:Any] {
+        var next=raw
+        if inverted != (raw["invert"] as? Bool ?? false) { next["invert"]=inverted }
+        if logical {
+            guard !children.isEmpty else { throw invalid("Добавьте условие в логическую группу.") }
+            next["type"]="logical"; next["mode"]=mode
+            next["rules"]=try children.map { try $0.compiled() }
+        } else {
+            for key in LXStudioRouteProjection.editableMatchFields {
+                guard let text=fields[key] else { next.removeValue(forKey:key);continue }
+                if let original=raw[key],text==(original as? [Any] ?? [original]).map({String(describing:$0)}).joined(separator:"\n") { continue }
+                let values=text.components(separatedBy:.newlines).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{ !$0.isEmpty }
+                guard !values.isEmpty else { throw invalid("Заполните условие «"+StudioHumanFields.label(key)+"».") }
+                if key=="port" {
+                    let numbers=values.compactMap(Int.init)
+                    guard numbers.count==values.count,numbers.allSatisfy({ (1...65535).contains($0) }) else { throw invalid("Порт должен быть числом от 1 до 65535.") }
+                    next[key]=raw[key] is NSNumber && numbers.count==1 ? numbers[0] as Any : numbers as Any
+                } else if key=="domain_regex" {
+                    for pattern in values { _ = try NSRegularExpression(pattern:pattern) }
+                    next[key]=raw[key] is String && values.count==1 ? values[0] as Any : values as Any
+                } else {
+                    next[key]=raw[key] is String && values.count==1 ? values[0] as Any : values as Any
+                }
+            }
+        }
+        return next
+    }
+    private func invalid(_ message:String) -> NSError {
+        NSError(domain:"ConfigStudio",code:219,userInfo:[NSLocalizedDescriptionKey:message])
+    }
+}
+@MainActor
+private struct StudioMatchTreeView: View {
+    @Binding var node: StudioMatchDraft
+    let depth:Int
+    let ruleSets:[String]
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            if node.logical {
+                Picker("Совпадение",selection:$node.mode) { Text("Все (AND)").tag("and");Text("Любое (OR)").tag("or") }
+                    .pickerStyle(.segmented)
+                ForEach($node.children) { $child in
+                    VStack(alignment:.leading,spacing:6) {
+                        AnyView(StudioMatchTreeView(node:$child,depth:depth+1,ruleSets:ruleSets))
+                        Button(role:.destructive) { node.children.removeAll{$0.id==child.id} } label:{Label("Удалить условие",systemImage:"minus.circle")}
+                    }.padding(9).background(Color.secondary.opacity(0.06)).cornerRadius(8)
+                }
+                if depth < 12 {
+                    Button { node.children.append(StudioMatchDraft([:])) } label:{Label("Условие",systemImage:"plus")}
+                    Button { node.children.append(StudioMatchDraft(["type":"logical","mode":"and","rules":[[String:Any]()]])) } label:{Label("Вложенная группа",systemImage:"plus")}
+                }
+            } else {
+                ForEach(node.fields.keys.sorted(),id:\.self) { key in
+                    VStack(alignment:.leading,spacing:4) {
+                        HStack {
+                            Text(StudioHumanFields.label(key)).font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button(role:.destructive) { node.fields.removeValue(forKey:key) } label:{Image(systemName:"minus.circle")}.buttonStyle(.borderless)
+                        }
+                        TextEditor(text:Binding(get:{node.fields[key] ?? ""},set:{node.fields[key]=$0}))
+                            .frame(minHeight:60).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        if key=="rule_set" {
+                            Menu("Выбрать набор") {
+                                ForEach(ruleSets,id:\.self) { tag in
+                                    Button(tag) {
+                                        var current=(node.fields[key] ?? "").components(separatedBy:.newlines).filter{ !$0.isEmpty }
+                                        if !current.contains(tag){current.append(tag)}
+                                        node.fields[key]=current.joined(separator:"\n")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Menu("Добавить условие") {
+                    ForEach(LXStudioRouteProjection.editableMatchFields.subtracting(["source_ip_cidr","protocol"]).sorted().filter{node.fields[$0]==nil},id:\.self) { key in
+                        Button(StudioHumanFields.label(key)){node.fields[key]=""}
+                    }
+                }
+                if depth<12 { Button("Объединить в логическую группу"){node.wrap()} }
+            }
+            Toggle("Инвертировать (NOT)",isOn:$node.inverted)
+        }.buttonStyle(.borderless)
+    }
+}
+@MainActor
+private struct StudioRouteRuleEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let title:String
+    let targets:[String]
+    let endpoints:Set<String>
+    let ruleSets:[String]
+    let onSave:(StudioGraphValue)->Void
+    @State private var match:StudioMatchDraft
+    @State private var action:String
+    @State private var target:String
+    @State private var error:String?
+    init(title:String,value:StudioGraphValue,targets:[String],endpoints:Set<String>,ruleSets:[String],onSave:@escaping(StudioGraphValue)->Void){
+        self.title=title;self.targets=targets;self.endpoints=endpoints;self.ruleSets=ruleSets;self.onSave=onSave
+        let raw=value.object ?? [:]
+        _match=State(initialValue:StudioMatchDraft(raw.filter{!["action","outbound"].contains($0.key)}))
+        _action=State(initialValue:raw["action"] as? String ?? "route")
+        _target=State(initialValue:raw["outbound"] as? String ?? targets.first ?? "")
+    }
+    var body:some View {
+        Form {
+            Section("Назначение") {
+                Picker("Действие",selection:$action){Text("Маршрут").tag("route");Text("Блокировать").tag("reject")}
+                if action=="route" { Picker("Через",selection:$target){ForEach(Array(Set(targets+[target])).sorted(),id:\.self){Text($0).tag($0)}} }
+                Text("Редактируется целое исполняемое правило. Условия исходного правила и их порядок сохраняются, пока вы их явно не измените.").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Условия") {StudioMatchTreeView(node:$match,depth:0,ruleSets:ruleSets)}
+            if let error {Text(error).foregroundStyle(.red).font(.footnote)}
+            Section {
+                Button("Готово"){
+                    do {
+                        var result=try match.compiled()
+                        result["action"]=action
+                        if action=="route"{result["outbound"]=target}
+                        try LXStudioRouteProjection.validateOrdinaryRule(result,available:Set(targets),endpoints:endpoints)
+                        onSave(try StudioGraphValue(result));dismiss()
+                    } catch {self.error=error.localizedDescription}
+                }
+                Button("Отменить",role:.cancel){dismiss()}
+            }
+        }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 @MainActor
 private struct StudioSettingsCollection: View {
     @Environment(\.dismiss) private var dismiss
@@ -259,6 +417,8 @@ private struct StudioSettingsCollection: View {
         [["route","rules"],["route","rule_set"],["dns","servers"],["dns","rules"],["outbounds"]].contains(path)
     }
     private var routing: Bool { path == ["route","rules"] }
+    private var availableSets:[String] { (draft.child(["route","rule_set"]) as? [[String:Any]] ?? []).compactMap{$0["tag"] as? String}.sorted() }
+    private var canAddRule:Bool { routing && LXStudioRouteProjection.systemBoundary(records) != nil && !targets.isEmpty }
     private var dnsRules: Bool { path == ["dns","rules"] }
     private var ruleSets: Bool { path == ["route","rule_set"] }
     private var topology: Bool { path == ["outbounds"] }
@@ -322,10 +482,22 @@ private struct StudioSettingsCollection: View {
     private func showRecord(_ index: Int, _ rule: [String:Any], _ title: String, writable: Bool) {
         if let value = try? StudioGraphValue(rule) { editing = Record(id:index,value:value,title:title,writable:writable) }
     }
+    private func editRoute(_ index:Int) -> Bool { !LXStudioRouteProjection.isProtected(records,index:index,endpoints:endpoints) }
+    private func addRoute() {
+        guard canAddRule, let target=targets.first, let value=try? StudioGraphValue(["action":"route","outbound":target,"domain":[String]()]) else{return}
+        editing=Record(id:records.count,value:value,title:"Новое правило",writable:true)
+    }
+    private func moveRoute(_ index:Int,_ direction:Int) {
+        do { replace(try LXStudioRouteProjection.move(records,index:index,direction:direction,endpoints:endpoints)) }
+        catch {self.error=error.localizedDescription}
+    }
+    private func removeRoute(_ index:Int) {
+        guard editRoute(index) else{return};var next=records;next.remove(at:index);replace(next)
+    }
     private func routeRow(_ index: Int, _ rule: [String:Any], set: String?) -> some View {
         let title = set.map(name) ?? conditionTitle(rule,index:index)
         let target = rule["outbound"] as? String
-        let locked = LXStudioRouteProjection.isProtected(rule,endpoints:endpoints)
+        let locked = !editRoute(index)
         let detail = "№\(index + 1) · " + (set ?? StudioGraphValue.detail(rule))
         return Group {
             if match(title,detail + (target ?? "")) {
@@ -333,7 +505,7 @@ private struct StudioSettingsCollection: View {
                     Button { showRecord(index,rule,conditionTitle(rule,index:index),writable:!locked) } label: {
                         VStack(alignment:.leading,spacing:3) {
                             Text(title).foregroundStyle(.primary)
-                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            Text(detail + (set != nil && LXStudioRouteProjection.ruleSets(rule).count>1 ? " · общие условия" : "")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                         }.frame(maxWidth:.infinity,alignment:.leading)
                     }.buttonStyle(.plain)
                     if locked || target == nil {
@@ -360,6 +532,14 @@ private struct StudioSettingsCollection: View {
                             }.font(.subheadline)
                         }.buttonStyle(.borderless)
                         .accessibilityLabel("Маршрут · " + title)
+                    }
+                }
+                .contextMenu {
+                    if !locked {
+                        Button { moveRoute(index,-1) } label:{Label("Выше",systemImage:"arrow.up")}
+                        Button { moveRoute(index,1) } label:{Label("Ниже",systemImage:"arrow.down")}
+                        Button { if let value=try? StudioGraphValue(rule){editing=Record(id:records.count,value:value,title:"Копия правила",writable:true)} } label:{Label("Копировать",systemImage:"plus.square.on.square")}
+                        Button(role:.destructive){ removeRoute(index) } label:{Label("Удалить целое правило",systemImage:"trash")}
                     }
                 }
             }
@@ -516,6 +696,7 @@ private struct StudioSettingsCollection: View {
                         Text("№\(index+1) · техническая запись").foregroundStyle(.secondary)
                     }
                 }
+                if canAddRule { Button(action:addRoute){Label("Добавить правило",systemImage:"plus")} }
             } header: {
                 Text(routing || dnsRules ? "Порядок исполнения" : "Ресурсы")
             } footer: {
@@ -543,8 +724,15 @@ private struct StudioSettingsCollection: View {
         .disabled(busy).navigationBarBackButtonHidden(busy)
         .sheet(item:$editing) { item in
             NavigationView {
-                StudioSettingsRecord(title:item.title,value:item.value,path:path,writable:item.writable) { value in
-                    replaceRecord(item.id,value)
+                if routing && item.writable {
+                    StudioRouteRuleEditor(title:item.title,value:item.value,targets:targets,endpoints:endpoints,ruleSets:availableSets) { value in
+                        if item.id == records.count { replace(records+[value.value]) }
+                        else if editRoute(item.id) { replaceRecord(item.id,value) }
+                    }
+                } else {
+                    StudioSettingsRecord(title:item.title,value:item.value,path:path,writable:item.writable) { value in
+                        replaceRecord(item.id,value)
+                    }
                 }
             }.navigationViewStyle(.stack)
         }
@@ -780,8 +968,6 @@ struct StudioEffectiveGraphEditor: View {
         (["endpoints"],"Endpoints · корпоративные и Tailscale","building.2"),
         (["inbounds"],"Входы · TUN и локальные сети","arrow.down.to.line"),
         (["http_clients"],"HTTP-клиенты","network"),
-        (["route"],"Все параметры маршрутизации","map"),
-        (["dns"],"Все параметры DNS","globe"),
         (["experimental"],"API и кэш","gearshape"),
         (["lx"],"Параметры LX","bolt.horizontal")
     ]
@@ -825,7 +1011,7 @@ struct StudioEffectiveGraphEditor: View {
             }
             if profileTools {
                 Section("Источники и инструменты") {
-                    NavigationLink { CS01WorkspaceView() } label: { Label("Источники и узлы",systemImage:"square.stack.3d.up") }
+                    NavigationLink { CS01WorkspaceView() } label: { Label("Источники, узлы и шаблоны",systemImage:"square.stack.3d.up") }
                     NavigationLink { LocalGeneratorView() } label: { Label("Локальная генерация",systemImage:"slider.horizontal.3") }
                     NavigationLink { LXRuntimeSettingsView() } label: { Label("Стратегии и устойчивость LX",systemImage:"bolt.shield") }
                     // Legacy per-field editor is not a second primary settings path.

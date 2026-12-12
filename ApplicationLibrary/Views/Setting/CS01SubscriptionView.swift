@@ -519,14 +519,7 @@ struct CS01WorkspaceView: View {
                 Section("Конфигурация") {
                     NavigationLink { StudioEffectiveSourceView(session:session) } label: { Label("Все настройки конфигурации",systemImage:"slider.horizontal.3") }
                         .disabled(!session.ready || session.busy || openingSource)
-                    NavigationLink { StudioEffectiveSourceView(session:session,focus:["route","rule_set"]) } label: { Label("Наборы правил",systemImage:"list.bullet.rectangle") }
-                        .disabled(!session.ready || session.busy || openingSource)
-                    NavigationLink { StudioEffectiveSourceView(session:session,focus:["route","rules"]) } label: { Label("Маршрутизация",systemImage:"arrow.triangle.branch") }
-                        .disabled(!session.ready || session.busy || openingSource)
-                    NavigationLink { StudioEffectiveSourceView(session:session,focus:["dns","servers"]) } label: { Label("DNS-серверы",systemImage:"network") }
-                        .disabled(!session.ready || session.busy || openingSource)
-                    NavigationLink { StudioEffectiveSourceView(session:session,focus:["dns","rules"]) } label: { Label("DNS-правила",systemImage:"globe") }
-                        .disabled(!session.ready || session.busy || openingSource)
+                    Text("Настройки источника применяются к будущей генерации профилей этого источника. Индивидуальные изменения действующего VPN находятся в настройках профиля.").font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Исходные политики генератора") {
                     Text("Дополнительные политики и шаблоны прежних версий. Они сохраняются при миграции; для редактирования фактических значений используйте конфигурацию выше.").font(.caption).foregroundStyle(.secondary)

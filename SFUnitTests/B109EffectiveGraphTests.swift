@@ -86,5 +86,21 @@ final class B109EffectiveGraphTests: XCTestCase {
         let duplicate=try LXEffectiveGraph.encode(["route":["rules":old+[old[0]]]])
         XCTAssertThrowsError(try LXEffectiveGraph.apply(duplicate,edits:edits))
     }
+    func testOrdinaryRulesAfterSystemBoundaryAndLogicalCRUD() throws {
+        let system:[[String:Any]] = [["action":"sniff"],["action":"hijack-dns"],["clash_mode":"Global","action":"route","outbound":"proxy"],["ip_is_private":true,"action":"route","outbound":"direct"]]
+        let user:[String:Any] = ["type":"logical","mode":"and","rules":[["domain_suffix":["example.org"]],["port":[443],"invert":true]],"action":"route","outbound":"proxy"]
+        let normal:[String:Any] = ["domain":["example.net"],"action":"reject"]
+        let all:[Any]=system+[user,normal]
+        XCTAssertEqual(LXStudioRouteProjection.systemBoundary(all),3)
+        XCTAssertTrue(LXStudioRouteProjection.isProtected(all,index:3,endpoints:[]))
+        XCTAssertFalse(LXStudioRouteProjection.isProtected(all,index:4,endpoints:[]))
+        XCTAssertFalse(LXStudioRouteProjection.isProtected(all,index:5,endpoints:[]))
+        try LXStudioRouteProjection.validateOrdinaryRule(user,available:["proxy"],endpoints:[])
+        try LXStudioRouteProjection.validateOrdinaryRule(normal,available:["proxy"],endpoints:[])
+        XCTAssertThrowsError(try LXStudioRouteProjection.validateOrdinaryRule(["action":"route","outbound":"proxy"],available:["proxy"],endpoints:[]))
+        XCTAssertThrowsError(try LXStudioRouteProjection.move(all,index:4,direction:-1,endpoints:[]))
+        let moved=try LXStudioRouteProjection.move(all,index:4,direction:1,endpoints:[])
+        XCTAssertEqual(try LXEffectiveGraph.encode(moved),try LXEffectiveGraph.encode(system+[normal,user]))
+    }
 }
 #endif
