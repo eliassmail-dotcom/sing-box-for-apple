@@ -459,7 +459,7 @@ public enum LXStudioDNSProjection {
                 if !valid{break}
                 servers.append(server);tags.append(expectedTag);cursor+=3
             }
-            guard valid,!tags.isEmpty,cursor<items.count,items[cursor]["action"] as? String=="route",
+            guard valid,!tags.isEmpty,cursor<items.count,items[cursor]["action"] as? String=="route",items[cursor]["tag"]==nil,
                   let last=items[cursor]["server"] as? String,items[cursor]["timeout"] as? String==timeout,
                   same(scope(items[cursor]),conditions) else{i+=1;continue}
             servers.append(last)
@@ -468,7 +468,7 @@ public enum LXStudioDNSProjection {
             let external=tags.contains{tag in outside.contains{references($0,tag:tag)||$0["tag"] as? String==tag}}
             let key=id.lowercased()
             let protected=key.contains("bootstrap") || key.contains("corp") || key.contains("tailscale") || key.contains("localdev") ||
-                servers.contains{["local","corp-dns","corp-dns-dynamic","tailscale-dns"].contains($0)}
+                servers.contains{let key=$0.lowercased();return key=="local" || key.hasPrefix("corp-") || key.hasPrefix("tailscale-") || key.hasPrefix("bootstrap-") }
             // Unqualified cascade must be terminal; otherwise it shadows
             // subsequent policies and is not an ordinary default binding.
             let writable = !protected && !external && (conditions.isEmpty ? cursor==items.count-1:true) && firstServer==servers.first

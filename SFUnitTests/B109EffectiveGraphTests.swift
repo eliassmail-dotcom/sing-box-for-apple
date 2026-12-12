@@ -130,6 +130,8 @@ final class B109EffectiveGraphTests: XCTestCase {
         XCTAssertEqual(result.count,7)
         XCTAssertEqual(LXStudioDNSProjection.cascades(result).first?.servers,["B","A","C"])
         XCTAssertEqual(LXStudioDNSProjection.cascades(result).first?.timeout,"2s")
+        var taggedFinal=final;taggedFinal["tag"]="preserve-me"
+        XCTAssertTrue(LXStudioDNSProjection.cascades([a,ok,nx,taggedFinal]).isEmpty)
         let foreign:[Any]=rules+[["action":"respond","match_response":"dns-eval-apple"]]
         XCTAssertThrowsError(try LXStudioDNSProjection.replace(foreign,id:"dns-eval-apple",servers:["A","C"],timeout:"3s",available:["A","B","C"]))
     }
