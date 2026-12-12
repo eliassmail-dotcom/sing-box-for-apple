@@ -90,6 +90,63 @@ public enum LXEffectiveGraph {
         try walk([],old,new)
         return result
     }
+
+    /// A conservative three-way merge for an ordered untagged rule program.
+    /// Supports independent replacements, and one explicit split of a pure
+    /// OR rule_set rule. Never guesses a source identity or changes its order.
+    /// Existing serialized edits remain wire-compatible with older releases.
+    private static func rebaseRules(_ before: [Any], _ after: [Any], _ current: [Any],
+                                    layer: String) throws -> [Any]? {
+        guard before.count <= 4096, after.count <= 4096, current.count <= 4096,
+              before.allSatisfy({ $0 is [String: Any] }), after.allSatisfy({ $0 is [String: Any] }),
+              current.allSatisfy({ $0 is [String: Any] }) else { return nil }
+        let b = try before.map(encode), a = try after.map(encode), c = try current.map(encode)
+        var operations: [(Int, [Any], [String])] = []
+        if b.count == a.count {
+            let oldPositions = Dictionary(grouping: b.indices, by: { b[$0] })
+            let newPositions = Dictionary(grouping: a.indices, by: { a[$0] })
+            for i in b.indices where b[i] != a[i] {
+                // A reordered existing rule is not a replacement.
+                guard oldPositions[b[i]]?.count == 1, newPositions[a[i]]?.count == 1,
+                      oldPositions[a[i]] == nil, newPositions[b[i]] == nil else { return nil }
+                operations.append((i,[after[i]],[a[i]]))
+            }
+        } else if layer == "route", a.count == b.count + 1 {
+            var start = 0
+            while start < b.count && b[start] == a[start] { start += 1 }
+            guard start < b.count, start + 1 < a.count,
+                  Array(b.dropFirst(start+1)) == Array(a.dropFirst(start+2)),
+                  let original = before[start] as? [String:Any],
+                  let selected = after[start] as? [String:Any],
+                  let target = selected["outbound"] as? String,
+                  let tag = LXStudioRouteProjection.ruleSets(selected).first,
+                  LXStudioRouteProjection.ruleSets(selected).count == 1,
+                  LXStudioRouteProjection.isSimpleSetRule(original),
+                  let generated = try? LXStudioRouteProjection.retarget(before,index:start,ruleSet:tag,target:target,available:[target],endpoints:[]),
+                  try generated.map(encode) == a else { return nil }
+            operations.append((start, Array(after[start...start+1]), Array(a[start...start+1])))
+        } else { return nil }
+        guard !operations.isEmpty else { return nil }
+        let currentPositions = Dictionary(grouping: c.indices, by: { c[$0] })
+        var replacements: [(Int, [Any])] = []
+        var used = Set<Int>()
+        var previousIndex = -1
+        for (index,values,keys) in operations {
+            guard b.filter({ $0 == b[index] }).count == 1,
+                  let positions = currentPositions[b[index]], positions.count == 1,
+                  let position = positions.first, position > previousIndex,
+                  used.insert(position).inserted,
+                  keys.allSatisfy({ currentPositions[$0] == nil }) else { return nil }
+            previousIndex = position
+            replacements.append((position,values))
+        }
+        var result = current
+        for (position,values) in replacements.reversed() {
+            result.replaceSubrange(position...position,with:values)
+        }
+        return result
+    }
+
     public static func apply(_ json: String, edits: [LXGraphEdit]) throws -> String {
         guard !edits.isEmpty else { return json }
         guard edits.count <= 2048, var root = try decode(json) as? [String: Any] else { throw conflict() }
@@ -99,6 +156,10 @@ public enum LXEffectiveGraph {
                 let expected = try edit.expected.map(decode), desired = try edit.value.map(decode)
                 if try equal(current, desired) { return current }
                 if try equal(current, expected) { return desired }
+                if edit.path.count == 2, let layer = edit.path.first?.key,
+                   ["route","dns"].contains(layer), edit.path.last?.key == "rules",
+                   let before = expected as? [Any], let after = desired as? [Any], let now = current as? [Any],
+                   let merged = try rebaseRules(before,after,now,layer:layer) { return merged }
                 // Rebase explicit removals/appends in dynamic group membership.
                 if ["outbounds","servers"].contains(edit.path.last?.key ?? ""),
                    edit.path.contains(where: { $0.tag != nil }),
@@ -147,5 +208,72 @@ public enum LXEffectiveGraph {
         }
         let output = try encode(root)
         return try equal(root,decode(json)) ? json : output
+    }
+}
+
+
+/// Lossless settings-first projection for ordinary routing. This does not invent
+/// a tag in an untagged rule. Positions are only local draft addresses, never
+/// persisted identities. Only a pure rule_set OR list may be split safely.
+public enum LXStudioRouteProjection {
+    public static func ruleSets(_ rule: [String: Any]) -> [String] {
+        if let values = rule["rule_set"] as? [String] { return values }
+        if let value = rule["rule_set"] as? String { return [value] }
+        return []
+    }
+    public static func isSimpleSetRule(_ rule: [String: Any]) -> Bool {
+        guard (rule["action"] as? String ?? "route") == "route",
+              rule["outbound"] is String,
+              !ruleSets(rule).isEmpty,
+              Set(ruleSets(rule)).count == ruleSets(rule).count else { return false }
+        return Set(rule.keys).isSubset(of: ["type", "rule_set", "action", "outbound"]) &&
+            (rule["type"] as? String ?? "default") == "default"
+    }
+    public static func isProtected(_ rule: [String: Any], endpoints: Set<String>) -> Bool {
+        let action = rule["action"] as? String ?? "route"
+        guard action == "route", let target = rule["outbound"] as? String else { return true }
+        if endpoints.contains(target) || target == "tailscale" || rule["ip_is_private"] != nil ||
+            rule["source_ip_cidr"] != nil || rule["inbound"] != nil || rule["protocol"] != nil ||
+            rule["clash_mode"] as? String == "Direct" || rule["clash_mode"] as? String == "Global" { return true }
+        // The generator's early corporate bootstrap and LAN rules must not
+        // be retargeted by a generic rule editor. Until durable provenance is
+        // available, only known non-system rule-set rules are writable here.
+        let sets = ruleSets(rule)
+        if sets.isEmpty { return true }
+        return sets.contains { tag in
+            let key = tag.lowercased()
+            return ["corp", "tailscale", "localdev", "bootstrap", "private", "lan", "sso"].contains {
+                key == $0 || key.hasPrefix($0 + "-") || key.hasPrefix($0 + "_")
+            }
+        }
+    }
+    public static func retarget(_ rules: [Any], index: Int, ruleSet: String?, target: String,
+                                available: Set<String>, endpoints: Set<String>) throws -> [Any] {
+        guard rules.indices.contains(index), let rule = rules[index] as? [String: Any],
+              !isProtected(rule, endpoints: endpoints), available.contains(target),
+              !endpoints.contains(target), let previous = rule["outbound"] as? String else {
+            throw NSError(domain: "ConfigStudio", code: 210, userInfo: [NSLocalizedDescriptionKey: "Правило защищено или назначение недоступно."])
+        }
+        guard previous != target else { return rules }
+        var result = rules
+        var edited = rule
+        edited["outbound"] = target
+        if let ruleSet {
+            let sets = ruleSets(rule)
+            guard isSimpleSetRule(rule), sets.contains(ruleSet) else {
+                throw NSError(domain: "ConfigStudio", code: 211, userInfo: [NSLocalizedDescriptionKey: "Нельзя разделить составное правило без изменения его семантики."])
+            }
+            if sets.count > 1 {
+                edited["rule_set"] = [ruleSet]
+                var remainder = rule
+                remainder["rule_set"] = sets.filter { $0 != ruleSet }
+                // Place the selected set immediately before its original OR
+                // remainder; no unrelated rule moves and no duplicate set.
+                result.replaceSubrange(index...index, with: [edited, remainder])
+                return result
+            }
+        }
+        result[index] = edited
+        return result
     }
 }

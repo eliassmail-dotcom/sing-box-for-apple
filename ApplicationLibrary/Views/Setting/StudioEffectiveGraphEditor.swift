@@ -223,6 +223,536 @@ struct StudioGraphValueEditor: View {
     }
 }
 
+
+@MainActor
+private struct StudioSettingsCollection: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let path: [String]
+    let onCommit: ((StudioGraphValue) async throws -> Void)?
+    let onSave: (StudioGraphValue) -> Void
+    @State private var draft: StudioGraphValue
+    @State private var original: StudioGraphValue
+    @State private var search = ""
+    @State private var error: String?
+    @State private var busy = false
+    @State private var editing: Record?
+    @State private var pendingSplit: Split?
+    private struct Record: Identifiable {
+        let id: Int
+        let value: StudioGraphValue
+        let title: String
+        let writable: Bool
+    }
+    private struct Split {
+        let index: Int
+        let tag: String
+        let target: String
+    }
+    init(title: String, path: [String], root: StudioGraphValue,
+         onCommit: ((StudioGraphValue) async throws -> Void)? = nil,
+         onSave: @escaping (StudioGraphValue) -> Void = { _ in }) {
+        self.title = title; self.path = path; self.onCommit = onCommit; self.onSave = onSave
+        _draft = State(initialValue: root); _original = State(initialValue: root)
+    }
+    static func supports(_ path: [String]) -> Bool {
+        [["route","rules"],["route","rule_set"],["dns","servers"],["dns","rules"],["outbounds"]].contains(path)
+    }
+    private var routing: Bool { path == ["route","rules"] }
+    private var dnsRules: Bool { path == ["dns","rules"] }
+    private var ruleSets: Bool { path == ["route","rule_set"] }
+    private var topology: Bool { path == ["outbounds"] }
+    private var records: [Any] { draft.child(path) as? [Any] ?? [] }
+    private var endpoints: Set<String> {
+        Set((draft.child(["endpoints"]) as? [[String:Any]] ?? []).compactMap { $0["tag"] as? String })
+    }
+    private var targets: [String] {
+        let objects = (draft.child(["outbounds"]) as? [[String:Any]] ?? [])
+        return Array(Set(objects.compactMap { item -> String? in
+            guard let tag = item["tag"] as? String,
+                  !["dns","block"].contains(item["type"] as? String ?? "") else { return nil }
+            return tag
+        })).sorted()
+    }
+    private var resolvers: [String] {
+        Array(Set((draft.child(["dns","servers"]) as? [[String:Any]] ?? []).compactMap { $0["tag"] as? String })).sorted()
+    }
+    private func replace(_ values: [Any]) {
+        do { draft = try draft.replacing(path, with: StudioGraphValue(values)); error = nil }
+        catch { self.error = "Не удалось изменить черновик." }
+    }
+    private func replaceRecord(_ index: Int, _ value: StudioGraphValue) {
+        var next = records
+        guard next.indices.contains(index) else { return }
+        next[index] = value.value
+        replace(next)
+    }
+    private func name(_ tag: String) -> String {
+        switch tag {
+        case "apple-domains": return "Apple"
+        case "telegram-domains": return "Telegram · домены"
+        case "telegram-ip": return "Telegram · IP"
+        case "youtube-domains": return "YouTube"
+        case "google-domains": return "Google · домены"
+        case "google-ip": return "Google · IP"
+        case "direct-ip": return "Прямой доступ · IP"
+        case "whitelist-domains": return "Белый список · домены"
+        case "ru-domains": return "Российские ресурсы"
+        default: return tag
+        }
+    }
+    private func conditionTitle(_ rule: [String:Any], index: Int) -> String {
+        let sets = LXStudioRouteProjection.ruleSets(rule)
+        if !sets.isEmpty { return sets.map(name).joined(separator: ", ") }
+        if let action = rule["action"] as? String, action != "route" { return StudioHumanFields.action(action) }
+        for key in ["domain","domain_suffix","ip_cidr","clash_mode","protocol"] {
+            if let value = rule[key] {
+                return StudioDocumentFormatter.summary(value,key:key)
+            }
+        }
+        return "Правило \(index + 1)"
+    }
+    private func match(_ title: String, _ detail: String) -> Bool {
+        search.isEmpty || title.localizedCaseInsensitiveContains(search) || detail.localizedCaseInsensitiveContains(search)
+    }
+    private func retarget(_ index: Int, set: String?, target: String) {
+        do { replace(try LXStudioRouteProjection.retarget(records,index:index,ruleSet:set,target:target,available:Set(targets),endpoints:endpoints)) }
+        catch { self.error = error.localizedDescription }
+    }
+    private func showRecord(_ index: Int, _ rule: [String:Any], _ title: String, writable: Bool) {
+        if let value = try? StudioGraphValue(rule) { editing = Record(id:index,value:value,title:title,writable:writable) }
+    }
+    private func routeRow(_ index: Int, _ rule: [String:Any], set: String?) -> some View {
+        let title = set.map(name) ?? conditionTitle(rule,index:index)
+        let target = rule["outbound"] as? String
+        let locked = LXStudioRouteProjection.isProtected(rule,endpoints:endpoints)
+        let detail = "№\(index + 1) · " + (set ?? StudioGraphValue.detail(rule))
+        return Group {
+            if match(title,detail + (target ?? "")) {
+                HStack(spacing: 10) {
+                    Button { showRecord(index,rule,conditionTitle(rule,index:index),writable:!locked) } label: {
+                        VStack(alignment:.leading,spacing:3) {
+                            Text(title).foregroundStyle(.primary)
+                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.buttonStyle(.plain)
+                    if locked || target == nil {
+                        VStack(alignment:.trailing,spacing:3) {
+                            Image(systemName:"lock").font(.caption)
+                            Text(target ?? StudioHumanFields.action(rule["action"] as? String ?? "route")).font(.caption)
+                        }.foregroundStyle(.secondary)
+                    } else {
+                        Menu {
+                            ForEach(targets,id:\.self) { choice in
+                                Button {
+                                    if choice != target, let set, LXStudioRouteProjection.ruleSets(rule).count > 1 {
+                                        pendingSplit = Split(index:index,tag:set,target:choice)
+                                    } else { retarget(index,set:set,target:choice) }
+                                } label: {
+                                    if choice == target { Label(choice,systemImage:"checkmark") }
+                                    else { Text(choice) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing:4) {
+                                Text(target ?? "Нет").lineLimit(1)
+                                Image(systemName:"chevron.down").font(.caption2)
+                            }.font(.subheadline)
+                        }.buttonStyle(.borderless)
+                        .accessibilityLabel("Маршрут · " + title)
+                    }
+                }
+            }
+        }
+    }
+    private func ordinaryRow(_ index: Int, _ record: [String:Any]) -> some View {
+        let tag = record["tag"] as? String
+        let title = tag.map { ruleSets ? name($0) : $0 } ?? conditionTitle(record,index:index)
+        let detail = StudioGraphValue.detail(record)
+        // Complex DNS evaluate/respond programs are displayed, not flattened.
+        let writable = !dnsRules && (!topology || ["selector","urltest","chain"].contains(record["type"] as? String ?? ""))
+        return Group {
+            if match(title,detail) {
+                Button { showRecord(index,record,title,writable:writable) } label: {
+                    HStack {
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(title).foregroundStyle(.primary)
+                            if ruleSets, let url = record["url"] as? String {
+                                Text(StudioDocumentFormatter.sanitized(url,key:"url") as? String ?? "•••").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                            } else if !detail.isEmpty {
+                                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                        Image(systemName:writable ? "chevron.right" : "lock").foregroundStyle(.secondary).font(.caption)
+                    }
+                }.buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func schemeBinding(_ binding: StudioDNSSchemeCatalog.Binding) -> some View {
+        let rules = records
+        let scope = binding.conditions
+        // Only observed public rule-set scopes are writable here. Bootstrap,
+        // corporate, MagicDNS and mode overrides retain their original paths.
+        let sets = LXStudioRouteProjection.ruleSets(scope)
+        let protectedNames = ["corp","tailscale","localdev","bootstrap","private","lan","sso"]
+        let locked = sets.isEmpty || scope["preferred_by"] != nil || scope["clash_mode"] != nil ||
+            sets.contains { tag in protectedNames.contains { key in tag.lowercased() == key || tag.lowercased().hasPrefix(key + "-") } }
+        let title = sets.isEmpty ? binding.description : sets.map(name).joined(separator:", ")
+        return NavigationLink {
+            StudioSettingsDNSBinding(title:title,root:draft,indices:binding.ruleIndexes,servers:resolvers,writable:!locked) { value in draft = value }
+        } label: {
+            VStack(alignment:.leading,spacing:4) {
+                Text(title)
+                Text(binding.ruleIndexes.compactMap { index -> String? in
+                    guard rules.indices.contains(index), let rule = rules[index] as? [String:Any] else { return nil }
+                    return rule["server"] as? String
+                }.joined(separator:" → ")).font(.caption).foregroundStyle(.secondary)
+                if locked { Label("Системная схема",systemImage:"lock").font(.caption2).foregroundStyle(.secondary) }
+            }
+        }
+    }
+    @ViewBuilder private func dnsSections(_ document: StudioDocument) -> some View {
+        let catalog = StudioDNSSchemeCatalog(document:document)
+        Section("Схемы разрешения") {
+            ForEach(catalog.schemes) { scheme in
+                ForEach(scheme.bindings) { binding in
+                    if match(binding.description,scheme.serversInOrder.joined(separator:" ")) { schemeBinding(binding) }
+                }
+            }
+        }
+        Section("Обработка DNS") {
+            Text("Всего записей: \(records.count) · нераспознанных: \(catalog.ungroupedRuleIndexes.count)")
+                .font(.subheadline)
+            DisclosureGroup("Технические записи") {
+                ForEach(records.indices,id:\.self) { index in
+                    if let rule = records[index] as? [String:Any] { ordinaryRow(index,rule) }
+                }
+            }
+        }
+    }
+    @ViewBuilder private func topologySections(_ document: StudioDocument) -> some View {
+        let catalog = StudioGroupCatalog(document:document)
+        ForEach(StudioGroupCatalog.Kind.allCases,id:\.self) { kind in
+            if kind != .smart && !catalog.items(kind).isEmpty {
+                Section(kind.title) {
+                    ForEach(catalog.items(kind)) { item in
+                        if match(item.tag,item.members.joined(separator:" ")) {
+                            HStack {
+                                Button {
+                                    showRecord(item.index,item.raw,item.tag,writable:["selector","urltest","chain"].contains(item.type))
+                                } label: {
+                                    VStack(alignment:.leading,spacing:3) {
+                                        Text(item.tag).foregroundStyle(.primary)
+                                        Text(kind == .chain ? item.chainHopsLabel : "\(item.members.count) участников")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                }.buttonStyle(.plain)
+                                if item.type == "urltest", let mode = item.raw["mode"] as? String {
+                                    Menu {
+                                        // Only modes already present in accepted URLTest objects
+                                        // are offered; do not infer kernel support from a UI label.
+                                        ForEach(Array(Set(catalog.entries.compactMap { $0.type == "urltest" ? $0.raw["mode"] as? String : nil })).sorted(),id:\.self) { choice in
+                                            Button {
+                                                var next = item.raw; next["mode"] = choice
+                                                if let value = try? StudioGraphValue(next) { replaceRecord(item.index,value) }
+                                            } label: { if choice == mode { Label(choice,systemImage:"checkmark") } else { Text(choice) } }
+                                        }
+                                    } label: { Text(StudioHumanFields.mode(mode)).font(.caption) }.buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Section {
+            Text("Состав показан из действующего профиля. Фильтры исходного генератора нельзя достоверно восстановить из списка участников. Логические узлы и варианты подключений управляются в каталоге источников.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+    private var finalPath: [String] { [path[0],"final"] }
+    private var finalTarget: String? { draft.child(finalPath) as? String }
+    private func changeFinal(_ tag: String) {
+        do { draft = try draft.replacing(finalPath,with:StudioGraphValue(tag)); error = nil }
+        catch { self.error = error.localizedDescription }
+    }
+    var body: some View {
+        Form {
+            if routing || dnsRules {
+                Section {
+                    Menu {
+                        ForEach(routing ? targets : resolvers,id:\.self) { tag in
+                            Button { changeFinal(tag) } label: {
+                                if tag == finalTarget { Label(tag,systemImage:"checkmark") } else { Text(tag) }
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text(routing ? "Маршрут по умолчанию" : "DNS при отсутствии правила").foregroundStyle(.primary)
+                            Spacer()
+                            Text(finalTarget ?? "Не задано")
+                            Image(systemName:"chevron.down").font(.caption)
+                        }
+                    }
+                }
+            }
+            if dnsRules, let document = try? StudioDocument(content:draft.json) {
+                dnsSections(document)
+            } else if topology, let document = try? StudioDocument(content:draft.json) {
+                topologySections(document)
+            } else {
+            Section {
+                ForEach(records.indices,id:\.self) { index in
+                    if let record = records[index] as? [String:Any] {
+                        if routing {
+                            let sets = LXStudioRouteProjection.ruleSets(record)
+                            if LXStudioRouteProjection.isSimpleSetRule(record) && sets.count > 1 {
+                                ForEach(sets,id:\.self) { set in routeRow(index,record,set:set) }
+                            } else { routeRow(index,record,set:nil) }
+                        } else { ordinaryRow(index,record) }
+                    } else {
+                        Text("№\(index+1) · техническая запись").foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text(routing || dnsRules ? "Порядок исполнения" : "Ресурсы")
+            } footer: {
+                Text(routing ? "Назначение меняется сразу в строке. Защищённые правила и сложные действия сохранены. Разделение общего списка требует подтверждения." : dnsRules ? "Показан исходный порядок DNS. Evaluate/respond и защищённые правила не преобразуются в простые назначения." : "Редактируются реальные ресурсы профиля, без создания дубликатов.")
+            }
+            }
+            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+            Section {
+                Button(onCommit == nil ? "Готово" : "Сохранить") {
+                    if let onCommit {
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do { if draft != original { try await onCommit(draft) }; dismiss() }
+                            catch { self.error = error.localizedDescription }
+                        }
+                    } else { onSave(draft); dismiss() }
+                }.disabled(busy)
+                Button("Отменить",role:.cancel) { dismiss() }.disabled(busy)
+                if busy { ProgressView() }
+            }
+        }
+        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .searchable(text:$search,prompt:"Найти")
+        .disabled(busy).navigationBarBackButtonHidden(busy)
+        .sheet(item:$editing) { item in
+            NavigationView {
+                StudioSettingsRecord(title:item.title,value:item.value,path:path,writable:item.writable) { value in
+                    replaceRecord(item.id,value)
+                }
+            }.navigationViewStyle(.stack)
+        }
+        .confirmationDialog("Изменить назначение только этого набора?",isPresented:Binding(get:{ pendingSplit != nil },set:{ if !$0 { pendingSplit = nil } }),titleVisibility:.visible) {
+            Button("Разделить правило и изменить маршрут") {
+                if let change = pendingSplit { retarget(change.index,set:change.tag,target:change.target) }
+                pendingSplit = nil
+            }
+            Button("Отмена",role:.cancel) { pendingSplit = nil }
+        } message: {
+            Text("Набор получит отдельное правило непосредственно перед прежним общим правилом. Если списки пересекаются, новое назначение будет иметь приоритет.")
+        }
+    }
+}
+
+
+@MainActor
+private struct StudioSettingsDNSBinding: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let indices: [Int]
+    let servers: [String]
+    let writable: Bool
+    let onSave: (StudioGraphValue) -> Void
+    @State private var draft: StudioGraphValue
+    @State private var error: String?
+    init(title:String,root:StudioGraphValue,indices:[Int],servers:[String],writable:Bool,onSave:@escaping(StudioGraphValue)->Void) {
+        self.title=title;self.indices=indices;self.servers=servers;self.writable=writable;self.onSave=onSave
+        _draft=State(initialValue:root)
+    }
+    private var rules:[Any] { draft.child(["dns","rules"]) as? [Any] ?? [] }
+    private func retarget(_ index:Int,_ server:String) {
+        var next=rules
+        guard writable,servers.contains(server),next.indices.contains(index),var rule=next[index] as? [String:Any],
+              ["evaluate","route"].contains(rule["action"] as? String ?? "route"), rule["server"] is String else { return }
+        rule["server"]=server;next[index]=rule
+        do { draft=try draft.replacing(["dns","rules"],with:StudioGraphValue(next));error=nil }
+        catch { self.error=error.localizedDescription }
+    }
+    var body:some View {
+        Form {
+            Section {
+                Text("Изменения относятся только к выбранному применению DNS-схемы. Порядок, теги evaluate/respond, тайм-ауты и режимы RACE сохраняются.").font(.footnote).foregroundStyle(.secondary)
+                if !writable { Label("Защищённое правило",systemImage:"lock").foregroundStyle(.secondary) }
+            }
+            Section("Последовательность DNS") {
+                ForEach(indices,id:\.self) { index in
+                    if rules.indices.contains(index),let rule=rules[index] as? [String:Any] {
+                        VStack(alignment:.leading,spacing:4) {
+                            HStack {
+                                Text(StudioHumanFields.action(rule["action"] as? String ?? "route"))
+                                Spacer()
+                                if let target=rule["server"] as? String,["evaluate","route"].contains(rule["action"] as? String ?? "route"),writable {
+                                    Menu {
+                                        ForEach(servers,id:\.self) { tag in Button(tag) { retarget(index,tag) } }
+                                    } label: { HStack { Text(target);Image(systemName:"chevron.down").font(.caption) } }
+                                } else if let target=rule["server"] as? String { Text(target).foregroundStyle(.secondary) }
+                            }
+                            if let dependency=rule["match_response"] as? String { Text(dependency).font(.caption).foregroundStyle(.secondary) }
+                            if let timeout=rule["timeout"] as? String { Text("Тайм-аут: "+timeout).font(.caption).foregroundStyle(.secondary) }
+                            if rule["race"] as? Bool == true { Text("RACE").font(.caption) }
+                            if rule["speculative"] as? Bool == true { Text("Предварительный запрос").font(.caption) }
+                        }
+                    }
+                }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+            Section {
+                if writable { Button("Готово") { onSave(draft);dismiss() } }
+                Button(writable ? "Отменить" : "Закрыть",role:.cancel) { dismiss() }
+            }
+        }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// A typed, flat form for normal settings. Unknown values stay in the original
+/// record; only fields that the user actually changes are written back.
+@MainActor
+private struct StudioSettingsRecord: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let value: StudioGraphValue
+    let path: [String]
+    let writable: Bool
+    let onSave: (StudioGraphValue) -> Void
+    @State private var fields: [String:String] = [:]
+    @State private var included: [String] = []
+    @State private var error: String?
+    private let conditions = ["domain","domain_suffix","domain_keyword","domain_regex","ip_cidr","source_ip_cidr","port","port_range","protocol","network","rule_set","clash_mode"]
+    private var original: [String:Any] { value.object ?? [:] }
+    private var route: Bool { path == ["route","rules"] }
+    private var supported: [String] {
+        if route { return conditions }
+        if path == ["route","rule_set"] { return ["url","path","format","update_interval","download_detour","http_client"] }
+        if path == ["dns","servers"] { return ["server","server_port","path","detour","domain_resolver","address","address_resolver","strategy","timeout","inet4_range","inet6_range","servers"] }
+        if path == ["outbounds"] { return ["outbounds","default","interval","idle_timeout","tolerance","pool","pool_tolerance","min_hold","url","include","exclude"] }
+        return []
+    }
+    private func text(_ key: String) -> String {
+        guard let item = original[key] else { return "" }
+        if let array = item as? [Any] { return array.map { String(describing:$0) }.joined(separator:"\n") }
+        if let s = item as? String { return s }
+        if let number = item as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number.stringValue }
+        return ""
+    }
+    private func editable(_ key: String) -> Bool {
+        guard let item = original[key] else { return true }
+        if item is String { return true }
+        if let n = item as? NSNumber { return CFGetTypeID(n) != CFBooleanGetTypeID() }
+        if let a = item as? [Any] { return a.allSatisfy { $0 is String || ($0 as? NSNumber).map { CFGetTypeID($0) != CFBooleanGetTypeID() } == true } }
+        return false
+    }
+    private var canEdit: Bool { writable && (!route || (original["type"] as? String ?? "default") == "default") }
+    private func save() {
+        var next = original
+        do {
+            for key in supported where editable(key) {
+                let initial = text(key)
+                let current = fields[key] ?? ""
+                if !included.contains(key) {
+                    if original[key] != nil { next.removeValue(forKey:key) }
+                    continue
+                }
+                if original[key] != nil && current == initial { continue }
+                let lines = current.components(separatedBy:.newlines).map { $0.trimmingCharacters(in:.whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                guard !lines.isEmpty else { throw NSError(domain:"ConfigStudio",code:212,userInfo:[NSLocalizedDescriptionKey:"Заполните «" + StudioHumanFields.label(key) + "» или удалите поле."]) }
+                if key == "port" || key == "server_port" {
+                    let numbers = lines.compactMap(Int.init)
+                    guard numbers.count == lines.count, numbers.allSatisfy({ (1...65535).contains($0) }), key != "server_port" || numbers.count == 1 else {
+                        throw NSError(domain:"ConfigStudio",code:213,userInfo:[NSLocalizedDescriptionKey:"Порт должен быть целым числом от 1 до 65535."])
+                    }
+                    next[key] = key == "server_port" || (original[key] is NSNumber && numbers.count == 1) ? numbers[0] as Any : numbers as Any
+                } else if route || original[key] is [Any] || ["outbounds","servers","include","exclude"].contains(key) {
+                    next[key] = original[key] is String && lines.count == 1 ? lines[0] as Any : lines as Any
+                } else if let number = original[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+                    guard lines.count == 1, let parsed = Int(lines[0]) else { throw NSError(domain:"ConfigStudio",code:216,userInfo:[NSLocalizedDescriptionKey:"Ожидается целое число."]) }
+                    next[key] = parsed
+                } else {
+                    guard lines.count == 1 else { throw NSError(domain:"ConfigStudio",code:214,userInfo:[NSLocalizedDescriptionKey:"Ожидается одно значение."]) }
+                    next[key] = lines[0]
+                }
+            }
+            if route && !conditions.contains(where:{ next[$0] != nil }) {
+                throw NSError(domain:"ConfigStudio",code:215,userInfo:[NSLocalizedDescriptionKey:"Нельзя превратить существующее правило в безусловное."])
+            }
+            onSave(try StudioGraphValue(next)); dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+    var body: some View {
+        Form {
+            if route {
+                Section("Действие") {
+                    Text(StudioHumanFields.action(original["action"] as? String ?? "route"))
+                    if let target = original["outbound"] as? String { Text(target) }
+                    if let mode = original["mode"] as? String { Text(mode == "and" ? "Все (И)" : "Любое (ИЛИ)") }
+                }
+            }
+            if canEdit {
+                Section(route ? "Условия" : "Настройки") {
+                    ForEach(included,id:\.self) { key in
+                        VStack(alignment:.leading,spacing:4) {
+                            HStack {
+                                Text(StudioHumanFields.label(key)).font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                Button(role:.destructive) { included.removeAll { $0 == key } } label: { Image(systemName:"minus.circle") }.buttonStyle(.borderless)
+                            }
+                            if route || original[key] is [Any] || ["outbounds","servers","include","exclude"].contains(key) {
+                                TextEditor(text:Binding(get:{ fields[key] ?? "" },set:{ fields[key]=$0 }))
+                                    .frame(minHeight:60).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            } else {
+                                TextField(StudioHumanFields.label(key),text:Binding(get:{ fields[key] ?? "" },set:{ fields[key]=$0 }))
+                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            }
+                        }
+                    }
+                    Menu {
+                        ForEach(supported.filter { !included.contains($0) && editable($0) },id:\.self) { key in
+                            Button(StudioHumanFields.label(key)) { included.append(key); fields[key] = text(key) }
+                        }
+                    } label: { Label("Добавить параметр",systemImage:"plus") }
+                }
+            } else {
+                Section { Text("Системное или сложное правило. Исходная семантика защищена; технические параметры доступны в экспертном режиме.").font(.footnote).foregroundStyle(.secondary) }
+            }
+            Section(canEdit ? "Остальные параметры (сохраняются)" : "Исходные параметры") {
+                ForEach(original.keys.sorted().filter { !canEdit || !supported.contains($0) || !editable($0) },id:\.self) { key in
+                    if let field = original[key] {
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(StudioHumanFields.label(key))
+                            Text(StudioDocumentFormatter.summary(field,key:key)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+            Section {
+                if canEdit { Button("Готово") { save() } }
+                Button(canEdit ? "Отменить" : "Закрыть",role:.cancel) { dismiss() }
+            }
+        }
+        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            included = supported.filter { original[$0] != nil && editable($0) }
+            fields = Dictionary(uniqueKeysWithValues:included.map { ($0,text($0)) })
+        }
+    }
+}
+
 @MainActor
 struct StudioEffectiveGraphEditor: View {
     @Environment(\.dismiss) private var dismiss
@@ -242,11 +772,11 @@ struct StudioEffectiveGraphEditor: View {
     }
     private var changed: Bool { draft != original }
     private let sections: [([String],String,String)] = [
+        (["route","rules"],"Маршрутизация","arrow.triangle.branch"),
         (["route","rule_set"],"Наборы правил","list.bullet.rectangle"),
-        (["route","rules"],"Маршрутизация · правила","arrow.triangle.branch"),
         (["dns","servers"],"DNS-серверы и группы","network"),
         (["dns","rules"],"DNS · правила","globe"),
-        (["outbounds"],"Выходы, группы, стратегии и цепочки","point.3.connected.trianglepath.dotted"),
+        (["outbounds"],"Группы, стратегии и цепочки","point.3.connected.trianglepath.dotted"),
         (["endpoints"],"Endpoints · корпоративные и Tailscale","building.2"),
         (["inbounds"],"Входы · TUN и локальные сети","arrow.down.to.line"),
         (["http_clients"],"HTTP-клиенты","network"),
@@ -262,7 +792,9 @@ struct StudioEffectiveGraphEditor: View {
     private func link(_ path:[String],_ name:String,_ icon:String) -> some View {
         let value=draft.child(path) ?? (path.last == "rules" || path.last == "rule_set" || path.last == "servers" || ["outbounds","endpoints","inbounds","http_clients"].contains(path.last ?? "") ? [Any]() as Any : [String:Any]() as Any)
         return NavigationLink {
-            if let child=try? StudioGraphValue(value) {
+            if StudioSettingsCollection.supports(path) {
+                StudioSettingsCollection(title:name,path:path,root:draft) { draft = $0 }
+            } else if let child=try? StudioGraphValue(value) {
                 StudioGraphValueEditor(title:name,field:path.last ?? "",value:child) { update(path,$0) }
             }
         } label: {
@@ -287,8 +819,8 @@ struct StudioEffectiveGraphEditor: View {
                     if focus == nil || focus == item.0 { link(item.0,item.1,item.2) }
                 }
                 if focus == nil {
-                    NavigationLink { StudioGraphValueEditor(title:"Все параметры",value:draft) { update([],$0) } }
-                        label:{ Label("Все параметры, включая дополнительные",systemImage:"list.bullet.indent") }
+                    NavigationLink { StudioGraphValueEditor(title:"Эксперт · JSON",value:draft) { update([],$0) } }
+                        label:{ Label("Экспертный редактор",systemImage:"curlybraces") }
                 }
             }
             if profileTools {
@@ -296,7 +828,7 @@ struct StudioEffectiveGraphEditor: View {
                     NavigationLink { CS01WorkspaceView() } label: { Label("Источники и узлы",systemImage:"square.stack.3d.up") }
                     NavigationLink { LocalGeneratorView() } label: { Label("Локальная генерация",systemImage:"slider.horizontal.3") }
                     NavigationLink { LXRuntimeSettingsView() } label: { Label("Стратегии и устойчивость LX",systemImage:"bolt.shield") }
-                    NavigationLink { StudioProfileSettingsView() } label: { Label("Прежние быстрые настройки",systemImage:"gearshape") }
+                    // Legacy per-field editor is not a second primary settings path.
                     NavigationLink { StudioTechnicalConfigView() } label: { Label("Конфигурация и состояние ядра",systemImage:"curlybraces") }
                 }.disabled(changed || busy)
             }
@@ -342,11 +874,18 @@ struct StudioEffectiveSourceView: View {
             if let snapshot {
                 if let focus, let value=try? StudioGraphValue(snapshot.current.child(focus) ?? [Any]()) {
                     let title=focus == ["route","rule_set"] ? "Наборы правил" : focus == ["route","rules"] ? "Маршрутизация" : focus == ["dns","servers"] ? "DNS-серверы" : "DNS-правила"
-                    StudioGraphValueEditor(title:title,field:focus.last ?? "",value:value,onCommit:{ edited in
-                        guard edited != value else { return }
-                        let draft=try snapshot.current.replacing(focus,with:edited)
-                        try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:draft.json,revision:snapshot.revision,source:snapshot.source)
-                    })
+                    if StudioSettingsCollection.supports(focus) {
+                        StudioSettingsCollection(title:title,path:focus,root:snapshot.current,onCommit:{ edited in
+                            guard edited != snapshot.current else { return }
+                            try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:edited.json,revision:snapshot.revision,source:snapshot.source)
+                        })
+                    } else {
+                        StudioGraphValueEditor(title:title,field:focus.last ?? "",value:value,onCommit:{ edited in
+                            guard edited != value else { return }
+                            let draft=try snapshot.current.replacing(focus,with:edited)
+                            try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:draft.json,revision:snapshot.revision,source:snapshot.source)
+                        })
+                    }
                 } else {
                     StudioEffectiveGraphEditor(title:"Конфигурация источника",value:snapshot.current) { draft in
                         try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:draft,revision:snapshot.revision,source:snapshot.source)

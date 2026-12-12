@@ -58,5 +58,33 @@ final class B109EffectiveGraphTests: XCTestCase {
         let changed="{\"route\":{\"rule_set\":[{\"tag\":\"new\",\"type\":\"inline\",\"rules\":[{\"domain\":[\"example.org\"]}]}]},\"future\":null}"
         try equivalent(LXEffectiveGraph.apply(source,edits:LXEffectiveGraph.edits(from:source,to:changed)),changed)
     }
+
+    func testCompactRouteProjectionSplitsOnlyPureRuleSet() throws {
+        let rule: [String:Any] = ["rule_set":["telegram-domains","youtube-domains"],"action":"route","outbound":"proxy"]
+        let original: [Any] = [["action":"sniff"],rule,["ip_is_private":true,"action":"route","outbound":"direct"]]
+        let result=try LXStudioRouteProjection.retarget(original,index:1,ruleSet:"telegram-domains",target:"direct",available:["direct","proxy"],endpoints:[])
+        let records=try XCTUnwrap(result as? [[String:Any]])
+        XCTAssertEqual(records.count,4)
+        XCTAssertEqual(records[1]["rule_set"] as? [String],["telegram-domains"])
+        XCTAssertEqual(records[1]["outbound"] as? String,"direct")
+        XCTAssertEqual(records[2]["rule_set"] as? [String],["youtube-domains"])
+        XCTAssertEqual(records[2]["outbound"] as? String,"proxy")
+        XCTAssertThrowsError(try LXStudioRouteProjection.retarget(original,index:0,ruleSet:nil,target:"direct",available:["direct"],endpoints:[]))
+        XCTAssertThrowsError(try LXStudioRouteProjection.retarget(original,index:2,ruleSet:nil,target:"proxy",available:["proxy"],endpoints:[]))
+    }
+    func testIndependentRuleChangeRebasesAndAmbiguityConflicts() throws {
+        let old: [[String:Any]] = [["rule_set":["apple-domains"],"action":"route","outbound":"direct"],["rule_set":["youtube-domains"],"action":"route","outbound":"proxy"]]
+        var desired=old
+        desired[0]["outbound"]="proxy"
+        let base=try LXEffectiveGraph.encode(["route":["rules":old]])
+        let target=try LXEffectiveGraph.encode(["route":["rules":desired]])
+        let edits=try LXEffectiveGraph.edits(from:base,to:target)
+        var refreshed=old; refreshed[1]["outbound"]="direct"
+        let result=try LXEffectiveGraph.apply(LXEffectiveGraph.encode(["route":["rules":refreshed]]),edits:edits)
+        refreshed[0]["outbound"]="proxy"
+        try equivalent(result,LXEffectiveGraph.encode(["route":["rules":refreshed]]))
+        let duplicate=try LXEffectiveGraph.encode(["route":["rules":old+[old[0]]]])
+        XCTAssertThrowsError(try LXEffectiveGraph.apply(duplicate,edits:edits))
+    }
 }
 #endif

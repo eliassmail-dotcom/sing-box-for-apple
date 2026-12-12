@@ -1,0 +1,53 @@
+name: CS2.1 conformance review
+on:
+  push:
+    branches: [review/cs21-conformance-b109]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cs21-conformance-review
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test scripts/test_cs2_policy.mjs scripts/test_cs2_topology.mjs scripts/test_cs2_resources.mjs scripts/test_cs2_aggregate.mjs scripts/test_b109_effective_graph.mjs
+      - run: node scripts/test_local_generator_v2.mjs
+      - name: Portable Swift graph and source parser
+        run: |
+          set -euo pipefail
+          swiftc --version
+          swiftc -typecheck Library/Network/LXEffectiveGraph.swift
+          swiftc -frontend -parse ApplicationLibrary/Views/Setting/StudioEffectiveGraphEditor.swift SFUnitTests/B109EffectiveGraphTests.swift
+          swiftc -frontend -parse -target arm64-apple-ios15.0 ApplicationLibrary/Views/Setting/StudioEffectiveGraphEditor.swift SFUnitTests/B109EffectiveGraphTests.swift
+      - name: Executable native graph smoke tests
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cs21-smoke
+          cat >/tmp/cs21-smoke/main.swift <<'SWIFT'
+          import Foundation
+          let before: [[String:Any]] = [["action":"sniff"],["rule_set":["telegram-domains","youtube-domains"],"action":"route","outbound":"proxy"],["rule_set":["ru-domains"],"action":"route","outbound":"direct"]]
+          let desired = try LXStudioRouteProjection.retarget(before,index:1,ruleSet:"telegram-domains",target:"direct",available:["direct","proxy"],endpoints:[])
+          let base = try LXEffectiveGraph.encode(["route":["rules":before]])
+          let draft = try LXEffectiveGraph.encode(["route":["rules":desired]])
+          let changes = try LXEffectiveGraph.edits(from:base,to:draft)
+          let upstream: [String:Any] = ["domain":["upstream.example.org"],"action":"route","outbound":"direct"]
+          let fresh = try LXEffectiveGraph.encode(["route":["rules":before+[upstream]]])
+          let merged = try LXEffectiveGraph.apply(fresh,edits:changes)
+          let expected = try LXEffectiveGraph.encode(["route":["rules":desired+[upstream]]])
+          precondition(merged == expected)
+          let duplicate = try LXEffectiveGraph.encode(["route":["rules":before+[before[1]]]])
+          do { _ = try LXEffectiveGraph.apply(duplicate,edits:changes); fatalError("ambiguous rule accepted") } catch { }
+          print("CS21_NATIVE_PROJECTION_REBASE_PASS")
+          SWIFT
+          swiftc Library/Network/LXEffectiveGraph.swift /tmp/cs21-smoke/main.swift -o /tmp/cs21-smoke/check
+          /tmp/cs21-smoke/check
