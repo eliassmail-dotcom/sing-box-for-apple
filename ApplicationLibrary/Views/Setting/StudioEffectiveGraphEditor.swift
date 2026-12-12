@@ -230,13 +230,14 @@ struct StudioEffectiveGraphEditor: View {
     let onCommit: (String) async throws -> Void
     let focus: [String]?
     let profileTools: Bool
+    let onReload: (() -> Void)?
     @State private var draft: StudioGraphValue
     @State private var original: StudioGraphValue
     @State private var busy = false
     @State private var error: String?
     @State private var showDiscard = false
-    init(title:String,value:StudioGraphValue,focus:[String]? = nil,profileTools: Bool = false,onCommit:@escaping (String) async throws -> Void) {
-        self.title=title; self.focus=focus; self.profileTools=profileTools; self.onCommit=onCommit
+    init(title:String,value:StudioGraphValue,focus:[String]? = nil,profileTools: Bool = false,onReload: (() -> Void)? = nil,onCommit:@escaping (String) async throws -> Void) {
+        self.title=title; self.focus=focus; self.profileTools=profileTools; self.onReload=onReload; self.onCommit=onCommit
         _draft=State(initialValue:value); _original=State(initialValue:value)
     }
     private var changed: Bool { draft != original }
@@ -316,6 +317,7 @@ struct StudioEffectiveGraphEditor: View {
         }
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(busy || changed)
+        .toolbar { if let onReload { ToolbarItem(placement:.navigationBarTrailing) { Button(action:onReload) { Image(systemName:"arrow.clockwise") }.disabled(busy || changed).accessibilityLabel("Перечитать профиль") } } }
         .disabled(busy)
         .confirmationDialog("Отменить изменения?",isPresented:$showDiscard,titleVisibility:.visible) {
             Button("Отменить изменения",role:.destructive) { draft=original;error=nil;dismiss() }
@@ -369,6 +371,7 @@ struct StudioEffectiveProfileView: View {
     @EnvironmentObject private var environments: ExtensionEnvironments
     private struct Snapshot {
         let id: Int64
+        let revision = UUID()
         let name: String
         let source: String
         let previous: String
@@ -381,9 +384,9 @@ struct StudioEffectiveProfileView: View {
     var body: some View {
         Group {
             if let snapshot {
-                StudioEffectiveGraphEditor(title:"Настройки · "+snapshot.name,value:snapshot.current,profileTools:true) { draft in
+                StudioEffectiveGraphEditor(title:"Настройки · "+snapshot.name,value:snapshot.current,profileTools:true,onReload:{ self.snapshot=nil; Task { await load() } }) { draft in
                     try await apply(snapshot,draft)
-                }.id(snapshot.id)
+                }.id(snapshot.revision)
             } else {
                 Form {
                     if loading { ProgressView("Читаем профиль…") }
