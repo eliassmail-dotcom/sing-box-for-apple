@@ -41,3 +41,44 @@ test("local conditions, ports and rule order are editable without duplicated rul
   const edited=run({graphEdits:[{path:[{key:"route"},{key:"rules"}],expected:JSON.stringify(graph.route.rules),value:JSON.stringify(rules)}]});
   assert.equal(edited.ok,true,edited.error);assert.deepEqual(JSON.parse(edited.json).route.rules,rules);
 });
+
+test("independent changed source rule and user route edit rebase without array overwrite",()=>{
+  const desired=structuredClone(graph.route.rules);
+  const appleIndex=desired.findIndex(x=>Array.isArray(x.rule_set)&&x.rule_set.includes("apple-domains"));
+  assert.ok(appleIndex>=0);
+  desired[appleIndex].outbound=desired[appleIndex].outbound==="direct"?"Стратегия":"direct";
+  const old=structuredClone(graph.route.rules);
+  const injected={domain:["upstream.example.org"],action:"route",outbound:"direct"};
+  const sourceEdit={path:[{key:"route"},{key:"rules"}],expected:JSON.stringify(old),value:JSON.stringify([injected,...old])};
+  // Two operations at the same path are deliberately rejected by the wire
+  // contract, so exercise the merge helper with a fresh generated baseline
+  // using its isolated compiler closure in a test-only VM.
+  const exposed=source.replace(/\}\)\(\);\s*$/,"globalThis.__graphTest=applyEffectiveGraphEdits;})();");
+  const ctx=vm.createContext({URL,URLSearchParams,TextEncoder,TextDecoder,structuredClone,atob});
+  vm.runInContext(exposed,ctx);
+  const refreshed=ctx.__graphTest(graph,[sourceEdit]);
+  const user={path:sourceEdit.path,expected:JSON.stringify(old),value:JSON.stringify(desired)};
+  const result=ctx.__graphTest(refreshed,[user]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.route.rules)),[injected,...desired]);
+  const concurrent=structuredClone(graph);
+  concurrent.route.rules[appleIndex].outbound="upstream-only";
+  assert.throws(()=>ctx.__graphTest(concurrent,[user]),/CS2_EFFECTIVE_GRAPH_CONFLICT/);
+  const ambiguous=structuredClone(graph);
+  ambiguous.route.rules.push(old[appleIndex]);
+  assert.throws(()=>ctx.__graphTest(ambiguous,[user]),/CS2_EFFECTIVE_GRAPH_CONFLICT/);
+  const reordered=structuredClone(old);
+  [reordered[0],reordered[1]]=[reordered[1],reordered[0]];
+  assert.throws(()=>ctx.__graphTest(refreshed,[{...user,value:JSON.stringify(reordered)}]),/CS2_EFFECTIVE_GRAPH_CONFLICT/);
+});
+test("explicit OR split preserves other source rules, no duplicate set",()=>{
+  const ctx=vm.createContext({URL,URLSearchParams,TextEncoder,TextDecoder,structuredClone,atob});
+  vm.runInContext(source.replace(/\}\)\(\);\s*$/,"globalThis.__graphTest=applyEffectiveGraphEdits;})();"),ctx);
+  const old=[{action:"sniff"},{rule_set:["telegram-domains","youtube-domains"],action:"route",outbound:"proxy"},{rule_set:["ru-domains"],action:"route",outbound:"direct"}];
+  const desired=[old[0],{...old[1],rule_set:["telegram-domains"],outbound:"direct"},{...old[1],rule_set:["youtube-domains"]},old[2]];
+  const upstream={domain:["upstream.example.org"],action:"route",outbound:"direct"};
+  const actual={route:{rules:[...old,upstream]}};
+  const patch={path:[{key:"route"},{key:"rules"}],expected:JSON.stringify(old),value:JSON.stringify(desired)};
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.__graphTest(actual,[patch]).route.rules)),[...desired,upstream]);
+  const incompatible=structuredClone(desired);incompatible[1].port=[443];
+  assert.throws(()=>ctx.__graphTest(actual,[{...patch,value:JSON.stringify(incompatible)}]),/CS2_EFFECTIVE_GRAPH_CONFLICT/);
+});

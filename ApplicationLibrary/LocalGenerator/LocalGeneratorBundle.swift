@@ -3935,11 +3935,60 @@ function applyEffectiveGraphEdits(profile, edits) {
   const tagged=v=>Array.isArray(v)&&v.every(x=>obj(x)&&typeof x.tag==='string'&&x.tag.length>0)&&new Set(v.map(x=>x.tag)).size===v.length;
   const kind=v=>typeof v.type==='string'?v.type:'';
   const root=JSON.parse(JSON.stringify(profile)),seen=new Set();
+
+  // Wire-compatible conservative three-way merge. No positional retargeting:
+  // a changed original must occur exactly once in the refreshed program.
+  function rebaseRules(before,after,current,layer){
+    if(![before,after,current].every(a=>Array.isArray(a)&&a.length<=4096&&a.every(obj)))return undefined;
+    const canonical=v=>{
+      if(Array.isArray(v))return '['+v.map(canonical).join(',')+']';
+      if(obj(v))return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonical(v[k])).join(',')+'}';
+      return JSON.stringify(v);
+    };
+    const b=before.map(canonical),a=after.map(canonical),c=current.map(canonical);
+    const positions=list=>{const map=new Map();list.forEach((v,i)=>{const items=map.get(v)??[];items.push(i);map.set(v,items);});return map;};
+    const old=positions(b),next=positions(a),now=positions(c),operations=[];
+    if(b.length===a.length){
+      for(let i=0;i<b.length;i++)if(b[i]!==a[i]){
+        if(old.get(b[i])?.length!==1||next.get(a[i])?.length!==1||old.has(a[i])||next.has(b[i]))return undefined;
+        operations.push([i,[after[i]],[a[i]]]);
+      }
+    }else if(layer==='route'&&a.length===b.length+1){
+      let start=0;while(start<b.length&&b[start]===a[start])start++;
+      if(start>=b.length||!equal(b.slice(start+1),a.slice(start+2)))return undefined;
+      const rule=before[start],selected=after[start],remainder=after[start+1];
+      const sets=r=>Array.isArray(r.rule_set)&&r.rule_set.every(x=>typeof x==='string')?r.rule_set:typeof r.rule_set==='string'?[r.rule_set]:[];
+      const original=sets(rule),chosen=sets(selected);
+      if((rule.action??'route')!=='route'||(rule.type??'default')!=='default'||typeof rule.outbound!=='string'||
+         Object.keys(rule).some(k=>!['type','rule_set','action','outbound'].includes(k))||
+         original.length<2||new Set(original).size!==original.length||chosen.length!==1||!original.includes(chosen[0])||
+         typeof selected.outbound!=='string'||selected.outbound===rule.outbound||
+         !equal(selected,{...rule,rule_set:[chosen[0]],outbound:selected.outbound})||
+         !equal(remainder,{...rule,rule_set:original.filter(x=>x!==chosen[0])}))return undefined;
+      const protectedName=tag=>['corp','tailscale','localdev','bootstrap','private','lan','sso'].some(x=>tag.toLowerCase()===x||tag.toLowerCase().startsWith(x+'-')||tag.toLowerCase().startsWith(x+'_'));
+      if(rule.outbound==='tailscale'||original.some(protectedName))return undefined;
+      operations.push([start,[selected,remainder],a.slice(start,start+2)]);
+    }else return undefined;
+    if(!operations.length)return undefined;
+    const replacements=[];let previous=-1;
+    for(const [index,values,keys] of operations){
+      const p=now.get(b[index]);
+      if(old.get(b[index])?.length!==1||p?.length!==1||p[0]<=previous||keys.some(k=>now.has(k)))return undefined;
+      previous=p[0];replacements.push([p[0],values]);
+    }
+    const result=current.slice();
+    for(const [index,values] of replacements.reverse())result.splice(index,1,...values);
+    return result;
+  }
   function replace(current,e,depth){
     if(depth===e.path.length){
       const expected=decode(e.expected),desired=decode(e.value);
       if(equal(current,desired))return current;
       if(equal(current,expected))return desired;
+      if(e.path.length===2&&['route','dns'].includes(e.path[0]?.key)&&e.path[1]?.key==='rules'){
+        const merged=rebaseRules(expected,desired,current,e.path[0].key);
+        if(merged!==undefined)return merged;
+      }
       if(['outbounds','servers'].includes(e.path.at(-1)?.key)&&e.path.some(p=>p.tag!=null)&&strings(expected)&&strings(desired)&&strings(current)){
         const removed=new Set(expected.filter(v=>!desired.includes(v))),added=desired.filter(v=>!expected.includes(v));
         if(equal(desired,[...expected.filter(v=>!removed.has(v)),...added])){
