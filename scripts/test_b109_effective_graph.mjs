@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import vm from "node:vm";
+import {readFileSync} from "node:fs";
+const source=readFileSync(new URL("../ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift",import.meta.url),"utf8").split('###"""')[1].split('"""###')[0];
+const context=vm.createContext({URL,URLSearchParams,TextEncoder,TextDecoder,structuredClone,atob});
+vm.runInContext(source,context);
+const node=(tag,server)=>({type:"vless",tag,server,server_port:443,uuid:"11111111-1111-4111-8111-111111111111",tls:{enabled:true,server_name:server}});
+const nodes=[node("Gemini Base","base.example.org"),node("Gemini other","other.example.org"),node("Белый список","white.example.org"),node("Россия transport","ru.example.org")];
+const env={EXCLUDED_NODE_NAME_PARTS:"Россия",WHITELIST_NODE_NAME_PARTS:"белый",RUSSIA_CHAIN_NODE_NAME_PARTS:"Россия",GEMINI_NODES:"Gemini",CORP_DNS_DYNAMIC:"true"};
+const query={gmode:"true",gemini_dns:"true",ruchain:"true",corp:"true",corp_demo:"true",tail:"true",localdev:"true"};
+const run=(policy={},input=nodes)=>JSON.parse(context.__localYcGenerator(JSON.stringify({raw:JSON.stringify(input),env,query,policy,mode:"generate"})));
+const base=run();assert.equal(base.ok,true,base.error);
+const graph=JSON.parse(base.json),apple=graph.route.rule_set.find(x=>x.tag==="apple-domains");
+assert.ok(apple);
+const edit={path:[{key:"route"},{key:"rule_set"},{tag:apple.tag,kind:apple.type},{key:"url"}],expected:JSON.stringify(apple.url),value:JSON.stringify("https://example.org/apple.srs")};
+test("actual built-in SRS and special routing are present; empty edits preserve output bytes",()=>{
+  assert.equal(run({graphEdits:[]}).json,base.json);
+  for(const tag of ["apple-domains","telegram-domains","telegram-ip","google-domains","google-ip","youtube-domains"])assert.ok(graph.route.rule_set.some(x=>x.tag===tag),tag);
+});
+test("editing existing SRS replaces original record; unknowns and full route/DNS preserved",()=>{
+  const edited=run({graphEdits:[edit]});assert.equal(edited.ok,true,edited.error);
+  assert.equal(edited.baselineJSON,base.json);
+  const desired=structuredClone(graph);desired.route.rule_set.find(x=>x.tag===apple.tag).url="https://example.org/apple.srs";
+  assert.deepEqual(JSON.parse(edited.json),desired);
+});
+test("subscription refresh keeps user SRS edits without freezing new nodes",()=>{
+  const refreshed=run({graphEdits:[edit]},[...nodes,node("Gemini Fresh","fresh.example.org")]);assert.equal(refreshed.ok,true,refreshed.error);
+  const next=JSON.parse(refreshed.json);assert.equal(next.route.rule_set.find(x=>x.tag===apple.tag).url,"https://example.org/apple.srs");
+  assert.ok(next.outbounds.some(x=>x.server==="fresh.example.org"));
+});
+test("stale and unsafe graph edits fail closed",()=>{
+  const bad={...edit,expected:JSON.stringify("https://conflict.invalid")};
+  assert.equal(run({graphEdits:[bad]}).error,"CS2_EFFECTIVE_GRAPH_CONFLICT");
+  assert.equal(run({graphEdits:[{path:[{key:"__proto__"}],value:"{}"}]}).error,"CS2_EFFECTIVE_GRAPH_CONFLICT");
+});
+test("local conditions, ports and rule order are editable without duplicated rules",()=>{
+  const rules=structuredClone(graph.route.rules);
+  const newRule={domain:["example.org"],port:[443],action:"route",outbound:"direct"};
+  rules.splice(rules.length-1,0,newRule);
+  const edited=run({graphEdits:[{path:[{key:"route"},{key:"rules"}],expected:JSON.stringify(graph.route.rules),value:JSON.stringify(rules)}]});
+  assert.equal(edited.ok,true,edited.error);assert.deepEqual(JSON.parse(edited.json).route.rules,rules);
+});
