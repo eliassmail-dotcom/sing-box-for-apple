@@ -95,12 +95,56 @@ public enum LXEffectiveGraph {
     /// Supports independent replacements, and one explicit split of a pure
     /// OR rule_set rule. Never guesses a source identity or changes its order.
     /// Existing serialized edits remain wire-compatible with older releases.
+    private static func rebaseMembershipOfRules(_ before: [Any], _ after: [Any], _ current: [Any]) throws -> [Any]? {
+        let b=try before.map(encode), a=try after.map(encode), c=try current.map(encode)
+        let old=Dictionary(grouping:b.indices,by:{b[$0]}), new=Dictionary(grouping:a.indices,by:{a[$0]})
+        let now=Dictionary(grouping:c.indices,by:{c[$0]})
+        // Only pure insertions/deletions; do not identify modified or moved
+        // rules by index. Duplicates are intrinsically ambiguous.
+        guard old.values.allSatisfy({$0.count==1}),new.values.allSatisfy({$0.count==1}) else{return nil}
+        let retained=b.filter{new[$0] != nil}
+        guard retained == a.filter({old[$0] != nil}), !retained.isEmpty else{return nil}
+        let removed=b.filter{new[$0]==nil},added=a.filter{old[$0]==nil}
+        guard removed.isEmpty || added.isEmpty else{return nil}
+        var result=current
+        if added.isEmpty {
+            guard !removed.isEmpty else{return nil}
+            for key in removed {
+                guard now[key]?.count==1 else{return nil}
+            }
+            let indices=Set(removed.compactMap{now[$0]?.first})
+            return current.enumerated().filter{!indices.contains($0.offset)}.map(\.element)
+        }
+        guard !added.isEmpty,added.allSatisfy({now[$0]==nil}) else{return nil}
+        // All insertion gaps must still be exactly bounded by the adjacent
+        // original rules. A new upstream rule in that gap requires review.
+        var insertions:[(Int,[Any])]=[]
+        var cursor=0
+        while cursor<a.count {
+            if old[a[cursor]] != nil {cursor+=1;continue}
+            let start=cursor
+            while cursor<a.count && old[a[cursor]]==nil {cursor+=1}
+            let left=start>0 ? a[start-1] : nil
+            let right=cursor<a.count ? a[cursor] : nil
+            let l:Int,r:Int
+            if let left {guard let p=now[left],p.count==1 else{return nil};l=p[0]}else{l = -1}
+            if let right {guard let p=now[right],p.count==1 else{return nil};r=p[0]}else{r=c.count}
+            guard r==l+1 else{return nil}
+            insertions.append((r,Array(after[start..<cursor])))
+        }
+        let positions=insertions.map(\.0)
+        guard Set(positions).count==positions.count,positions==positions.sorted() else{return nil}
+        for (index,values) in insertions.reversed(){result.insert(contentsOf:values,at:index)}
+        return result
+    }
+
     private static func rebaseRules(_ before: [Any], _ after: [Any], _ current: [Any],
                                     layer: String) throws -> [Any]? {
         guard before.count <= 4096, after.count <= 4096, current.count <= 4096,
               before.allSatisfy({ $0 is [String: Any] }), after.allSatisfy({ $0 is [String: Any] }),
               current.allSatisfy({ $0 is [String: Any] }) else { return nil }
         let b = try before.map(encode), a = try after.map(encode), c = try current.map(encode)
+        if b.count != a.count, let membership=try rebaseMembershipOfRules(before,after,current){return membership}
         var operations: [(Int, [Any], [String])] = []
         if b.count == a.count {
             let oldPositions = Dictionary(grouping: b.indices, by: { b[$0] })
@@ -279,6 +323,10 @@ public enum LXStudioRouteProjection {
         guard type == "default",
               Set(scope.keys).isSubset(of:editableMatchFields.union(["type","invert"])),
               !Set(scope.keys).isDisjoint(with:editableMatchFields) else { return false }
+        for key in editableMatchFields where scope[key] != nil {
+            if let array=scope[key] as? [Any],array.isEmpty {return false}
+            if let value=scope[key] as? String,value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty{return false}
+        }
         if scope["clash_mode"] as? String == "Direct" || scope["clash_mode"] as? String == "Global" { return false }
         if scope["source_ip_cidr"] != nil || scope["protocol"] != nil { return false }
         if ruleSets(scope).contains(where: { tag in

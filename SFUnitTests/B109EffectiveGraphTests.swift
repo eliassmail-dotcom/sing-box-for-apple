@@ -102,5 +102,20 @@ final class B109EffectiveGraphTests: XCTestCase {
         let moved=try LXStudioRouteProjection.move(all,index:4,direction:1,endpoints:[])
         XCTAssertEqual(try LXEffectiveGraph.encode(moved),try LXEffectiveGraph.encode(system+[normal,user]))
     }
+    func testRuleInsertDeleteRebaseAgainstUnrelatedSourceChanges() throws {
+        let a:[String:Any]=["rule_set":["apple-domains"],"action":"route","outbound":"direct"]
+        let b:[String:Any]=["rule_set":["youtube-domains"],"action":"route","outbound":"proxy"]
+        let c:[String:Any]=["rule_set":["ru-domains"],"action":"route","outbound":"direct"]
+        let user:[String:Any]=["domain":["user.example.org"],"action":"reject"]
+        let fresh:[String:Any]=["domain":["fresh.example.org"],"action":"route","outbound":"direct"]
+        func json(_ rules:[[String:Any]]) throws -> String {try LXEffectiveGraph.encode(["route":["rules":rules]])}
+        let original=try json([a,b,c])
+        let inserted=try LXEffectiveGraph.edits(from:original,to:json([a,user,b,c]))
+        let removed=try LXEffectiveGraph.edits(from:original,to:json([a,c]))
+        try equivalent(LXEffectiveGraph.apply(json([a,b,c,fresh]),edits:inserted),json([a,user,b,c,fresh]))
+        try equivalent(LXEffectiveGraph.apply(json([fresh,a,b,c]),edits:removed),json([fresh,a,c]))
+        XCTAssertThrowsError(try LXEffectiveGraph.apply(json([a,fresh,b,c]),edits:inserted))
+        XCTAssertThrowsError(try LXEffectiveGraph.apply(json([a,b,c,b]),edits:removed))
+    }
 }
 #endif

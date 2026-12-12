@@ -82,3 +82,16 @@ test("explicit OR split preserves other source rules, no duplicate set",()=>{
   const incompatible=structuredClone(desired);incompatible[1].port=[443];
   assert.throws(()=>ctx.__graphTest(actual,[{...patch,value:JSON.stringify(incompatible)}]),/CS2_EFFECTIVE_GRAPH_CONFLICT/);
 });
+
+test("user rule insertions and deletions survive unrelated source refresh, ambiguous gaps conflict",()=>{
+  const ctx=vm.createContext({URL,URLSearchParams,TextEncoder,TextDecoder,structuredClone,atob});
+  vm.runInContext(source.replace(/\}\)\(\);\s*$/,"globalThis.__graphTest=applyEffectiveGraphEdits;})();"),ctx);
+  const a={rule_set:["apple-domains"],action:"route",outbound:"direct"},b={rule_set:["youtube-domains"],action:"route",outbound:"proxy"},c={rule_set:["ru-domains"],action:"route",outbound:"direct"};
+  const user={domain:["user.example.org"],action:"reject"},fresh={domain:["fresh.example.org"],action:"route",outbound:"direct"};
+  const old=[a,b,c],run=(desired,current)=>JSON.parse(JSON.stringify(ctx.__graphTest({route:{rules:current}},[{path:[{key:"route"},{key:"rules"}],expected:JSON.stringify(old),value:JSON.stringify(desired)}]).route.rules));
+  assert.deepEqual(run([a,user,b,c],[a,b,c,fresh]),[a,user,b,c,fresh]);
+  assert.deepEqual(run([a,c],[fresh,a,b,c]),[fresh,a,c]);
+  assert.throws(()=>run([a,user,b,c],[a,fresh,b,c]),/CS2_EFFECTIVE_GRAPH_CONFLICT/);
+  assert.throws(()=>run([a,c],[a,b,c,b]),/CS2_EFFECTIVE_GRAPH_CONFLICT/);
+  assert.throws(()=>run([a,b,user,c],[a,b,{...c,outbound:"changed"}]),/CS2_EFFECTIVE_GRAPH_CONFLICT/);
+});

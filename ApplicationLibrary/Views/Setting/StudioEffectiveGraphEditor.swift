@@ -346,6 +346,7 @@ private struct StudioRouteRuleEditor: View {
     let endpoints:Set<String>
     let ruleSets:[String]
     let onSave:(StudioGraphValue)->Void
+    private let originalAction:String?
     @State private var match:StudioMatchDraft
     @State private var action:String
     @State private var target:String
@@ -353,6 +354,7 @@ private struct StudioRouteRuleEditor: View {
     init(title:String,value:StudioGraphValue,targets:[String],endpoints:Set<String>,ruleSets:[String],onSave:@escaping(StudioGraphValue)->Void){
         self.title=title;self.targets=targets;self.endpoints=endpoints;self.ruleSets=ruleSets;self.onSave=onSave
         let raw=value.object ?? [:]
+        originalAction=raw["action"] as? String
         _match=State(initialValue:StudioMatchDraft(raw.filter{!["action","outbound"].contains($0.key)}))
         _action=State(initialValue:raw["action"] as? String ?? "route")
         _target=State(initialValue:raw["outbound"] as? String ?? targets.first ?? "")
@@ -370,7 +372,7 @@ private struct StudioRouteRuleEditor: View {
                 Button("Готово"){
                     do {
                         var result=try match.compiled()
-                        result["action"]=action
+                        if originalAction != nil || action != "route" {result["action"]=action}
                         if action=="route"{result["outbound"]=target}
                         try LXStudioRouteProjection.validateOrdinaryRule(result,available:Set(targets),endpoints:endpoints)
                         onSave(try StudioGraphValue(result));dismiss()
@@ -510,7 +512,7 @@ private struct StudioSettingsCollection: View {
                     }.buttonStyle(.plain)
                     if locked || target == nil {
                         VStack(alignment:.trailing,spacing:3) {
-                            Image(systemName:"lock").font(.caption)
+                            if locked { Image(systemName:"lock").font(.caption) }
                             Text(target ?? StudioHumanFields.action(rule["action"] as? String ?? "route")).font(.caption)
                         }.foregroundStyle(.secondary)
                     } else {

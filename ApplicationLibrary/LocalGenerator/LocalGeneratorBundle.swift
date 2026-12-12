@@ -3938,6 +3938,33 @@ function applyEffectiveGraphEdits(profile, edits) {
 
   // Wire-compatible conservative three-way merge. No positional retargeting:
   // a changed original must occur exactly once in the refreshed program.
+  function rebaseMembershipOfRules(before,after,current,b,a,c,positions){
+    const old=positions(b),next=positions(a),now=positions(c);
+    if([...old.values(),...next.values()].some(p=>p.length!==1))return undefined;
+    const retained=b.filter(x=>next.has(x));
+    if(!retained.length||!equal(retained,a.filter(x=>old.has(x))))return undefined;
+    const removed=b.filter(x=>!next.has(x)),added=a.filter(x=>!old.has(x));
+    if(removed.length&&added.length)return undefined;
+    if(!added.length){
+      if(!removed.length||removed.some(x=>now.get(x)?.length!==1))return undefined;
+      const indices=new Set(removed.map(x=>now.get(x)[0]));
+      return current.filter((_,i)=>!indices.has(i));
+    }
+    if(added.some(x=>now.has(x)))return undefined;
+    const insertions=[];let cursor=0;
+    while(cursor<a.length){
+      if(old.has(a[cursor])){cursor++;continue;}
+      const start=cursor;while(cursor<a.length&&!old.has(a[cursor]))cursor++;
+      const left=start>0?now.get(a[start-1]):[-1],right=cursor<a.length?now.get(a[cursor]):[c.length];
+      if(left?.length!==1||right?.length!==1||right[0]!==left[0]+1)return undefined;
+      insertions.push([right[0],after.slice(start,cursor)]);
+    }
+    const indices=insertions.map(x=>x[0]);
+    if(new Set(indices).size!==indices.length||indices.some((v,i)=>i>0&&v<indices[i-1]))return undefined;
+    const result=current.slice();
+    for(const [index,values] of insertions.reverse())result.splice(index,0,...values);
+    return result;
+  }
   function rebaseRules(before,after,current,layer){
     if(![before,after,current].every(a=>Array.isArray(a)&&a.length<=4096&&a.every(obj)))return undefined;
     const canonical=v=>{
@@ -3947,6 +3974,7 @@ function applyEffectiveGraphEdits(profile, edits) {
     };
     const b=before.map(canonical),a=after.map(canonical),c=current.map(canonical);
     const positions=list=>{const map=new Map();list.forEach((v,i)=>{const items=map.get(v)??[];items.push(i);map.set(v,items);});return map;};
+    if(b.length!==a.length){const membership=rebaseMembershipOfRules(before,after,current,b,a,c,positions);if(membership!==undefined)return membership;}
     const old=positions(b),next=positions(a),now=positions(c),operations=[];
     if(b.length===a.length){
       for(let i=0;i<b.length;i++)if(b[i]!==a[i]){
