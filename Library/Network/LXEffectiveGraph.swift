@@ -149,3 +149,70 @@ public enum LXEffectiveGraph {
         return try equal(root,decode(json)) ? json : output
     }
 }
+
+
+/// Lossless settings-first projection for ordinary routing. This does not invent
+/// a tag in an untagged rule. Positions are only local draft addresses, never
+/// persisted identities. Only a pure rule_set OR list may be split safely.
+public enum LXStudioRouteProjection {
+    public static func ruleSets(_ rule: [String: Any]) -> [String] {
+        if let values = rule["rule_set"] as? [String] { return values }
+        if let value = rule["rule_set"] as? String { return [value] }
+        return []
+    }
+    public static func isSimpleSetRule(_ rule: [String: Any]) -> Bool {
+        guard (rule["action"] as? String ?? "route") == "route",
+              rule["outbound"] is String,
+              !ruleSets(rule).isEmpty,
+              Set(ruleSets(rule)).count == ruleSets(rule).count else { return false }
+        return Set(rule.keys).isSubset(of: ["type", "rule_set", "action", "outbound"]) &&
+            (rule["type"] as? String ?? "default") == "default"
+    }
+    public static func isProtected(_ rule: [String: Any], endpoints: Set<String>) -> Bool {
+        let action = rule["action"] as? String ?? "route"
+        guard action == "route", let target = rule["outbound"] as? String else { return true }
+        if endpoints.contains(target) || target == "tailscale" || rule["ip_is_private"] != nil ||
+            rule["source_ip_cidr"] != nil || rule["inbound"] != nil || rule["protocol"] != nil ||
+            rule["clash_mode"] as? String == "Direct" || rule["clash_mode"] as? String == "Global" { return true }
+        // The generator's early corporate bootstrap and LAN rules must not
+        // be retargeted by a generic rule editor. Until durable provenance is
+        // available, only known non-system rule-set rules are writable here.
+        let sets = ruleSets(rule)
+        if sets.isEmpty { return true }
+        return sets.contains { tag in
+            let key = tag.lowercased()
+            return ["corp", "tailscale", "localdev", "bootstrap", "private", "lan", "sso"].contains {
+                key == $0 || key.hasPrefix($0 + "-") || key.hasPrefix($0 + "_")
+            }
+        }
+    }
+    public static func retarget(_ rules: [Any], index: Int, ruleSet: String?, target: String,
+                                available: Set<String>, endpoints: Set<String>) throws -> [Any] {
+        guard rules.indices.contains(index), let rule = rules[index] as? [String: Any],
+              !isProtected(rule, endpoints: endpoints), available.contains(target),
+              !endpoints.contains(target), let previous = rule["outbound"] as? String else {
+            throw NSError(domain: "ConfigStudio", code: 210, userInfo: [NSLocalizedDescriptionKey: "Правило защищено или назначение недоступно."])
+        }
+        guard previous != target else { return rules }
+        var result = rules
+        var edited = rule
+        edited["outbound"] = target
+        if let ruleSet {
+            let sets = ruleSets(rule)
+            guard isSimpleSetRule(rule), sets.contains(ruleSet) else {
+                throw NSError(domain: "ConfigStudio", code: 211, userInfo: [NSLocalizedDescriptionKey: "Нельзя разделить составное правило без изменения его семантики."])
+            }
+            if sets.count > 1 {
+                edited["rule_set"] = [ruleSet]
+                var remainder = rule
+                remainder["rule_set"] = sets.filter { $0 != ruleSet }
+                // Place the selected set immediately before its original OR
+                // remainder; no unrelated rule moves and no duplicate set.
+                result.replaceSubrange(index...index, with: [edited, remainder])
+                return result
+            }
+        }
+        result[index] = edited
+        return result
+    }
+}
