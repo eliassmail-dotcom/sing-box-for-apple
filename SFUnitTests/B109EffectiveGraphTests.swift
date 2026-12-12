@@ -117,5 +117,21 @@ final class B109EffectiveGraphTests: XCTestCase {
         XCTAssertThrowsError(try LXEffectiveGraph.apply(json([a,fresh,b,c]),edits:inserted))
         XCTAssertThrowsError(try LXEffectiveGraph.apply(json([a,b,c,b]),edits:removed))
     }
+    func testExactDNSCascadePriorityAndExternalDependencyProtection() throws {
+        let scope:[String:Any]=["rule_set":["apple-domains"]]
+        let a:[String:Any]=scope.merging(["action":"evaluate","server":"A","tag":"dns-eval-apple","timeout":"3s"]){_,n in n}
+        let ok:[String:Any]=scope.merging(["action":"respond","match_response":"dns-eval-apple","response_rcode":"NOERROR"]){_,n in n}
+        let nx:[String:Any]=scope.merging(["action":"respond","match_response":"dns-eval-apple","response_rcode":"NXDOMAIN"]){_,n in n}
+        let final:[String:Any]=scope.merging(["action":"route","server":"B","timeout":"3s"]){_,n in n}
+        let rules:[Any]=[a,ok,nx,final]
+        XCTAssertEqual(LXStudioDNSProjection.cascades(rules).first?.servers,["A","B"])
+        XCTAssertEqual(LXStudioDNSProjection.linked(scope.merging(["action":"route","outbound":"direct"]){_,n in n},rules:rules).count,1)
+        let result=try LXStudioDNSProjection.replace(rules,id:"dns-eval-apple",servers:["B","A","C"],timeout:"2s",available:["A","B","C"])
+        XCTAssertEqual(result.count,7)
+        XCTAssertEqual(LXStudioDNSProjection.cascades(result).first?.servers,["B","A","C"])
+        XCTAssertEqual(LXStudioDNSProjection.cascades(result).first?.timeout,"2s")
+        let foreign:[Any]=rules+[["action":"respond","match_response":"dns-eval-apple"]]
+        XCTAssertThrowsError(try LXStudioDNSProjection.replace(foreign,id:"dns-eval-apple",servers:["A","C"],timeout:"3s",available:["A","B","C"]))
+    }
 }
 #endif

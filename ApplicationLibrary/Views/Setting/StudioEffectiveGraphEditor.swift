@@ -398,6 +398,7 @@ private struct StudioSettingsCollection: View {
     @State private var busy = false
     @State private var editing: Record?
     @State private var pendingSplit: Split?
+    @State private var linkedDNS:LXStudioDNSProjection.Cascade?
     private struct Record: Identifiable {
         let id: Int
         let value: StudioGraphValue
@@ -538,6 +539,9 @@ private struct StudioSettingsCollection: View {
                 }
                 .contextMenu {
                     if !locked {
+                        ForEach(LXStudioDNSProjection.linked(rule,rules:draft.child(["dns","rules"]) as? [Any] ?? [])){binding in
+                            Button{linkedDNS=binding} label:{Label("DNS · "+dnsTitle(binding),systemImage:"globe")}
+                        }
                         Button { moveRoute(index,-1) } label:{Label("Выше",systemImage:"arrow.up")}
                         Button { moveRoute(index,1) } label:{Label("Ниже",systemImage:"arrow.down")}
                         Button { if let value=try? StudioGraphValue(rule){editing=Record(id:records.count,value:value,title:"Копия правила",writable:true)} } label:{Label("Копировать",systemImage:"plus.square.on.square")}
@@ -595,12 +599,38 @@ private struct StudioSettingsCollection: View {
             }
         }
     }
+    private func dnsTitle(_ binding:LXStudioDNSProjection.Cascade)->String {
+        switch binding.id {
+        case "dns-eval-mode-direct":return "Direct DNS"
+        case "dns-eval-mode-proxy":return "Proxy DNS"
+        case "dns-eval-default-proxy":return "Остальные DNS-запросы"
+        case "dns-eval-bootstrap":return "DNS имён узлов · bootstrap"
+        default:return StudioDNSExplanation.conditionsDescription(binding.scope)
+        }
+    }
     @ViewBuilder private func dnsSections(_ document: StudioDocument) -> some View {
         let catalog = StudioDNSSchemeCatalog(document:document)
-        Section("Схемы разрешения") {
+        let actual=LXStudioDNSProjection.cascades(records)
+        let covered=Set(actual.flatMap(\.indices))
+        Section("Реальные схемы и приоритеты") {
+            ForEach(actual){binding in
+                if match(dnsTitle(binding),binding.servers.joined(separator:" ")){
+                    NavigationLink{
+                        StudioDNSCascadeEditor(title:dnsTitle(binding),root:draft,binding:binding,available:resolvers){draft=$0}
+                    }label:{
+                        VStack(alignment:.leading,spacing:4){
+                            Text(dnsTitle(binding))
+                            Text(binding.servers.joined(separator:" → ")).font(.caption).foregroundStyle(.secondary)
+                            if !binding.writable{Label("Системная схема",systemImage:"lock").font(.caption2)}
+                        }
+                    }
+                }
+            }
+        }
+        Section("Другие наблюдаемые схемы") {
             ForEach(catalog.schemes) { scheme in
                 ForEach(scheme.bindings) { binding in
-                    if match(binding.description,scheme.serversInOrder.joined(separator:" ")) { schemeBinding(binding) }
+                    if Set(binding.ruleIndexes).isDisjoint(with:covered) && match(binding.description,scheme.serversInOrder.joined(separator:" ")) { schemeBinding(binding) }
                 }
             }
         }
@@ -738,6 +768,9 @@ private struct StudioSettingsCollection: View {
                 }
             }.navigationViewStyle(.stack)
         }
+        .sheet(item:$linkedDNS){binding in
+            NavigationView{StudioDNSCascadeEditor(title:dnsTitle(binding),root:draft,binding:binding,available:resolvers){draft=$0}}.navigationViewStyle(.stack)
+        }
         .confirmationDialog("Изменить назначение только этого набора?",isPresented:Binding(get:{ pendingSplit != nil },set:{ if !$0 { pendingSplit = nil } }),titleVisibility:.visible) {
             Button("Разделить правило и изменить маршрут") {
                 if let change = pendingSplit { retarget(change.index,set:change.tag,target:change.target) }
@@ -750,6 +783,60 @@ private struct StudioSettingsCollection: View {
     }
 }
 
+
+
+@MainActor
+private struct StudioDNSCascadeEditor:View {
+    @Environment(\.dismiss) private var dismiss
+    let title:String
+    let root:StudioGraphValue
+    let binding:LXStudioDNSProjection.Cascade
+    let available:[String]
+    let onSave:(StudioGraphValue)->Void
+    @State private var servers:[String]
+    @State private var timeout:String
+    @State private var error:String?
+    init(title:String,root:StudioGraphValue,binding:LXStudioDNSProjection.Cascade,available:[String],onSave:@escaping(StudioGraphValue)->Void){
+        self.title=title;self.root=root;self.binding=binding;self.available=available;self.onSave=onSave
+        _servers=State(initialValue:binding.servers);_timeout=State(initialValue:binding.timeout)
+    }
+    var body:some View {
+        Form {
+            Section("Схема") {
+                Text(binding.scope.isEmpty ? "Остальные DNS-запросы":StudioDNSExplanation.conditionsDescription(binding.scope))
+                    .font(.footnote).foregroundStyle(.secondary)
+                ForEach(servers.indices,id:\.self){index in
+                    HStack{
+                        Text(index==0 ? "Основной":index==1 ? "Резервный":"Аварийный")
+                        Spacer()
+                        Picker("Сервер",selection:Binding(get:{servers[index]},set:{servers[index]=$0})){
+                            ForEach(Array(Set(available+[servers[index]])).sorted(),id:\.self){Text($0).tag($0)}
+                        }.labelsHidden().disabled(!binding.writable)
+                    }
+                }
+                if binding.writable {
+                    if servers.count<3,let next=available.first(where:{!servers.contains($0)}){
+                        Button("Добавить аварийный уровень"){servers.append(next)}
+                    }
+                    if servers.count>2 {Button("Удалить последний уровень",role:.destructive){servers.removeLast()}}
+                    TextField("Тайм-аут",text:$timeout).textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+                Text("Последовательный резерв: evaluate, принятие NOERROR/NXDOMAIN, затем следующий уровень. Параллельное избрание внутри DNS-группы настраивается в серверах.").font(.caption).foregroundStyle(.secondary)
+            }
+            if let error{Text(error).foregroundStyle(.red).font(.footnote)}
+            Section{
+                if binding.writable{Button("Готово"){
+                    do{
+                        let rules=root.child(["dns","rules"]) as? [Any] ?? []
+                        let next=try LXStudioDNSProjection.replace(rules,id:binding.id,servers:servers,timeout:timeout,available:Set(available))
+                        onSave(try root.replacing(["dns","rules"],with:StudioGraphValue(next)));dismiss()
+                    }catch{self.error=error.localizedDescription}
+                }}
+                Button(binding.writable ? "Отменить":"Закрыть",role:.cancel){dismiss()}
+            }
+        }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+    }
+}
 
 @MainActor
 private struct StudioSettingsDNSBinding: View {

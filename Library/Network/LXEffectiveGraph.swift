@@ -397,3 +397,113 @@ public enum LXStudioRouteProjection {
         return result
     }
 }
+
+
+/// Projection of the *exact* sequential cascade emitted by the existing CS2
+/// compiler. No approximation of arbitrary evaluate/respond/race programs.
+/// Replacement preserves the original scope and refuses external tag users.
+public enum LXStudioDNSProjection {
+    public struct Cascade: Identifiable {
+        public let id: String
+        public let indices: [Int]
+        public let scope: [String:Any]
+        public let servers: [String]
+        public let timeout: String
+        public let writable: Bool
+    }
+    private static let operations:Set<String>=["action","server","tag","timeout"]
+    private static func same(_ a:Any,_ b:Any)->Bool{
+        guard let x=try? LXEffectiveGraph.encode(a),let y=try? LXEffectiveGraph.encode(b) else{return false}
+        return x==y
+    }
+    private static func scope(_ item:[String:Any])->[String:Any]{item.filter{!operations.contains($0.key)}}
+    private static func supportedScope(_ scope:[String:Any],depth:Int=0)->Bool{
+        guard depth<16 else{return false}
+        if scope["type"] as? String=="logical" {
+            guard Set(scope.keys).isSubset(of:["type","mode","rules","invert"]),["and","or"].contains(scope["mode"] as? String ?? ""),
+                let children=scope["rules"] as? [[String:Any]],!children.isEmpty else{return false}
+            return children.allSatisfy{supportedScope($0,depth:depth+1)}
+        }
+        let fields:Set<String>=["type","invert","domain","domain_suffix","domain_keyword","domain_regex","rule_set","clash_mode"]
+        return Set(scope.keys).isSubset(of:fields)
+    }
+    private static func references(_ value:Any,tag:String)->Bool{
+        if let dict=value as? [String:Any]{
+            if dict["match_response"] as? String==tag{return true}
+            return dict.values.contains{references($0,tag:tag)}
+        }
+        if let list=value as? [Any]{return list.contains{references($0,tag:tag)}}
+        return false
+    }
+    public static func cascades(_ rules:[Any])->[Cascade]{
+        guard let items=rules as? [[String:Any]] else{return []}
+        var result:[Cascade]=[],i=0
+        while i<items.count {
+            let first=items[i]
+            guard first["action"] as? String=="evaluate",let id=first["tag"] as? String,id.hasPrefix("dns-eval-"),
+                  let timeout=first["timeout"] as? String,let firstServer=first["server"] as? String else{i+=1;continue}
+            let conditions=scope(first)
+            guard supportedScope(conditions) else{i+=1;continue}
+            var cursor=i,servers:[String]=[],tags:[String]=[],valid=true
+            while cursor+2<items.count && items[cursor]["action"] as? String=="evaluate"{
+                let step=items[cursor]
+                let expectedTag=tags.isEmpty ? id:id+"-reserve"
+                guard tags.count<2,let server=step["server"] as? String,
+                    step["tag"] as? String==expectedTag,step["timeout"] as? String==timeout,
+                    same(scope(step),conditions) else{valid=false;break}
+                let responseScope=(conditions["type"] as? String=="logical" || conditions["invert"] as? Bool==true) ? [:]:conditions
+                for (offset,code) in [(1,"NOERROR"),(2,"NXDOMAIN")] {
+                    var expected=responseScope;expected["match_response"]=expectedTag;expected["response_rcode"]=code;expected["action"]="respond"
+                    if !same(items[cursor+offset],expected){valid=false;break}
+                }
+                if !valid{break}
+                servers.append(server);tags.append(expectedTag);cursor+=3
+            }
+            guard valid,!tags.isEmpty,cursor<items.count,items[cursor]["action"] as? String=="route",
+                  let last=items[cursor]["server"] as? String,items[cursor]["timeout"] as? String==timeout,
+                  same(scope(items[cursor]),conditions) else{i+=1;continue}
+            servers.append(last)
+            let indices=Array(i...cursor)
+            let outside=items.enumerated().filter{!indices.contains($0.offset)}.map(\.element)
+            let external=tags.contains{tag in outside.contains{references($0,tag:tag)||$0["tag"] as? String==tag}}
+            let key=id.lowercased()
+            let protected=key.contains("bootstrap") || key.contains("corp") || key.contains("tailscale") || key.contains("localdev") ||
+                servers.contains{["local","corp-dns","corp-dns-dynamic","tailscale-dns"].contains($0)}
+            // Unqualified cascade must be terminal; otherwise it shadows
+            // subsequent policies and is not an ordinary default binding.
+            let writable = !protected && !external && (conditions.isEmpty ? cursor==items.count-1:true) && firstServer==servers.first
+            result.append(.init(id:id,indices:indices,scope:conditions,servers:servers,timeout:timeout,writable:writable))
+            i=cursor+1
+        }
+        return result
+    }
+    public static func linked(_ route:[String:Any],rules:[Any])->[Cascade]{
+        let matcher=route.filter{!["action","outbound"].contains($0.key)}
+        guard !matcher.isEmpty else{return []}
+        return cascades(rules).filter{same($0.scope,matcher)}
+    }
+    public static func replace(_ rules:[Any],id:String,servers:[String],timeout:String,available:Set<String>)throws->[Any]{
+        func invalid()->NSError{NSError(domain:"ConfigStudio",code:220,userInfo:[NSLocalizedDescriptionKey:"Схема защищена, неоднозначна или содержит недопустимые серверы."])}
+        let found=cascades(rules).filter{$0.id==id}
+        guard found.count==1,let binding=found.first,binding.writable,
+              (2...3).contains(servers.count),Set(servers).count==servers.count,servers.allSatisfy({available.contains($0)}),
+              timeout.range(of:"^[1-9][0-9]*(ms|s|m)$",options:.regularExpression) != nil,
+              let start=binding.indices.first,let end=binding.indices.last else{throw invalid()}
+        if servers==binding.servers && timeout==binding.timeout{return rules}
+        let newTags=servers.count==3 ? [id,id+"-reserve"]:[id]
+        let outside=rules.enumerated().filter{!binding.indices.contains($0.offset)}.map(\.element)
+        guard !newTags.contains(where:{tag in outside.contains{item in references(item,tag:tag)||((item as? [String:Any])?["tag"] as? String)==tag}}) else{throw invalid()}
+        var replacement:[[String:Any]]=[]
+        for (index,server) in servers.dropLast().enumerated(){
+            let tag=newTags[index]
+            var evaluation=binding.scope;evaluation["action"]="evaluate";evaluation["server"]=server;evaluation["tag"]=tag;evaluation["timeout"]=timeout
+            replacement.append(evaluation)
+            for code in ["NOERROR","NXDOMAIN"]{
+                var respond=(binding.scope["type"] as? String=="logical" || binding.scope["invert"] as? Bool==true) ? [:]:binding.scope
+                respond["match_response"]=tag;respond["response_rcode"]=code;respond["action"]="respond";replacement.append(respond)
+            }
+        }
+        var final=binding.scope;final["action"]="route";final["server"]=servers.last!;final["timeout"]=timeout;replacement.append(final)
+        var output=rules;output.replaceSubrange(start...end,with:replacement);return output
+    }
+}
