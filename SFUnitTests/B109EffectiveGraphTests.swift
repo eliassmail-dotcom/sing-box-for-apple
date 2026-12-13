@@ -10,6 +10,17 @@ final class B109EffectiveGraphTests: XCTestCase {
     """
     private func equivalent(_ a:String,_ b:String) throws { XCTAssertTrue(try LXEffectiveGraph.edits(from:a,to:b).isEmpty) }
 
+    func testB110RuleCardShowsConditionsAndMasksSecrets() throws {
+        let rule: [String:Any] = ["action":"route","outbound":"direct","domain":["example.org","example.net"],"ip_cidr":["192.0.2.0/24"],"port":[443,8443]]
+        let detail = StudioGraphValue.detail(rule)
+        for expected in ["example.org","example.net","192.0.2.0/24","443","8443","direct"] {
+            XCTAssertTrue(detail.contains(expected),expected)
+        }
+        XCTAssertEqual(StudioGraphValue.conditionPreview(["sensitive"],key:"token"),"••••••")
+        XCTAssertFalse(StudioGraphValue.inlineStringField("private_key"))
+        XCTAssertTrue(StudioGraphValue.inlineStringField("domain"))
+    }
+
     func testOpeningAndSavingDoesNotChangeBytes() throws {
         let value=try StudioGraphValue(json:baseline)
         let edits=try LXEffectiveGraph.edits(from:baseline,to:value.json)
