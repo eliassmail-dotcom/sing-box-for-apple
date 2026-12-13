@@ -43,12 +43,27 @@ struct StudioGraphValue: Equatable {
         }
         return fallback
     }
-    static func detail(_ value: Any, key: String = "") -> String {
-        if let object = value as? [String: Any] {
-            let keys = ["type","format","action","url","domain","domain_suffix","ip_cidr","port","port_range","rule_set","server","outbound"]
-            return keys.compactMap { k in object[k].map { k + ": " + StudioDocumentFormatter.summary($0,key:k) } }.prefix(4).joined(separator:" · ")
+    static func conditionPreview(_ value: Any, key: String) -> String {
+        guard !StudioDocumentFormatter.isSensitiveKey(key) else { return "••••••" }
+        if let values = value as? [Any] {
+            if values.contains(where: { $0 is [String: Any] || $0 is [Any] }) {
+                return "\(values.count) элементов"
+            }
+            let prefix = values.prefix(4).map { StudioDocumentFormatter.summary($0,key:key) }.joined(separator:", ")
+            return values.count > 4 ? prefix + " … (+\(values.count - 4))" : prefix
         }
         return StudioDocumentFormatter.summary(value,key:key)
+    }
+    static func detail(_ value: Any, key: String = "") -> String {
+        guard !StudioDocumentFormatter.isSensitiveKey(key) else { return "••••••" }
+        if let object = value as? [String: Any] {
+            let keys = ["action","outbound","server","rule_set","domain","domain_suffix","domain_keyword","domain_regex","ip_cidr","source_ip_cidr","port","port_range","source_port","source_port_range","network","protocol","mode","invert","rules","strategy","type","format","url","detour"]
+            return keys.compactMap { k in object[k].map { StudioHumanFields.label(k) + ": " + conditionPreview($0,key:k) } }.joined(separator:" · ")
+        }
+        return conditionPreview(value,key:key)
+    }
+    static func inlineStringField(_ key: String) -> Bool {
+        !StudioDocumentFormatter.isSensitiveKey(key) && ["action","outbound","server","format","network","strategy","domain_strategy","domain","domain_suffix","domain_keyword","domain_regex","ip_cidr","source_ip_cidr","port_range","source_port_range","rule_set","protocol"].contains(key)
     }
     static func initial(_ kind: String) -> Any {
         switch kind {
@@ -148,7 +163,7 @@ struct StudioGraphValueEditor: View {
         VStack(alignment:.leading,spacing:4) {
             Text(title)
             let detail = StudioGraphValue.detail(value,key:key)
-            if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(4) }
+            if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true) }
         }
     }
     var body: some View {
@@ -158,10 +173,26 @@ struct StudioGraphValueEditor: View {
                     ForEach(object.keys.sorted(),id:\.self) { key in
                         if let value = object[key], search.isEmpty || key.localizedCaseInsensitiveContains(search) || StudioGraphValue.detail(value,key:key).localizedCaseInsensitiveContains(search),
                            let child = try? StudioGraphValue(value) {
-                            NavigationLink {
-                                AnyView(StudioGraphValueEditor(title:StudioHumanFields.label(key),field:key,value:child) { update(key:key,value:$0) })
-                            } label: { row(value,title:StudioHumanFields.label(key),key:key) }
-                            .swipeActions { Button(role:.destructive) { update(key:key,value:nil) } label: { Label("Удалить",systemImage:"trash") } }
+                            Group {
+                                if child.kind == "boolean" && !StudioDocumentFormatter.isSensitiveKey(key) {
+                                    Toggle(StudioHumanFields.label(key),isOn:Binding(
+                                        get: { draft.object?[key] as? Bool ?? false },
+                                        set: { if let next = try? StudioGraphValue($0) { update(key:key,value:next) } }))
+                                } else if child.kind == "string", StudioGraphValue.inlineStringField(key),
+                                          let string = value as? String, !string.contains("://") {
+                                    VStack(alignment:.leading,spacing:4) {
+                                        Text(StudioHumanFields.label(key)).font(.caption).foregroundStyle(.secondary)
+                                        TextField(StudioHumanFields.label(key),text:Binding(
+                                            get: { draft.object?[key] as? String ?? "" },
+                                            set: { if let next = try? StudioGraphValue($0) { update(key:key,value:next) } }))
+                                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                    }
+                                } else {
+                                    NavigationLink {
+                                        AnyView(StudioGraphValueEditor(title:StudioHumanFields.label(key),field:key,value:child) { update(key:key,value:$0) })
+                                    } label: { row(value,title:StudioHumanFields.label(key),key:key) }
+                                }
+                            }.swipeActions { Button(role:.destructive) { update(key:key,value:nil) } label: { Label("Удалить",systemImage:"trash") } }
                         }
                     }
                     Button { adding = true } label: { Label("Добавить параметр",systemImage:"plus") }
@@ -173,9 +204,17 @@ struct StudioGraphValueEditor: View {
                         let name = StudioGraphValue.label(value,fallback:"№\(index+1)")
                         if search.isEmpty || name.localizedCaseInsensitiveContains(search) || StudioGraphValue.detail(value).localizedCaseInsensitiveContains(search) {
                             if let child = try? StudioGraphValue(value) {
-                                NavigationLink {
-                                    AnyView(StudioGraphValueEditor(title:name,field:field,value:child) { update(index:index,value:$0) })
-                                } label: { row(value,title:name,key:field) }
+                                if child.kind == "string", StudioGraphValue.inlineStringField(field),
+                                   let string = value as? String, !string.contains("://") {
+                                    TextField(name,text:Binding(
+                                        get: { guard let items = draft.array, items.indices.contains(index) else { return "" }; return items[index] as? String ?? "" },
+                                        set: { if let next = try? StudioGraphValue($0) { update(index:index,value:next) } }))
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                } else {
+                                    NavigationLink {
+                                        AnyView(StudioGraphValueEditor(title:name,field:field,value:child) { update(index:index,value:$0) })
+                                    } label: { row(value,title:name,key:field) }
+                                }
                             }
                         }
                     }
