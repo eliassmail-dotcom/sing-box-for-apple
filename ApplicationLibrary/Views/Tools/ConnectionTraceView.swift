@@ -7,6 +7,14 @@ import SwiftUI
 // A bounded, explicit test through the current router. No background probes,
 // automatic service classifications, persistent traffic history or config writes.
 enum ConnectionTraceInput {
+    static let serviceTargets: [(name: String, url: String)] = [
+        ("Gemini", "https://gemini.google.com/"),
+        ("ChatGPT", "https://chatgpt.com/"),
+        ("YouTube", "https://www.youtube.com/"),
+        ("Telegram (Web)", "https://web.telegram.org/"),
+        ("Apple", "https://www.apple.com/")
+    ]
+
     static func validatedURL(_ input: String) -> String? {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.utf8.count <= 2048,
@@ -188,6 +196,11 @@ struct ConnectionTraceView: View {
     var body: some View {
         FormView {
             Section("Проверка соединения") {
+                Menu("Выбрать сервис") {
+                    ForEach(ConnectionTraceInput.serviceTargets, id: \.name) { target in
+                        Button(target.name) { model.input = target.url }
+                    }
+                }.disabled(model.running)
                 TextField("https://example.com", text: $model.input)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -200,7 +213,7 @@ struct ConnectionTraceView: View {
                     Text("HTTP").tag(LibboxConnectionTestDepthHTTP)
                 }.disabled(model.running)
                 Toggle("Без DNS-кэша", isOn: $model.fresh).disabled(model.running)
-                Text("Разовая проверка через текущий VPN. Результат не доказывает отсутствие утечек за пределами ядра.")
+                Text("Выбор сервиса заполняет только URL. Проверяется текущий DNS и маршрут к веб-адресу, а не все протоколы сервиса. Результат не доказывает отсутствие утечек за пределами ядра.")
                     .font(.caption).foregroundStyle(.secondary)
                 if model.running {
                     Button("Отменить") { model.cancel() }
