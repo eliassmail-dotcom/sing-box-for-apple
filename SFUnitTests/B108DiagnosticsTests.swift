@@ -22,6 +22,10 @@ final class B108DiagnosticsTests: XCTestCase {
         for url in ["", "https://", "example.org", "file:///tmp/file", "ftp://example.org", "https://user:pass@example.org", String(repeating: "a", count: 2049)] {
             XCTAssertNil(ConnectionTraceInput.validatedURL(url), url)
         }
+        XCTAssertEqual(ConnectionTraceInput.serviceTargets.count, 5)
+        for target in ConnectionTraceInput.serviceTargets {
+            XCTAssertEqual(ConnectionTraceInput.validatedURL(target.url), target.url)
+        }
         XCTAssertEqual(ConnectionTraceInput.validatedURL(" https://example.org/path "), "https://example.org/path")
         XCTAssertEqual(ConnectionTraceInput.validatedURL("http://[2001:db8::1]:80"), "http://[2001:db8::1]:80")
     }
