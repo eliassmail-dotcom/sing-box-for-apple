@@ -125,5 +125,18 @@ final class ConfigStudioTests: XCTestCase {
         XCTAssertNotEqual(groups[1].id, groups[4].id)
     }
 
+    func testGraphSchemaOffersTypedConditionsAndUnassignedTemplates() throws {
+        let fields = Dictionary(uniqueKeysWithValues: StudioGraphSchema.fields(scope: "route.rules").map { ($0.key, $0.kind) })
+        XCTAssertEqual(fields["domain"], "array")
+        XCTAssertEqual(fields["ip_cidr"], "array")
+        XCTAssertEqual(fields["port"], "array")
+        XCTAssertEqual(fields["invert"], "boolean")
+        XCTAssertEqual(StudioGraphSchema.templates(scope: "route.rules")[0].1["outbound"] as? String, "")
+        XCTAssertEqual(StudioGraphSchema.templates(scope: "dns.rules")[0].1["server"] as? String, "")
+        XCTAssertEqual(StudioGraphSchema.templates(scope: "route.rule_set")[0].1["format"] as? String, "binary")
+        XCTAssertTrue(StudioGraphSchema.choices(field: "action", scope: "route.rules").contains("hijack-dns"))
+        XCTAssertFalse(StudioGraphSchema.choices(field: "action", scope: "dns.rules").contains("hijack-dns"))
+    }
+
 }
 #endif

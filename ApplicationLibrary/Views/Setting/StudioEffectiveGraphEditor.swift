@@ -77,11 +77,102 @@ struct StudioGraphValue: Equatable {
     }
 }
 
+
+/// Common field types and empty object templates are UI suggestions, not
+/// hidden generator defaults. No destination or credential is fabricated.
+enum StudioGraphSchema {
+    struct Field: Identifiable {
+        let key: String
+        let kind: String
+        var id: String { key }
+    }
+
+    static func fields(scope: String) -> [Field] {
+        let condition: [(String, String)] = [
+            ("domain", "array"), ("domain_suffix", "array"), ("domain_keyword", "array"),
+            ("domain_regex", "array"), ("ip_cidr", "array"), ("source_ip_cidr", "array"),
+            ("port", "array"), ("port_range", "array"), ("source_port", "array"),
+            ("source_port_range", "array"), ("network", "array"), ("protocol", "array"),
+            ("rule_set", "array"), ("inbound", "array"), ("clash_mode", "string"),
+            ("ip_version", "number"), ("ip_is_private", "boolean"), ("invert", "boolean"),
+            ("type", "string"), ("mode", "string"), ("rules", "array")
+        ]
+        let items: [(String, String)]
+        if scope.hasPrefix("route.rules") || scope.hasPrefix("dns.rules") || scope.hasPrefix("route.rule_set.rules") {
+            if scope == "route.rules" { items = [("action", "string"), ("outbound", "string")] + condition }
+            else if scope == "dns.rules" { items = [("action", "string"), ("server", "string"), ("query_type", "array"), ("strategy", "string"), ("disable_cache", "boolean")] + condition }
+            else { items = condition }
+        } else {
+            switch scope {
+            case "route.rule_set":
+                items = [("tag", "string"), ("type", "string"), ("format", "string"), ("url", "string"), ("path", "string"), ("http_client", "string"), ("update_interval", "string"), ("rules", "array")]
+            case "outbounds", "endpoints", "inbounds", "dns.servers", "http_clients":
+                items = [("tag", "string"), ("type", "string"), ("server", "string"), ("server_port", "number"), ("address", "array"), ("detour", "string"), ("domain_resolver", "object"), ("tls", "object"), ("transport", "object"), ("outbounds", "array"), ("default", "string"), ("mode", "string"), ("interval", "string"), ("url", "string"), ("tolerance", "number"), ("listen_port", "number"), ("mtu", "number")]
+            case "route":
+                items = [("rules", "array"), ("rule_set", "array"), ("final", "string"), ("default_domain_resolver", "object"), ("auto_detect_interface", "boolean"), ("default_http_client", "string")]
+            case "dns":
+                items = [("servers", "array"), ("rules", "array"), ("final", "string"), ("strategy", "string"), ("cache_capacity", "number"), ("independent_cache", "boolean"), ("reverse_mapping", "boolean")]
+            default: items = []
+            }
+        }
+        return items.map { Field(key: $0.0, kind: $0.1) }
+    }
+
+    static func templates(scope: String) -> [(String, [String: Any])] {
+        switch scope {
+        case "route.rules":
+            return [("Маршрутизация", ["action": "route", "outbound": ""]),
+                    ("Логическое правило", ["type": "logical", "mode": "and", "rules": [Any](), "action": "route", "outbound": ""]),
+                    ("Блокировка", ["action": "reject"])]
+        case "dns.rules":
+            return [("DNS-маршрутизация", ["action": "route", "server": ""]),
+                    ("Логическое DNS-правило", ["type": "logical", "mode": "and", "rules": [Any](), "action": "route", "server": ""])]
+        case "route.rule_set":
+            return [("Удалённый SRS", ["type": "remote", "tag": "", "format": "binary", "url": ""]),
+                    ("Локальный набор", ["type": "local", "tag": "", "format": "binary", "path": ""]),
+                    ("Встроенный набор", ["type": "inline", "tag": "", "rules": [Any]()])]
+        case "dns.servers":
+            return ["https", "tls", "udp", "tcp", "quic", "h3", "fakeip", "local"].map { ($0, ["type": $0, "tag": ""]) }
+        case "outbounds":
+            return ["selector", "urltest", "chain", "direct", "vless", "trojan", "shadowsocks", "hysteria2", "tuic", "socks", "http"].map { type in
+                var value: [String: Any] = ["type": type, "tag": ""]
+                if ["selector", "urltest", "chain"].contains(type) { value["outbounds"] = [String]() }
+                return (StudioHumanFields.kind(type), value)
+            }
+        case "endpoints":
+            return ["wireguard", "openconnect", "openvpn", "tailscale"].map { ($0, ["type": $0, "tag": ""]) }
+        case "inbounds":
+            return ["tun", "mixed", "socks", "http"].map { ($0, ["type": $0, "tag": ""]) }
+        case "http_clients":
+            return [("HTTP-клиент", ["tag": ""])]
+        default:
+            if scope.hasSuffix(".rules") { return [("Условия", [:]), ("Логическая группа", ["type": "logical", "mode": "and", "rules": [Any]()])] }
+            return []
+        }
+    }
+
+    static func choices(field: String, scope: String) -> [String] {
+        switch field {
+        case "action":
+            if scope.hasPrefix("route.rules") { return ["route", "route-options", "reject", "hijack-dns", "sniff", "resolve", "bypass"] }
+            if scope.hasPrefix("dns.rules") { return ["route", "route-options", "evaluate", "respond", "predefined", "reject"] }
+            return []
+        case "mode":
+            if scope.hasPrefix("route.rules") || scope.hasPrefix("dns.rules") || scope.hasPrefix("route.rule_set.rules") { return ["and", "or"] }
+            return []
+        case "format": return scope == "route.rule_set" ? ["source", "binary"] : []
+        case "strategy": return scope.hasPrefix("dns") ? ["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"] : []
+        default: return []
+        }
+    }
+}
+
 @MainActor
 private struct StudioGraphAddView: View {
     @Environment(\.dismiss) private var dismiss
     let needsKey: Bool
     let existing: Set<String>
+    let scope: String
     let onAdd: (String, StudioGraphValue) -> Void
     @State private var key = ""
     @State private var kind = "string"
@@ -89,6 +180,34 @@ private struct StudioGraphAddView: View {
     var body: some View {
         NavigationView {
             Form {
+                if needsKey {
+                    let available = StudioGraphSchema.fields(scope: scope).filter { !existing.contains($0.key) }
+                    if !available.isEmpty {
+                        Section("Параметры") {
+                            ForEach(available) { field in
+                                Button(StudioHumanFields.label(field.key)) {
+                                    if let value = try? StudioGraphValue(StudioGraphValue.initial(field.kind)) {
+                                        onAdd(field.key, value); dismiss()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let presets = StudioGraphSchema.templates(scope: scope)
+                    if !presets.isEmpty {
+                        Section("Создать") {
+                            ForEach(presets.indices, id: \.self) { index in
+                                Button(presets[index].0) {
+                                    if let value = try? StudioGraphValue(presets[index].1) {
+                                        onAdd("", value); dismiss()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Section("Произвольное значение") {
                 if needsKey { TextField("Имя параметра",text:$key).textInputAutocapitalization(.never).autocorrectionDisabled() }
                 Picker("Тип значения",selection:$kind) {
                     Text("Строка").tag("string")
@@ -101,6 +220,7 @@ private struct StudioGraphAddView: View {
                 Button("Добавить") {
                     if let value = try? StudioGraphValue(StudioGraphValue.initial(kind)) { onAdd(key,value); dismiss() }
                 }.disabled(!valid)
+                }
             }.navigationTitle("Добавление")
                 .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Отмена") { dismiss() } } }
         }.navigationViewStyle(.stack)
@@ -114,6 +234,7 @@ struct StudioGraphValueEditor: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
     let field: String
+    let scope: String
     let onSave: (StudioGraphValue) -> Void
     let onCommit: ((StudioGraphValue) async throws -> Void)?
     @State private var saving = false
@@ -122,8 +243,8 @@ struct StudioGraphValueEditor: View {
     @State private var adding = false
     @State private var error: String?
     @State private var search = ""
-    init(title: String, field: String = "", value: StudioGraphValue, onCommit: ((StudioGraphValue) async throws -> Void)? = nil, onSave: @escaping (StudioGraphValue) -> Void = { _ in }) {
-        self.title = title; self.field = field; self.onSave = onSave; self.onCommit = onCommit
+    init(title: String, field: String = "", scope: String? = nil, value: StudioGraphValue, onCommit: ((StudioGraphValue) async throws -> Void)? = nil, onSave: @escaping (StudioGraphValue) -> Void = { _ in }) {
+        self.title = title; self.field = field; self.scope = scope ?? field; self.onSave = onSave; self.onCommit = onCommit
         _draft = State(initialValue:value)
         _text = State(initialValue:(value.value as? String) ?? value.json)
     }
@@ -178,6 +299,16 @@ struct StudioGraphValueEditor: View {
                                     Toggle(StudioHumanFields.label(key),isOn:Binding(
                                         get: { draft.object?[key] as? Bool ?? false },
                                         set: { if let next = try? StudioGraphValue($0) { update(key:key,value:next) } }))
+                                } else if child.kind == "string", !StudioGraphSchema.choices(field: key, scope: scope).isEmpty,
+                                          let current = value as? String {
+                                    let choices = StudioGraphSchema.choices(field: key, scope: scope)
+                                    Picker(StudioHumanFields.label(key), selection: Binding(
+                                        get: { draft.object?[key] as? String ?? current },
+                                        set: { if let next = try? StudioGraphValue($0) { update(key: key, value: next) } })) {
+                                        ForEach(choices.contains(current) ? choices : [current] + choices, id: \.self) { choice in
+                                            Text(StudioHumanFields.display(choice, key: key)).tag(choice)
+                                        }
+                                    }
                                 } else if child.kind == "string", StudioGraphValue.inlineStringField(key),
                                           let string = value as? String, !string.contains("://") {
                                     VStack(alignment:.leading,spacing:4) {
@@ -189,7 +320,7 @@ struct StudioGraphValueEditor: View {
                                     }
                                 } else {
                                     NavigationLink {
-                                        AnyView(StudioGraphValueEditor(title:StudioHumanFields.label(key),field:key,value:child) { update(key:key,value:$0) })
+                                        AnyView(StudioGraphValueEditor(title:StudioHumanFields.label(key),field:key,scope:scope.isEmpty ? key : scope+"."+key,value:child) { update(key:key,value:$0) })
                                     } label: { row(value,title:StudioHumanFields.label(key),key:key) }
                                 }
                             }.swipeActions { Button(role:.destructive) { update(key:key,value:nil) } label: { Label("Удалить",systemImage:"trash") } }
@@ -212,7 +343,7 @@ struct StudioGraphValueEditor: View {
                                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                                 } else {
                                     NavigationLink {
-                                        AnyView(StudioGraphValueEditor(title:name,field:field,value:child) { update(index:index,value:$0) })
+                                        AnyView(StudioGraphValueEditor(title:name,field:field,scope:scope,value:child) { update(index:index,value:$0) })
                                     } label: { row(value,title:name,key:field) }
                                 }
                             }
@@ -254,7 +385,7 @@ struct StudioGraphValueEditor: View {
         .searchable(text:$search,prompt:"Найти")
         .toolbar { if draft.array != nil && search.isEmpty { ToolbarItem(placement:.navigationBarTrailing) { EditButton() } } }
         .sheet(isPresented:$adding) {
-            StudioGraphAddView(needsKey:draft.object != nil,existing:Set(draft.object?.keys.map{$0} ?? [])) { key,value in
+            StudioGraphAddView(needsKey:draft.object != nil,existing:Set(draft.object?.keys.map{$0} ?? []),scope:scope) { key,value in
                 if draft.object != nil { update(key:key,value:value) }
                 else if var array = draft.array { array.append(value.value); assign(array) }
             }
@@ -344,7 +475,7 @@ struct StudioEffectiveGraphEditor: View {
         let value=draft.child(path) ?? (path.last == "rules" || path.last == "rule_set" || path.last == "servers" || ["outbounds","endpoints","inbounds","http_clients"].contains(path.last ?? "") ? [Any]() as Any : [String:Any]() as Any)
         return NavigationLink {
             if let child=try? StudioGraphValue(value) {
-                StudioGraphValueEditor(title:name,field:path.last ?? "",value:child) { update(path,$0) }
+                StudioGraphValueEditor(title:name,field:path.last ?? "",scope:path.joined(separator:"."),value:child) { update(path,$0) }
             }
         } label: {
             HStack {
@@ -370,7 +501,7 @@ struct StudioEffectiveGraphEditor: View {
                     ForEach(group.indices, id: \.self) { index in
                         if routeRules.indices.contains(index), let child = try? StudioGraphValue(routeRules[index]) {
                             NavigationLink {
-                                StudioGraphValueEditor(title: "Правило №\(index + 1)", field: "rules", value: child) {
+                                StudioGraphValueEditor(title: "Правило №\(index + 1)", field: "rules", scope: "route.rules", value: child) {
                                     replaceItem(["route", "rules"], index: index, with: $0)
                                 }
                             } label: {
@@ -392,7 +523,7 @@ struct StudioEffectiveGraphEditor: View {
                             ForEach(matches, id: \.self) { index in
                                 if let child = try? StudioGraphValue(ruleSets[index]) {
                                     NavigationLink {
-                                        StudioGraphValueEditor(title: tag, field: "rule_set", value: child) {
+                                        StudioGraphValueEditor(title: tag, field: "rule_set", scope: "route.rule_set", value: child) {
                                             replaceItem(["route", "rule_set"], index: index, with: $0)
                                         }
                                     } label: {
@@ -492,7 +623,7 @@ struct StudioEffectiveSourceView: View {
             if let snapshot {
                 if let focus, let value=try? StudioGraphValue(snapshot.current.child(focus) ?? [Any]()) {
                     let title=focus == ["route","rule_set"] ? "Наборы правил" : focus == ["route","rules"] ? "Маршрутизация" : focus == ["dns","servers"] ? "DNS-серверы" : "DNS-правила"
-                    StudioGraphValueEditor(title:title,field:focus.last ?? "",value:value,onCommit:{ edited in
+                    StudioGraphValueEditor(title:title,field:focus.last ?? "",scope:focus.joined(separator:"."),value:value,onCommit:{ edited in
                         guard edited != value else { return }
                         let draft=try snapshot.current.replacing(focus,with:edited)
                         try await session.saveEffectiveGraph(baseline:snapshot.baseline,draft:draft.json,revision:snapshot.revision,source:snapshot.source)
