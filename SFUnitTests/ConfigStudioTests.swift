@@ -130,6 +130,7 @@ final class ConfigStudioTests: XCTestCase {
         XCTAssertEqual(fields["domain"], "array")
         XCTAssertEqual(fields["ip_cidr"], "array")
         XCTAssertEqual(fields["port"], "array")
+        XCTAssertEqual(StudioGraphSchema.elementKind(scope: "route.rules.port"), "number")
         XCTAssertEqual(fields["invert"], "boolean")
         XCTAssertEqual(StudioGraphSchema.templates(scope: "route.rules")[0].1["outbound"] as? String, "")
         XCTAssertEqual(StudioGraphSchema.templates(scope: "dns.rules")[0].1["server"] as? String, "")

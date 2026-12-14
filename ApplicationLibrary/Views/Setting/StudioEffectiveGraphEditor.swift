@@ -151,6 +151,11 @@ enum StudioGraphSchema {
         }
     }
 
+    static func elementKind(scope: String) -> String {
+        let field = scope.split(separator: ".").last.map(String.init) ?? ""
+        return ["port", "source_port"].contains(field) ? "number" : "string"
+    }
+
     static func choices(field: String, scope: String) -> [String] {
         switch field {
         case "action":
@@ -175,7 +180,11 @@ private struct StudioGraphAddView: View {
     let scope: String
     let onAdd: (String, StudioGraphValue) -> Void
     @State private var key = ""
-    @State private var kind = "string"
+    @State private var kind: String
+    init(needsKey: Bool, existing: Set<String>, scope: String, onAdd: @escaping (String, StudioGraphValue) -> Void) {
+        self.needsKey = needsKey; self.existing = existing; self.scope = scope; self.onAdd = onAdd
+        _kind = State(initialValue: needsKey ? "string" : StudioGraphSchema.elementKind(scope: scope))
+    }
     private var valid: Bool { !needsKey || (!key.isEmpty && !existing.contains(key) && !["__proto__","constructor","prototype"].contains(key)) }
     var body: some View {
         NavigationView {
@@ -557,7 +566,11 @@ struct StudioEffectiveGraphEditor: View {
                 Section("Направления трафика") {
                     ForEach(StudioDestinationProjection.groups(routeRules)) { group in destination(group) }
                     if let final = draft.child(["route", "final"]) as? String {
-                        HStack { Text("Остальной трафик"); Spacer(); Text(final).foregroundStyle(.secondary) }
+                        NavigationLink {
+                            if let child = try? StudioGraphValue(final) {
+                                StudioGraphValueEditor(title: "Остальной трафик", field: "final", scope: "route.final", value: child) { update(["route", "final"], $0) }
+                            }
+                        } label: { HStack { Text("Остальной трафик"); Spacer(); Text(final).foregroundStyle(.secondary) } }
                     }
                     if routeRules.isEmpty { Text("Правила ещё не настроены").foregroundStyle(.secondary) }
                 }
