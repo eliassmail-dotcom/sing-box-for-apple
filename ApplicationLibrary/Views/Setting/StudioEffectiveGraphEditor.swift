@@ -262,6 +262,48 @@ struct StudioGraphValueEditor: View {
     }
 }
 
+
+/// B111: a projection of actual route rules. The index is the identity within
+/// this draft; grouping never reorders or synthesizes rules. A logical rule
+/// may reference several rule sets and is shown exactly once.
+struct StudioDestinationProjection {
+    struct Group: Identifiable {
+        let id: String
+        let title: String
+        let target: String
+        var indices: [Int]
+        var ruleSets: [String]
+    }
+
+    static func references(_ rule: [String: Any]) -> [String] {
+        let direct = (rule["rule_set"] as? [String]) ?? (rule["rule_set"] as? String).map { [$0] } ?? []
+        let nested = (rule["rules"] as? [[String: Any]] ?? []).flatMap { references($0) }
+        var seen = Set<String>()
+        return (direct + nested).filter { seen.insert($0).inserted }
+    }
+
+    static func groups(_ rules: [Any]) -> [Group] {
+        var result: [Group] = []
+        var indices: [String: Int] = [:]
+        for (index, value) in rules.enumerated() {
+            let rule = value as? [String: Any] ?? [:]
+            let target = rule["outbound"] as? String ?? rule["action"] as? String ?? "route"
+            let sets = references(rule)
+            let title = sets.isEmpty ? target : sets.joined(separator: " + ")
+            // JSON encoding avoids ambiguous separator collisions in tags.
+            let parts = [target] + sets.sorted()
+            let key = (try? LXEffectiveGraph.encode(parts)) ?? String(index)
+            if let position = indices[key] {
+                result[position].indices.append(index)
+            } else {
+                indices[key] = result.count
+                result.append(Group(id: key, title: title, target: target, indices: [index], ruleSets: sets))
+            }
+        }
+        return result
+    }
+}
+
 @MainActor
 struct StudioEffectiveGraphEditor: View {
     @Environment(\.dismiss) private var dismiss
@@ -313,12 +355,81 @@ struct StudioEffectiveGraphEditor: View {
             }
         }
     }
+    private var routeRules: [Any] { draft.child(["route", "rules"]) as? [Any] ?? [] }
+    private var ruleSets: [Any] { draft.child(["route", "rule_set"]) as? [Any] ?? [] }
+    private func replaceItem(_ path: [String], index: Int, with value: StudioGraphValue) {
+        guard var items = draft.child(path) as? [Any], items.indices.contains(index) else { return }
+        items[index] = value.value
+        do { update(path, try StudioGraphValue(items)) }
+        catch { self.error = "Не удалось изменить объект." }
+    }
+    private func destination(_ group: StudioDestinationProjection.Group) -> some View {
+        NavigationLink {
+            List {
+                Section("Действующие правила · порядок в конфигурации") {
+                    ForEach(group.indices, id: \.self) { index in
+                        if routeRules.indices.contains(index), let child = try? StudioGraphValue(routeRules[index]) {
+                            NavigationLink {
+                                StudioGraphValueEditor(title: "Правило №\(index + 1)", field: "rules", value: child) {
+                                    replaceItem(["route", "rules"], index: index, with: $0)
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("№\(index + 1)")
+                                    Text(StudioGraphValue.detail(child.value)).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+                if !group.ruleSets.isEmpty {
+                    Section("Связанные наборы правил") {
+                        ForEach(group.ruleSets, id: \.self) { tag in
+                            let matches = ruleSets.indices.filter { (ruleSets[$0] as? [String: Any])?["tag"] as? String == tag }
+                            if matches.isEmpty {
+                                Label(tag, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                            }
+                            ForEach(matches, id: \.self) { index in
+                                if let child = try? StudioGraphValue(ruleSets[index]) {
+                                    NavigationLink {
+                                        StudioGraphValueEditor(title: tag, field: "rule_set", value: child) {
+                                            replaceItem(["route", "rule_set"], index: index, with: $0)
+                                        }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(tag)
+                                            Text(StudioGraphValue.detail(child.value)).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(group.title).navigationBarTitleDisplayMode(.inline)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(group.title)
+                Text("\(group.target) · \(group.indices.count) правил").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
     var body: some View {
         Form {
             Section {
                 Text("Фактические настройки сформированного профиля. Изменения заменяют значения, а не добавляют вторые правила. Все изменения применяются после проверки ядром.").font(.footnote).foregroundStyle(.secondary)
                 if changed { Text("Есть несохранённые изменения").foregroundStyle(.orange).font(.caption) }
                 if let error { Text(error).foregroundStyle(.red).font(.footnote) }
+            }
+            if focus == nil {
+                Section("Направления трафика") {
+                    ForEach(StudioDestinationProjection.groups(routeRules)) { group in destination(group) }
+                    if let final = draft.child(["route", "final"]) as? String {
+                        HStack { Text("Остальной трафик"); Spacer(); Text(final).foregroundStyle(.secondary) }
+                    }
+                    if routeRules.isEmpty { Text("Правила ещё не настроены").foregroundStyle(.secondary) }
+                }
             }
             Section("Конфигурация") {
                 ForEach(sections.indices,id:\.self) { i in

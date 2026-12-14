@@ -107,5 +107,23 @@ final class ConfigStudioTests: XCTestCase {
         XCTAssertNotNil(nested as? [String: Any])
     }
 
+    func testDestinationProjectionPreservesRuleOrderAndNestedReferences() throws {
+        let rules: [[String: Any]] = [
+            ["action": "sniff"],
+            ["rule_set": "Apple", "outbound": "VPN"],
+            ["type": "logical", "mode": "and", "rules": [["rule_set": ["Gemini", "Google"]], ["rule_set": "Gemini"]], "outbound": "Gemini Chain"],
+            ["rule_set": ["Apple"], "outbound": "VPN"],
+            ["rule_set": "Telegram", "outbound": "VPN"],
+            ["rule_set": "Apple", "outbound": "direct"]
+        ]
+        let groups = StudioDestinationProjection.groups(rules)
+        XCTAssertEqual(groups.map(\.indices), [[0], [1, 3], [2], [4], [5]])
+        XCTAssertEqual(groups[2].ruleSets, ["Gemini", "Google"])
+        XCTAssertEqual(groups[2].target, "Gemini Chain")
+        XCTAssertEqual(groups.flatMap(\.indices).sorted(), Array(rules.indices))
+        XCTAssertEqual(groups[1].title, "Apple")
+        XCTAssertNotEqual(groups[1].id, groups[4].id)
+    }
+
 }
 #endif
