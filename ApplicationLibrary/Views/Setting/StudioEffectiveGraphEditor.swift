@@ -105,7 +105,7 @@ enum StudioGraphSchema {
         } else {
             switch scope {
             case "route.rule_set":
-                items = [("tag", "string"), ("type", "string"), ("format", "string"), ("url", "string"), ("path", "string"), ("http_client", "string"), ("update_interval", "string"), ("rules", "array")]
+                items = [("tag", "string"), ("type", "string"), ("format", "string"), ("url", "string"), ("path", "string"), ("http_client", "object"), ("initial_path", "string"), ("update_interval", "string"), ("rules", "array")]
             case "outbounds", "endpoints", "inbounds", "dns.servers", "http_clients":
                 items = [("tag", "string"), ("type", "string"), ("server", "string"), ("server_port", "number"), ("address", "array"), ("detour", "string"), ("domain_resolver", "object"), ("tls", "object"), ("transport", "object"), ("outbounds", "array"), ("default", "string"), ("mode", "string"), ("interval", "string"), ("url", "string"), ("tolerance", "number"), ("jitter_weight", "number"), ("listen_port", "number"), ("mtu", "number")]
             case "route":
@@ -191,7 +191,7 @@ enum StudioGraphSchema {
         case "mode":
             if scope.hasPrefix("route.rules") || scope.hasPrefix("dns.rules") || scope.hasPrefix("route.rule_set.rules") { return ["and", "or"] }
             return []
-        case "format": return scope == "route.rule_set" ? ["source", "binary"] : []
+        case "format": return scope == "route.rule_set" ? ["", "source", "binary"] : []
         case "strategy": return scope.hasPrefix("dns") ? ["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"] : []
         default: return []
         }
@@ -419,7 +419,8 @@ struct StudioGraphValueEditor: View {
             if object.keys.contains(where: { next[$0] == nil }) {
                 pendingRuleSetType = value; confirmRuleSetType = true
             } else { assign(next) }
-        } else if let next = try? StudioGraphValue(value) { update(key:key,value:next) }
+        } else if scope == "route.rule_set" && key == "format" && value.isEmpty { update(key:key,value:nil) }
+        else if let next = try? StudioGraphValue(value) { update(key:key,value:next) }
     }
     private func scalarBinding(_ key: String) -> Binding<String> {
         Binding(get: { draft.object?[key] as? String ?? "" }, set: { changeString(key, $0) })
@@ -454,6 +455,7 @@ struct StudioGraphValueEditor: View {
                         let type = shown["type"] as? String
                         if type == "remote" && shown["url"] == nil { shown["url"] = "" }
                         if type == "local" && shown["path"] == nil { shown["path"] = "" }
+                        if (type == "local" || type == "remote") && shown["format"] == nil { shown["format"] = "" }
                     }
                     return shown
                 }()
@@ -473,7 +475,7 @@ struct StudioGraphValueEditor: View {
                                         get: { (draft.object?[key] as? String).flatMap { $0.isEmpty && key == "type" ? nil : $0 } ?? current },
                                         set: { changeString(key, $0) })) {
                                         ForEach(choices.contains(current) ? choices : [current] + choices, id: \.self) { choice in
-                                            Text(StudioHumanFields.display(choice, key: key)).tag(choice)
+                                            Text(key == "format" && choice.isEmpty ? "Автоматически" : StudioHumanFields.display(choice, key: key)).tag(choice)
                                         }
                                     }.pickerStyle(.menu)
                                 } else if child.kind == "number", let number = value as? NSNumber, !StudioDocumentFormatter.isSensitiveKey(key) {

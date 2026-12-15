@@ -22,7 +22,7 @@ enum StudioHumanFields {
         "domain": "Точные домены", "domain_suffix": "Домены и поддомены",
         "domain_keyword": "Ключевые слова доменов", "domain_regex": "Выражения доменов",
         "ip_cidr": "IP-адреса и подсети", "source_ip_cidr": "Исходные сети",
-        "ip_is_private": "Частные IP-адреса", "rule_set": "Списки адресов",
+        "ip_is_private": "Частные IP-адреса", "rule_set": "Наборы правил",
         "rule_set_ip_cidr_match_source": "Списки: исходный IP",
         "network": "Сетевой протокол", "protocol": "Прикладной протокол",
         "network_type": "Тип подключения", "wifi_ssid": "Имя Wi-Fi", "wifi_bssid": "BSSID Wi-Fi",
@@ -50,7 +50,7 @@ enum StudioHumanFields {
         "multiplex": "Мультиплексирование", "packet_encoding": "Формат пакетов",
         "headers": "HTTP-заголовки", "host": "Хост", "path": "Путь",
         "http_client": "HTTP-клиент", "http_clients": "HTTP-клиенты",
-        "update_interval": "Обновление", "format": "Формат списка",
+        "update_interval": "Интервал обновления", "format": "Формат списка", "initial_path": "Начальный локальный файл", "jitter_weight": "Вес вариативности задержки", "invert": "Инвертировать условие",
         "download_detour": "Маршрут загрузки", "cache_file": "Кеш конфигурации",
         "clash_api": "Clash API", "external_controller": "Контроллер",
         "secret": "Ключ доступа", "allow_external": "Внешние подключения",
@@ -92,8 +92,9 @@ enum StudioHumanFields {
         case "openconnect": return "Корпоративный OpenConnect"
         case "wireguard": return "WireGuard"
         case "tun": return "Системный TUN"
-        case "remote": return "Внешний список"
-        case "local": return "Локальный список"
+        case "remote": return "Удалённый источник"
+        case "local": return "Локальный файл"
+        case "inline": return "Встроенный набор"
         case "https": return "DNS через HTTPS"
         case "tls": return "DNS через TLS"
         case "udp": return "UDP"
@@ -153,6 +154,7 @@ enum StudioHumanFields {
             if key == "mode" { return mode(str) }
             if key == "action" { return action(str) }
             if key == "type" { return kind(str) }
+            if key == "format" { return str == "binary" ? "SRS (бинарный)" : str == "source" ? "JSON" : str.isEmpty ? "Автоматически" : str }
             return str
         }
         if safe is NSNull { return "Не задано" }

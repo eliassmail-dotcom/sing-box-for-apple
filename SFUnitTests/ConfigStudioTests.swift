@@ -168,7 +168,7 @@ final class ConfigStudioTests: XCTestCase {
         XCTAssertEqual(next["format"] as? String,"binary")
         XCTAssertNil(next["path"])
         XCTAssertEqual(next["future_option"] as? Bool,true)
-        XCTAssertEqual(StudioGraphSchema.orderedKeys(next).prefix(3),["tag","type","format"])
+        XCTAssertEqual(Array(StudioGraphSchema.orderedKeys(next).prefix(3)),["tag","type","format"])
     }
 }
 #endif
