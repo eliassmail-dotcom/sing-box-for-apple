@@ -1,6 +1,8 @@
 #if os(iOS)
 import Foundation
 import XCTest
+import SwiftUI
+import UIKit
 @testable import ApplicationLibrary
 
 final class ConfigStudioTests: XCTestCase {
@@ -169,6 +171,39 @@ final class ConfigStudioTests: XCTestCase {
         XCTAssertNil(next["path"])
         XCTAssertEqual(next["future_option"] as? Bool,true)
         XCTAssertEqual(Array(StudioGraphSchema.orderedKeys(next).prefix(3)),["tag","type","format"])
+    }
+    @MainActor
+    func testB113NativeFormVisualEvidence() async throws {
+        let root = try StudioGraphValue(json:fixture)
+        let srs = try StudioGraphValue(["tag":"Apple","type":"remote","format":"binary","url":"https://example.invalid/apple.srs","update_interval":"24h"])
+        let hijack = try StudioGraphValue(["action":"hijack-dns","type":"logical","mode":"or","rules":[["protocol":"dns"],["port":53]]])
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let prior = scene?.windows.first(where: { $0.isKeyWindow })
+        let window = scene.map { UIWindow(windowScene:$0) } ?? UIWindow(frame:CGRect(x:0,y:0,width:393,height:852))
+        window.frame = CGRect(x:0,y:0,width:393,height:852)
+        defer { window.isHidden=true; prior?.makeKey() }
+        let screens: [(String,AnyView)] = [
+            ("B113-root",AnyView(StudioEffectiveGraphEditor(title:"Настройки · xv.",value:root) { _ in })),
+            ("B113-SRS-inline",AnyView(StudioGraphValueEditor(title:"Apple",field:"rule_set",scope:"route.rule_set",value:srs))),
+            ("B113-DNS-hijack-inline",AnyView(StudioGraphValueEditor(title:"Перехват DNS",field:"rules",scope:"route.rules",value:hijack)))
+        ]
+        for (name,view) in screens {
+            let host = UIHostingController(rootView:NavigationView { view }.navigationViewStyle(.stack))
+            window.rootViewController=host
+            window.makeKeyAndVisible()
+            host.view.setNeedsLayout(); host.view.layoutIfNeeded()
+            try await Task.sleep(nanoseconds:200_000_000)
+            let bounds = host.view.bounds
+            XCTAssertGreaterThan(bounds.width,0)
+            XCTAssertGreaterThan(bounds.height,0)
+            let rendered = UIGraphicsImageRenderer(bounds:bounds).image { context in
+                host.view.layer.render(in:context.cgContext)
+            }
+            let attachment = XCTAttachment(image:rendered)
+            attachment.name=name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
     }
 }
 #endif
