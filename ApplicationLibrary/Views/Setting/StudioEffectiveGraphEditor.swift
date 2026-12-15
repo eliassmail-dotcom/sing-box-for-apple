@@ -366,6 +366,7 @@ struct StudioGraphValueEditor: View {
     let scope: String
     let onSave: (StudioGraphValue) -> Void
     let onCommit: ((StudioGraphValue) async throws -> Void)?
+    let referenceChoices: [String:[String]]
     @State private var saving = false
     @State private var draft: StudioGraphValue
     @State private var text: String
@@ -374,8 +375,8 @@ struct StudioGraphValueEditor: View {
     @State private var search = ""
     @State private var pendingRuleSetType: String?
     @State private var confirmRuleSetType = false
-    init(title: String, field: String = "", scope: String? = nil, value: StudioGraphValue, onCommit: ((StudioGraphValue) async throws -> Void)? = nil, onSave: @escaping (StudioGraphValue) -> Void = { _ in }) {
-        self.title = title; self.field = field; self.scope = scope ?? field; self.onSave = onSave; self.onCommit = onCommit
+    init(title: String, field: String = "", scope: String? = nil, value: StudioGraphValue, referenceChoices: [String:[String]] = [:], onCommit: ((StudioGraphValue) async throws -> Void)? = nil, onSave: @escaping (StudioGraphValue) -> Void = { _ in }) {
+        self.title = title; self.field = field; self.scope = scope ?? field; self.onSave = onSave; self.onCommit = onCommit; self.referenceChoices = referenceChoices
         _draft = State(initialValue:value)
         _text = State(initialValue:(value.value as? String) ?? value.json)
     }
@@ -421,6 +422,14 @@ struct StudioGraphValueEditor: View {
             } else { assign(next) }
         } else if scope == "route.rule_set" && key == "format" && value.isEmpty { update(key:key,value:nil) }
         else if let next = try? StudioGraphValue(value) { update(key:key,value:next) }
+    }
+    private func choices(_ key: String) -> [String] {
+        let predefined = StudioGraphSchema.choices(field:key,scope:scope)
+        if !predefined.isEmpty { return predefined }
+        if key == "outbound" || key == "detour" || (scope == "route" && key == "final") { return referenceChoices["outbound"] ?? [] }
+        if (scope == "dns.rules" && key == "server") || (scope == "dns" && key == "final") { return referenceChoices["dns"] ?? [] }
+        if key == "rule_set" && scope != "route" { return referenceChoices["rule_set"] ?? [] }
+        return []
     }
     private func scalarBinding(_ key: String) -> Binding<String> {
         Binding(get: { draft.object?[key] as? String ?? "" }, set: { changeString(key, $0) })
@@ -468,9 +477,9 @@ struct StudioGraphValueEditor: View {
                                     Toggle(StudioHumanFields.label(key),isOn:Binding(
                                         get: { draft.object?[key] as? Bool ?? false },
                                         set: { if let next = try? StudioGraphValue($0) { update(key:key,value:next) } }))
-                                } else if child.kind == "string", !StudioGraphSchema.choices(field: key, scope: scope).isEmpty,
+                                } else if child.kind == "string", !choices(key).isEmpty,
                                           let current = value as? String {
-                                    let choices = StudioGraphSchema.choices(field: key, scope: scope)
+                                    let choices = choices(key)
                                     Picker(StudioHumanFields.label(key), selection: Binding(
                                         get: { (draft.object?[key] as? String).flatMap { $0.isEmpty && key == "type" ? nil : $0 } ?? current },
                                         set: { changeString(key, $0) })) {
@@ -507,12 +516,12 @@ struct StudioGraphValueEditor: View {
                                             if let value = try? StudioGraphValue(next) { update(key:key,value:value) }
                                         }
                                         NavigationLink {
-                                            StudioGraphValueEditor(title:"Все условия",field:key,scope:scope+"."+key,value:child) { update(key:key,value:$0) }
+                                            StudioGraphValueEditor(title:"Все условия",field:key,scope:scope+"."+key,value:child,referenceChoices:referenceChoices) { update(key:key,value:$0) }
                                         } label: { Text("Расширенные условия").font(.subheadline) }
                                     }
                                 } else {
                                     NavigationLink {
-                                        AnyView(StudioGraphValueEditor(title:StudioHumanFields.label(key),field:key,scope:scope.isEmpty ? key : scope+"."+key,value:child) { update(key:key,value:$0) })
+                                        AnyView(StudioGraphValueEditor(title:StudioHumanFields.label(key),field:key,scope:scope.isEmpty ? key : scope+"."+key,value:child,referenceChoices:referenceChoices) { update(key:key,value:$0) })
                                     } label: { row(value,title:StudioHumanFields.label(key),key:key) }
                                 }
                             }.swipeActions { Button(role:.destructive) { update(key:key,value:nil) } label: { Label("Удалить",systemImage:"trash") } }
@@ -534,7 +543,7 @@ struct StudioGraphValueEditor: View {
                                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                                 } else {
                                     NavigationLink {
-                                        AnyView(StudioGraphValueEditor(title:name,field:field,scope:scope,value:child) { update(index:index,value:$0) })
+                                        AnyView(StudioGraphValueEditor(title:name,field:field,scope:scope,value:child,referenceChoices:referenceChoices) { update(index:index,value:$0) })
                                     } label: { row(value,title:name,key:field) }
                                 }
                             }
@@ -703,6 +712,17 @@ struct StudioEffectiveGraphEditor: View {
         _draft=State(initialValue:value); _original=State(initialValue:value)
     }
     private var changed: Bool { draft != original }
+    private var referenceChoices: [String:[String]] {
+        func tags(_ path: [String]) -> [String] {
+            (draft.child(path) as? [[String:Any]] ?? []).flatMap { item in
+                (item["tag"] as? [String]) ?? (item["tag"] as? String).map { [$0] } ?? []
+            }.filter { !$0.isEmpty }
+        }
+        func unique(_ tags: [String]) -> [String] {
+            var seen = Set<String>(); return tags.filter { seen.insert($0).inserted }
+        }
+        return ["outbound":unique(tags(["outbounds"])+tags(["endpoints"])), "dns":unique(tags(["dns","servers"])), "rule_set":unique(tags(["route","rule_set"]))]
+    }
     private let sections: [([String],String,String)] = [
         (["route","rule_set"],"Наборы правил","list.bullet.rectangle"),
         (["route","rules"],"Маршрутизация · правила","arrow.triangle.branch"),
@@ -725,7 +745,7 @@ struct StudioEffectiveGraphEditor: View {
         let value=draft.child(path) ?? (path.last == "rules" || path.last == "rule_set" || path.last == "servers" || ["outbounds","endpoints","inbounds","http_clients"].contains(path.last ?? "") ? [Any]() as Any : [String:Any]() as Any)
         return NavigationLink {
             if let child=try? StudioGraphValue(value) {
-                StudioGraphValueEditor(title:name,field:path.last ?? "",scope:path.joined(separator:"."),value:child) { update(path,$0) }
+                StudioGraphValueEditor(title:name,field:path.last ?? "",scope:path.joined(separator:"."),value:child,referenceChoices:referenceChoices) { update(path,$0) }
             }
         } label: {
             HStack {
@@ -751,7 +771,7 @@ struct StudioEffectiveGraphEditor: View {
         let name = StudioHumanFields.action(action)
         return NavigationLink {
             if let child = try? StudioGraphValue(routeRules[index]) {
-                StudioGraphValueEditor(title:name,field:"rules",scope:"route.rules",value:child) { replaceItem(["route","rules"],index:index,with:$0) }
+                StudioGraphValueEditor(title:name,field:"rules",scope:"route.rules",value:child,referenceChoices:referenceChoices) { replaceItem(["route","rules"],index:index,with:$0) }
             }
         } label: {
             VStack(alignment:.leading,spacing:4) {
@@ -776,16 +796,18 @@ struct StudioEffectiveGraphEditor: View {
                        let index = group.indices.first {
                         NavigationLink {
                             if let child = try? StudioGraphValue(routeRules[index]) {
-                                StudioGraphValueEditor(title:group.title,field:"rules",scope:"route.rules",value:child) { replaceItem(["route","rules"],index:index,with:$0) }
+                                StudioGraphValueEditor(title:group.title,field:"rules",scope:"route.rules",value:child,referenceChoices:referenceChoices) { replaceItem(["route","rules"],index:index,with:$0) }
                             }
                         } label: { Text(group.title) }
                     } else { destination(group) }
                 }
                 if let final = draft.child(["route","final"]) as? String {
-                    TextField("Остальной трафик",text:Binding(
+                    let targets = referenceChoices["outbound"] ?? []
+                    Picker("Остальной трафик",selection:Binding(
                         get:{ draft.child(["route","final"]) as? String ?? final },
-                        set:{ if let value = try? StudioGraphValue($0) { update(["route","final"],value) } }))
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        set:{ if let value = try? StudioGraphValue($0) { update(["route","final"],value) } })) {
+                            ForEach(targets.contains(final) ? targets : [final]+targets,id:\.self) { target in Text(target).tag(target) }
+                        }.pickerStyle(.menu)
                 }
             }
             Section("Обработка трафика") {
@@ -796,6 +818,47 @@ struct StudioEffectiveGraphEditor: View {
                 link(["route"],"Параметры маршрутизатора","gearshape")
             }
         }.navigationTitle("Маршрутизация").navigationBarTitleDisplayMode(.inline)
+    }
+    private var outboundItems: [Any] { draft.child(["outbounds"]) as? [Any] ?? [] }
+    private func isGroup(_ value: Any) -> Bool {
+        let type = (value as? [String:Any])?["type"] as? String ?? ""
+        return ["selector","urltest","chain"].contains(type)
+    }
+    private func outboundCatalog(groups: Bool) -> some View {
+        Form {
+            Section(groups ? "Группы и цепочки" : "Узлы и маршруты") {
+                ForEach(outboundItems.indices.filter { isGroup(outboundItems[$0]) == groups },id:\.self) { index in
+                    let item = outboundItems[index]
+                    let tag = StudioGraphValue.label(item,fallback:"Без названия")
+                    if let value = try? StudioGraphValue(item) {
+                        NavigationLink {
+                            StudioGraphValueEditor(title:tag,field:"outbounds",scope:"outbounds",value:value,referenceChoices:referenceChoices) { replaceItem(["outbounds"],index:index,with:$0) }
+                        } label: {
+                            VStack(alignment:.leading,spacing:4) {
+                                Text(tag)
+                                if let type = (item as? [String:Any])?["type"] as? String { Text(StudioHumanFields.kind(type)).font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }
+                    }
+                }
+            }
+            Section("Добавить") {
+                let templates = StudioGraphSchema.templates(scope:"outbounds").filter { isGroup($0.1) == groups }
+                ForEach(templates.indices,id:\.self) { index in
+                    let template = templates[index]
+                    NavigationLink {
+                        if let value = try? StudioGraphValue(template.1) {
+                            StudioGraphValueEditor(title:template.0,field:"outbounds",scope:"outbounds",value:value,referenceChoices:referenceChoices) { new in
+                                if let next = try? StudioGraphValue(outboundItems+[new.value]) { update(["outbounds"],next) }
+                            }
+                        }
+                    } label: { Label(template.0,systemImage:"plus.circle") }
+                }
+            }
+            Section("Расширенные настройки") {
+                link(["outbounds"],"Все выходы по порядку","list.number")
+            }
+        }.navigationTitle(groups ? "Группы и стратегии" : "Узлы и подключения").navigationBarTitleDisplayMode(.inline)
     }
     private var dnsSection: some View {
         Form {
@@ -813,7 +876,7 @@ struct StudioEffectiveGraphEditor: View {
                     ForEach(group.indices, id: \.self) { index in
                         if routeRules.indices.contains(index), let child = try? StudioGraphValue(routeRules[index]) {
                             NavigationLink {
-                                StudioGraphValueEditor(title: "Правило №\(index + 1)", field: "rules", scope: "route.rules", value: child) {
+                                StudioGraphValueEditor(title: "Правило №\(index + 1)", field: "rules", scope: "route.rules", value: child, referenceChoices:referenceChoices) {
                                     replaceItem(["route", "rules"], index: index, with: $0)
                                 }
                             } label: {
@@ -831,7 +894,7 @@ struct StudioEffectiveGraphEditor: View {
                         ForEach(dnsIndices, id: \.self) { index in
                             if let child = try? StudioGraphValue(dnsRules[index]) {
                                 NavigationLink {
-                                    StudioGraphValueEditor(title: "DNS №\(index + 1)", field: "rules", scope: "dns.rules", value: child) {
+                                    StudioGraphValueEditor(title: "DNS №\(index + 1)", field: "rules", scope: "dns.rules", value: child, referenceChoices:referenceChoices) {
                                         replaceItem(["dns", "rules"], index: index, with: $0)
                                     }
                                 } label: {
@@ -854,7 +917,7 @@ struct StudioEffectiveGraphEditor: View {
                             ForEach(matches, id: \.self) { index in
                                 if let child = try? StudioGraphValue(ruleSets[index]) {
                                     NavigationLink {
-                                        StudioGraphValueEditor(title: tag, field: "rule_set", scope: "route.rule_set", value: child) {
+                                        StudioGraphValueEditor(title: tag, field: "rule_set", scope: "route.rule_set", value: child, referenceChoices:referenceChoices) {
                                             replaceItem(["route", "rule_set"], index: index, with: $0)
                                         }
                                     } label: {
@@ -886,7 +949,8 @@ struct StudioEffectiveGraphEditor: View {
             }
             if focus == nil {
                 Section("Настройки профиля") {
-                    link(["outbounds"],"Узлы, группы и стратегии","point.3.connected.trianglepath.dotted")
+                    NavigationLink { outboundCatalog(groups:false) } label: { Label("Узлы и подключения",systemImage:"server.rack") }
+                    NavigationLink { outboundCatalog(groups:true) } label: { Label("Группы и стратегии",systemImage:"point.3.connected.trianglepath.dotted") }
                     NavigationLink { routingSection } label: { Label("Маршрутизация",systemImage:"arrow.triangle.branch") }
                     link(["route","rule_set"],"Наборы правил","list.bullet.rectangle")
                     NavigationLink { dnsSection } label: { Label("DNS",systemImage:"globe") }
@@ -897,7 +961,7 @@ struct StudioEffectiveGraphEditor: View {
                 Section("Расширенные настройки") {
                     link(["http_clients"],"HTTP-клиенты","network")
                     link(["experimental"],"API и кэш","gearshape")
-                    NavigationLink { StudioGraphValueEditor(title:"Экспертный редактор",value:draft) { update([],$0) } }
+                    NavigationLink { StudioGraphValueEditor(title:"Экспертный редактор",value:draft,referenceChoices:referenceChoices) { update([],$0) } }
                         label:{ Label("Все поля конфигурации",systemImage:"curlybraces") }
                 }
             } else {
