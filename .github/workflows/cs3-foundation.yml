@@ -1,0 +1,17 @@
+name: CS3 Configuration First foundation
+on:
+  push:
+    branches: [feature/cs3-configuration-first]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test scripts/test_cs3.mjs
+      - run: node --test scripts/test_cs2_policy.mjs scripts/test_cs2_topology.mjs scripts/test_cs2_resources.mjs
