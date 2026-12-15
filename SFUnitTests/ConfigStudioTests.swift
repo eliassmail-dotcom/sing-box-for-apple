@@ -139,5 +139,25 @@ final class ConfigStudioTests: XCTestCase {
         XCTAssertFalse(StudioGraphSchema.choices(field: "action", scope: "dns.rules").contains("hijack-dns"))
     }
 
+    func testDestinationServiceProjectionIncludesLiteralAndSRSRulesAndLinkedDNS() throws {
+        let route: [[String: Any]] = [
+            ["domain_suffix": ["apple.com"], "outbound": "VPN"],
+            ["rule_set": ["apple-domains"], "outbound": "VPN"],
+            ["domain": ["gemini.google.com"], "outbound": "VPN"],
+            ["domain": ["not-apple.com"], "outbound": "VPN"]
+        ]
+        let groups = StudioDestinationProjection.groups(route)
+        XCTAssertEqual(groups.map(\.indices), [[0, 1], [2], [3]])
+        XCTAssertEqual(groups.map(\.title), ["Apple", "Gemini", "VPN"])
+        XCTAssertEqual(groups[0].ruleSets, ["apple-domains"])
+        let dns: [[String: Any]] = [
+            ["rule_set": "apple-domains", "server": "dns-1"],
+            ["domain_suffix": ["telegram.org"], "server": "dns-2"],
+            ["domain": ["icloud.com"], "server": "dns-3"]
+        ]
+        XCTAssertEqual(StudioDestinationProjection.linkedDNSIndices(groups[0], rules: dns), [0, 2])
+        XCTAssertNil(StudioDestinationProjection.serviceTitle(["domain": ["not-apple.com"]]))
+        XCTAssertTrue(StudioGraphSchema.fields(scope: "outbounds").contains { $0.key == "jitter_weight" && $0.kind == "number" })
+    }
 }
 #endif

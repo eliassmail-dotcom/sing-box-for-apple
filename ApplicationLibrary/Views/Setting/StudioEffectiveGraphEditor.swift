@@ -107,7 +107,7 @@ enum StudioGraphSchema {
             case "route.rule_set":
                 items = [("tag", "string"), ("type", "string"), ("format", "string"), ("url", "string"), ("path", "string"), ("http_client", "string"), ("update_interval", "string"), ("rules", "array")]
             case "outbounds", "endpoints", "inbounds", "dns.servers", "http_clients":
-                items = [("tag", "string"), ("type", "string"), ("server", "string"), ("server_port", "number"), ("address", "array"), ("detour", "string"), ("domain_resolver", "object"), ("tls", "object"), ("transport", "object"), ("outbounds", "array"), ("default", "string"), ("mode", "string"), ("interval", "string"), ("url", "string"), ("tolerance", "number"), ("listen_port", "number"), ("mtu", "number")]
+                items = [("tag", "string"), ("type", "string"), ("server", "string"), ("server_port", "number"), ("address", "array"), ("detour", "string"), ("domain_resolver", "object"), ("tls", "object"), ("transport", "object"), ("outbounds", "array"), ("default", "string"), ("mode", "string"), ("interval", "string"), ("url", "string"), ("tolerance", "number"), ("jitter_weight", "number"), ("listen_port", "number"), ("mtu", "number")]
             case "route":
                 items = [("rules", "array"), ("rule_set", "array"), ("final", "string"), ("default_domain_resolver", "object"), ("auto_detect_interface", "boolean"), ("default_http_client", "string")]
             case "dns":
@@ -422,6 +422,55 @@ struct StudioDestinationProjection {
         return (direct + nested).filter { seen.insert($0).inserted }
     }
 
+    // Presentation only. Classify explicit rule-set tags and literal domain
+    // conditions, never synthesize matches, redirect traffic or guess from IPs.
+    static func serviceTitle(_ rule: [String: Any]) -> String? {
+        var names = Set<String>()
+        func values(_ node: [String: Any], _ key: String) -> [String] {
+            (node[key] as? [String]) ?? (node[key] as? String).map { [$0] } ?? []
+        }
+        let mappings: [(String, [String], [String])] = [
+            ("Apple", ["apple", "icloud"], ["apple.com", "icloud.com", "icloud-content.com", "apple-dns.net", "mzstatic.com", "me.com"]),
+            ("Telegram", ["telegram"], ["telegram.org", "t.me", "telegram.me", "telegra.ph", "telegram.dog"]),
+            ("Gemini", ["gemini", "googleai"], ["gemini.google.com", "aistudio.google.com", "ai.google.dev", "generativelanguage.googleapis.com", "makersuite.google.com", "notebooklm.google", "notebooklm.google.com", "bard.google.com"]),
+            ("YouTube", ["youtube"], ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "youtubei.googleapis.com"]),
+            ("Google", ["google"], ["google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "google.dev"]),
+            ("Tailscale", ["tailscale"], ["tailscale.com", "ts.net"]),
+            ("OpenAI", ["openai"], ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"]),
+            ("Россия", ["russia", "ru"], []),
+            ("LocalDev", ["localdev", "localdevvpn"], [])
+        ]
+        for raw in references(rule) {
+            let tokens = Set(raw.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            for (name, tags, _) in mappings where !tokens.isDisjoint(with: tags) { names.insert(name) }
+        }
+        func visit(_ node: [String: Any]) {
+            for raw in values(node, "domain") + values(node, "domain_suffix") {
+                let host = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                // Prefer the most specific known suffix so Gemini is not
+                // relabelled as generic Google.
+                let matches = mappings.flatMap { name, _, suffixes in suffixes.filter { host == $0 || host.hasSuffix("." + $0) }.map { (name, $0.count) } }
+                if let match = matches.max(by: { $0.1 < $1.1 }) { names.insert(match.0) }
+            }
+            for child in node["rules"] as? [[String: Any]] ?? [] { visit(child) }
+        }
+        visit(rule)
+        let targets = [rule["outbound"] as? String, rule["server"] as? String].compactMap { $0?.lowercased() }
+        if targets.contains("corporate-vpn") || targets.contains("corp-dns-online") || targets.contains("corp-dns-dynamic") { names.insert("Corp 1") }
+        if targets.contains("cd-vpn") { names.insert("Corp 2") }
+        if targets.contains("tailscale") || targets.contains("tailscale-dns") { names.insert("Tailscale") }
+        return names.isEmpty ? nil : names.sorted().joined(separator: " + ")
+    }
+
+    static func linkedDNSIndices(_ group: Group, rules: [Any]) -> [Int] {
+        let known = Set(group.ruleSets)
+        return rules.indices.filter { index in
+            guard let rule = rules[index] as? [String: Any] else { return false }
+            if !known.isDisjoint(with: references(rule)) { return true }
+            return serviceTitle(rule) == group.title
+        }
+    }
+
     static func groups(_ rules: [Any]) -> [Group] {
         var result: [Group] = []
         var indices: [String: Int] = [:]
@@ -429,12 +478,15 @@ struct StudioDestinationProjection {
             let rule = value as? [String: Any] ?? [:]
             let target = rule["outbound"] as? String ?? rule["action"] as? String ?? "route"
             let sets = references(rule)
-            let title = sets.isEmpty ? target : sets.joined(separator: " + ")
-            // JSON encoding avoids ambiguous separator collisions in tags.
-            let parts = [target] + sets.sorted()
+            let service = serviceTitle(rule)
+            let title = service ?? (sets.isEmpty ? target : sets.joined(separator: " + "))
+            // A service label only groups the presentation; actual ordered
+            // rule indices and different destinations are never merged.
+            let parts = service.map { ["service", target, $0] } ?? (["raw", target] + sets.sorted())
             let key = (try? LXEffectiveGraph.encode(parts)) ?? String(index)
             if let position = indices[key] {
                 result[position].indices.append(index)
+                for tag in sets where !result[position].ruleSets.contains(tag) { result[position].ruleSets.append(tag) }
             } else {
                 indices[key] = result.count
                 result.append(Group(id: key, title: title, target: target, indices: [index], ruleSets: sets))
@@ -497,6 +549,7 @@ struct StudioEffectiveGraphEditor: View {
     }
     private var routeRules: [Any] { draft.child(["route", "rules"]) as? [Any] ?? [] }
     private var ruleSets: [Any] { draft.child(["route", "rule_set"]) as? [Any] ?? [] }
+    private var dnsRules: [Any] { draft.child(["dns", "rules"]) as? [Any] ?? [] }
     private func replaceItem(_ path: [String], index: Int, with value: StudioGraphValue) {
         guard var items = draft.child(path) as? [Any], items.indices.contains(index) else { return }
         items[index] = value.value
@@ -517,6 +570,25 @@ struct StudioEffectiveGraphEditor: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("№\(index + 1)")
                                     Text(StudioGraphValue.detail(child.value)).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+                let dnsIndices = StudioDestinationProjection.linkedDNSIndices(group, rules: dnsRules)
+                if !dnsIndices.isEmpty {
+                    Section("Связанные DNS-правила") {
+                        ForEach(dnsIndices, id: \.self) { index in
+                            if let child = try? StudioGraphValue(dnsRules[index]) {
+                                NavigationLink {
+                                    StudioGraphValueEditor(title: "DNS №\(index + 1)", field: "rules", scope: "dns.rules", value: child) {
+                                        replaceItem(["dns", "rules"], index: index, with: $0)
+                                    }
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("DNS №\(index + 1)")
+                                        Text(StudioGraphValue.detail(child.value)).font(.caption).foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }
