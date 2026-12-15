@@ -262,6 +262,100 @@ private struct StudioGraphAddView: View {
     }
 }
 
+
+// Primitive lists are fields, not independent screens. Keep each original
+// value's JSON type; edit only the selected element.
+@MainActor
+private struct StudioInlineListField: View {
+    let field: String
+    let scope: String
+    let values: [Any]
+    let onChange: ([Any]) -> Void
+    @State private var expanded = false
+    private func replace(_ index: Int,_ value: Any) {
+        guard values.indices.contains(index) else { return }
+        var next = values; next[index] = value; onChange(next)
+    }
+    private func remove(_ index: Int) {
+        guard values.indices.contains(index) else { return }
+        var next = values; next.remove(at:index); onChange(next)
+    }
+    @ViewBuilder private var rows: some View {
+        ForEach(values.indices,id:\.self) { index in
+            HStack {
+                if values[index] is String {
+                    TextField("Значение",text:Binding(
+                        get:{ values[index] as? String ?? "" },
+                        set:{ replace(index,$0) }))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                } else if let number = values[index] as? NSNumber {
+                    if StudioHumanFields.isBoolean(number) {
+                        Toggle("Значение",isOn:Binding(get:{ number.boolValue },set:{ replace(index,$0) }))
+                    } else if ["f","d"].contains(String(cString:number.objCType)) {
+                        TextField("Число",value:Binding<Double>(get:{ number.doubleValue },set:{ if $0.isFinite { replace(index,$0) } }),format:.number.grouping(.never))
+                            .keyboardType(.numbersAndPunctuation)
+                    } else {
+                        TextField("Число",value:Binding<Int64>(get:{ number.int64Value },set:{ replace(index,$0) }),format:.number.grouping(.never))
+                            .keyboardType(.numbersAndPunctuation)
+                    }
+                } else {
+                    Text("Не задано").foregroundStyle(.secondary)
+                }
+                Button(role:.destructive) { remove(index) } label: { Image(systemName:"minus.circle") }
+                    .buttonStyle(.borderless).accessibilityLabel("Удалить значение")
+            }
+        }
+        Button {
+            let kind = StudioGraphSchema.elementKind(scope:scope)
+            onChange(values + [StudioGraphValue.initial(kind)])
+        } label: { Label("Добавить значение",systemImage:"plus.circle") }.buttonStyle(.borderless)
+    }
+    var body: some View {
+        if values.count > 8 {
+            DisclosureGroup(isExpanded:$expanded) {
+                rows
+            } label: { Text(StudioHumanFields.label(field) + " · \(values.count)") }
+        } else {
+            VStack(alignment:.leading,spacing:8) {
+                Text(StudioHumanFields.label(field)).font(.caption).foregroundStyle(.secondary)
+                rows
+            }
+        }
+    }
+}
+
+@MainActor
+private struct StudioInlineDNSHijackConditions: View {
+    let conditions: [[String:Any]]
+    let onChange: ([[String:Any]]) -> Void
+    static func supports(_ conditions: [[String:Any]]) -> Bool {
+        !conditions.isEmpty && conditions.allSatisfy { rule in
+            rule.keys.allSatisfy { ["protocol","port"].contains($0) } && !rule.isEmpty &&
+            rule.values.allSatisfy { value in
+                if let list = value as? [Any] { return list.allSatisfy { $0 is String || $0 is NSNumber } }
+                return value is String || value is NSNumber
+            }
+        }
+    }
+    private func change(_ index: Int,_ key: String,_ value: Any) {
+        guard conditions.indices.contains(index) else { return }
+        var next = conditions; next[index][key] = value; onChange(next)
+    }
+    var body: some View {
+        ForEach(conditions.indices,id:\.self) { index in
+            ForEach(StudioGraphSchema.orderedKeys(conditions[index]),id:\.self) { key in
+                if let value = conditions[index][key] {
+                    StudioInlineListField(field:key,scope:"route.rules."+key,values:(value as? [Any]) ?? [value]) { next in
+                        // Preserve scalar encoding where it remains possible.
+                        if !(value is [Any]), next.count == 1 { change(index,key,next[0]) }
+                        else { change(index,key,next) }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A recursive native editor: arrays preserve order, nested logical rules are
 /// editable, scalar types are preserved. No raw JSON text is required.
 @MainActor
@@ -395,6 +489,24 @@ struct StudioGraphValueEditor: View {
                                         } else {
                                             TextField(StudioHumanFields.label(key),text:scalarBinding(key)).textInputAutocapitalization(.never).autocorrectionDisabled()
                                         }
+                                    }
+                                } else if child.kind == "array", let items = child.array,
+                                          !["rules","servers","endpoints","inbounds","http_clients"].contains(key), !(key == "rule_set" && scope == "route"),
+                                          items.allSatisfy({ $0 is String || $0 is NSNumber || $0 is NSNull }),
+                                          !StudioDocumentFormatter.isSensitiveKey(key) {
+                                    StudioInlineListField(field:key,scope:scope+"."+key,values:items) { next in
+                                        if let value = try? StudioGraphValue(next) { update(key:key,value:value) }
+                                    }
+                                } else if key == "rules", (object["action"] as? String) == "hijack-dns",
+                                          let rules = child.array as? [[String:Any]], StudioInlineDNSHijackConditions.supports(rules) {
+                                    VStack(alignment:.leading,spacing:8) {
+                                        Text("Условия перехвата").font(.headline)
+                                        StudioInlineDNSHijackConditions(conditions:rules) { next in
+                                            if let value = try? StudioGraphValue(next) { update(key:key,value:value) }
+                                        }
+                                        NavigationLink {
+                                            StudioGraphValueEditor(title:"Все условия",field:key,scope:scope+"."+key,value:child) { update(key:key,value:$0) }
+                                        } label: { Text("Расширенные условия").font(.subheadline) }
                                     }
                                 } else {
                                     NavigationLink {
