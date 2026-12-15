@@ -156,8 +156,34 @@ enum StudioGraphSchema {
         return ["port", "source_port"].contains(field) ? "number" : "string"
     }
 
+    static func orderedKeys(_ object: [String: Any]) -> [String] {
+        let priority = ["tag", "type", "action", "mode", "format", "url", "path", "server", "server_port", "outbound", "protocol", "network", "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "port", "rule_set", "rules", "update_interval", "initial_path", "http_client", "invert"]
+        return priority.filter { object[$0] != nil } + object.keys.filter { !priority.contains($0) }.sorted()
+    }
+
+    // Only known incompatible SRS variant keys are removed on an explicit
+    // source-type change. Unknown options remain visible and core-validated.
+    static func ruleSetChangingType(_ object: [String: Any], to type: String) -> [String: Any] {
+        guard ["remote", "local", "inline"].contains(type) else { return object }
+        let variants = ["url", "initial_path", "http_client", "update_interval", "download_detour", "path", "rules", "format"]
+        let allowed: Set<String> = type == "remote" ? ["url", "initial_path", "http_client", "update_interval", "download_detour", "format"] : type == "local" ? ["path", "format"] : ["rules"]
+        var next = object
+        next["type"] = type
+        for key in variants where !allowed.contains(key) { next.removeValue(forKey: key) }
+        if type == "remote" && next["url"] == nil { next["url"] = "" }
+        if type == "local" && next["path"] == nil { next["path"] = "" }
+        if type == "inline" && next["rules"] == nil { next["rules"] = [Any]() }
+        return next
+    }
+
     static func choices(field: String, scope: String) -> [String] {
         switch field {
+        case "type":
+            switch scope {
+            case "route.rule_set": return ["inline", "local", "remote"]
+            case "dns.servers": return ["https", "tls", "udp", "tcp", "quic", "h3", "fakeip", "local"]
+            default: return []
+            }
         case "action":
             if scope.hasPrefix("route.rules") { return ["route", "route-options", "reject", "hijack-dns", "sniff", "resolve", "bypass"] }
             if scope.hasPrefix("dns.rules") { return ["route", "route-options", "evaluate", "respond", "predefined", "reject"] }
@@ -252,6 +278,8 @@ struct StudioGraphValueEditor: View {
     @State private var adding = false
     @State private var error: String?
     @State private var search = ""
+    @State private var pendingRuleSetType: String?
+    @State private var confirmRuleSetType = false
     init(title: String, field: String = "", scope: String? = nil, value: StudioGraphValue, onCommit: ((StudioGraphValue) async throws -> Void)? = nil, onSave: @escaping (StudioGraphValue) -> Void = { _ in }) {
         self.title = title; self.field = field; self.scope = scope ?? field; self.onSave = onSave; self.onCommit = onCommit
         _draft = State(initialValue:value)
@@ -289,6 +317,32 @@ struct StudioGraphValueEditor: View {
             } else { onSave(result); dismiss() }
         } catch { self.error = "Введите корректное число." }
     }
+    private func changeString(_ key: String, _ value: String) {
+        if scope == "route.rule_set" && key == "type", let object = draft.object {
+            let current = object["type"] as? String ?? "inline"
+            guard current != value else { return }
+            let next = StudioGraphSchema.ruleSetChangingType(object, to: value)
+            if object.keys.contains(where: { next[$0] == nil }) {
+                pendingRuleSetType = value; confirmRuleSetType = true
+            } else { assign(next) }
+        } else if let next = try? StudioGraphValue(value) { update(key:key,value:next) }
+    }
+    private func scalarBinding(_ key: String) -> Binding<String> {
+        Binding(get: { draft.object?[key] as? String ?? "" }, set: { changeString(key, $0) })
+    }
+    @ViewBuilder private func numberField(_ key: String, _ number: NSNumber) -> some View {
+        if ["f", "d"].contains(String(cString: number.objCType)) {
+            TextField(StudioHumanFields.label(key), value: Binding<Double>(
+                get: { (draft.object?[key] as? NSNumber)?.doubleValue ?? number.doubleValue },
+                set: { if $0.isFinite, let next = try? StudioGraphValue($0) { update(key:key,value:next) } }), format: .number.grouping(.never))
+                .keyboardType(.numbersAndPunctuation)
+        } else {
+            TextField(StudioHumanFields.label(key), value: Binding<Int64>(
+                get: { (draft.object?[key] as? NSNumber)?.int64Value ?? number.int64Value },
+                set: { if let next = try? StudioGraphValue($0) { update(key:key,value:next) } }), format: .number.grouping(.never))
+                .keyboardType(.numbersAndPunctuation)
+        }
+    }
     private func row(_ value: Any, title: String, key: String = "") -> some View {
         VStack(alignment:.leading,spacing:4) {
             Text(title)
@@ -298,9 +352,19 @@ struct StudioGraphValueEditor: View {
     }
     var body: some View {
         Form {
-            if let object = draft.object {
-                Section("Параметры · \(object.count)") {
-                    ForEach(object.keys.sorted(),id:\.self) { key in
+            if let stored = draft.object {
+                let object: [String: Any] = {
+                    var shown = stored
+                    if scope == "route.rule_set" {
+                        if shown["type"] == nil || (shown["type"] as? String) == "" { shown["type"] = "inline" }
+                        let type = shown["type"] as? String
+                        if type == "remote" && shown["url"] == nil { shown["url"] = "" }
+                        if type == "local" && shown["path"] == nil { shown["path"] = "" }
+                    }
+                    return shown
+                }()
+                Section(scope == "route.rule_set" ? "Источник набора правил" : "Настройки") {
+                    ForEach(StudioGraphSchema.orderedKeys(object),id:\.self) { key in
                         if let value = object[key], search.isEmpty || key.localizedCaseInsensitiveContains(search) || StudioGraphValue.detail(value,key:key).localizedCaseInsensitiveContains(search),
                            let child = try? StudioGraphValue(value) {
                             Group {
@@ -312,20 +376,25 @@ struct StudioGraphValueEditor: View {
                                           let current = value as? String {
                                     let choices = StudioGraphSchema.choices(field: key, scope: scope)
                                     Picker(StudioHumanFields.label(key), selection: Binding(
-                                        get: { draft.object?[key] as? String ?? current },
-                                        set: { if let next = try? StudioGraphValue($0) { update(key: key, value: next) } })) {
+                                        get: { (draft.object?[key] as? String).flatMap { $0.isEmpty && key == "type" ? nil : $0 } ?? current },
+                                        set: { changeString(key, $0) })) {
                                         ForEach(choices.contains(current) ? choices : [current] + choices, id: \.self) { choice in
                                             Text(StudioHumanFields.display(choice, key: key)).tag(choice)
                                         }
-                                    }
-                                } else if child.kind == "string", StudioGraphValue.inlineStringField(key),
-                                          let string = value as? String, !string.contains("://") {
+                                    }.pickerStyle(.menu)
+                                } else if child.kind == "number", let number = value as? NSNumber, !StudioDocumentFormatter.isSensitiveKey(key) {
                                     VStack(alignment:.leading,spacing:4) {
                                         Text(StudioHumanFields.label(key)).font(.caption).foregroundStyle(.secondary)
-                                        TextField(StudioHumanFields.label(key),text:Binding(
-                                            get: { draft.object?[key] as? String ?? "" },
-                                            set: { if let next = try? StudioGraphValue($0) { update(key:key,value:next) } }))
-                                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                        numberField(key, number)
+                                    }
+                                } else if child.kind == "string" {
+                                    VStack(alignment:.leading,spacing:4) {
+                                        Text(StudioHumanFields.label(key)).font(.caption).foregroundStyle(.secondary)
+                                        if StudioDocumentFormatter.isSensitiveKey(key) || (key == "url" && ((value as? String)?.contains("?") == true || (value as? String)?.contains("@") == true)) {
+                                            SecureField(StudioHumanFields.label(key),text:scalarBinding(key)).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                        } else {
+                                            TextField(StudioHumanFields.label(key),text:scalarBinding(key)).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                        }
                                     }
                                 } else {
                                     NavigationLink {
@@ -344,8 +413,7 @@ struct StudioGraphValueEditor: View {
                         let name = StudioGraphValue.label(value,fallback:"№\(index+1)")
                         if search.isEmpty || name.localizedCaseInsensitiveContains(search) || StudioGraphValue.detail(value).localizedCaseInsensitiveContains(search) {
                             if let child = try? StudioGraphValue(value) {
-                                if child.kind == "string", StudioGraphValue.inlineStringField(field),
-                                   let string = value as? String, !string.contains("://") {
+                                if child.kind == "string", !StudioDocumentFormatter.isSensitiveKey(field) {
                                     TextField(name,text:Binding(
                                         get: { guard let items = draft.array, items.indices.contains(index) else { return "" }; return items[index] as? String ?? "" },
                                         set: { if let next = try? StudioGraphValue($0) { update(index:index,value:next) } }))
@@ -393,6 +461,13 @@ struct StudioGraphValueEditor: View {
         .navigationBarBackButtonHidden(saving)
         .searchable(text:$search,prompt:"Найти")
         .toolbar { if draft.array != nil && search.isEmpty { ToolbarItem(placement:.navigationBarTrailing) { EditButton() } } }
+        .confirmationDialog("Изменить тип источника?", isPresented:$confirmRuleSetType,titleVisibility:.visible) {
+            Button("Изменить тип",role:.destructive) {
+                if let type = pendingRuleSetType, let object = draft.object { assign(StudioGraphSchema.ruleSetChangingType(object,to:type)) }
+                pendingRuleSetType=nil
+            }
+            Button("Отмена",role:.cancel) { pendingRuleSetType=nil }
+        } message: { Text("Параметры прежнего типа, несовместимые с новым, будут удалены из черновика. Действующий профиль не изменится до сохранения.") }
         .sheet(isPresented:$adding) {
             StudioGraphAddView(needsKey:draft.object != nil,existing:Set(draft.object?.keys.map{$0} ?? []),scope:scope) { key,value in
                 if draft.object != nil { update(key:key,value:value) }
@@ -556,6 +631,67 @@ struct StudioEffectiveGraphEditor: View {
         do { update(path, try StudioGraphValue(items)) }
         catch { self.error = "Не удалось изменить объект." }
     }
+    private func ruleLink(_ index: Int) -> some View {
+        let rule = routeRules[index] as? [String: Any] ?? [:]
+        let action = rule["action"] as? String ?? "route"
+        let name = StudioHumanFields.action(action)
+        return NavigationLink {
+            if let child = try? StudioGraphValue(routeRules[index]) {
+                StudioGraphValueEditor(title:name,field:"rules",scope:"route.rules",value:child) { replaceItem(["route","rules"],index:index,with:$0) }
+            }
+        } label: {
+            VStack(alignment:.leading,spacing:4) {
+                Text(name)
+                Text("Правило №\(index+1)").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+    private var processingIndices: [Int] {
+        routeRules.indices.filter { index in
+            let rule = routeRules[index] as? [String: Any] ?? [:]
+            return ["sniff","hijack-dns","resolve","route-options"].contains(rule["action"] as? String ?? "")
+        }
+    }
+    private var routingSection: some View {
+        Form {
+            Section("Направления") {
+                ForEach(StudioDestinationProjection.groups(routeRules).filter { group in
+                    !group.indices.allSatisfy { processingIndices.contains($0) }
+                }) { group in
+                    if group.indices.count == 1 && group.ruleSets.isEmpty && StudioDestinationProjection.linkedDNSIndices(group,rules:dnsRules).isEmpty,
+                       let index = group.indices.first {
+                        NavigationLink {
+                            if let child = try? StudioGraphValue(routeRules[index]) {
+                                StudioGraphValueEditor(title:group.title,field:"rules",scope:"route.rules",value:child) { replaceItem(["route","rules"],index:index,with:$0) }
+                            }
+                        } label: { Text(group.title) }
+                    } else { destination(group) }
+                }
+                if let final = draft.child(["route","final"]) as? String {
+                    TextField("Остальной трафик",text:Binding(
+                        get:{ draft.child(["route","final"]) as? String ?? final },
+                        set:{ if let value = try? StudioGraphValue($0) { update(["route","final"],value) } }))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+            }
+            Section("Обработка трафика") {
+                ForEach(processingIndices,id:\.self) { index in ruleLink(index) }
+            }
+            Section("Порядок и расширенные параметры") {
+                link(["route","rules"],"Все правила по порядку","list.number")
+                link(["route"],"Параметры маршрутизатора","gearshape")
+            }
+        }.navigationTitle("Маршрутизация").navigationBarTitleDisplayMode(.inline)
+    }
+    private var dnsSection: some View {
+        Form {
+            Section("DNS") {
+                link(["dns","servers"],"Серверы и группы","server.rack")
+                link(["dns","rules"],"Правила DNS","list.bullet")
+                link(["dns"],"Параметры DNS","gearshape")
+            }
+        }.navigationTitle("DNS").navigationBarTitleDisplayMode(.inline)
+    }
     private func destination(_ group: StudioDestinationProjection.Group) -> some View {
         NavigationLink {
             List {
@@ -635,26 +771,27 @@ struct StudioEffectiveGraphEditor: View {
                 if let error { Text(error).foregroundStyle(.red).font(.footnote) }
             }
             if focus == nil {
-                Section("Направления трафика") {
-                    ForEach(StudioDestinationProjection.groups(routeRules)) { group in destination(group) }
-                    if let final = draft.child(["route", "final"]) as? String {
-                        NavigationLink {
-                            if let child = try? StudioGraphValue(final) {
-                                StudioGraphValueEditor(title: "Остальной трафик", field: "final", scope: "route.final", value: child) { update(["route", "final"], $0) }
-                            }
-                        } label: { HStack { Text("Остальной трафик"); Spacer(); Text(final).foregroundStyle(.secondary) } }
+                Section("Настройки профиля") {
+                    link(["outbounds"],"Узлы, группы и стратегии","point.3.connected.trianglepath.dotted")
+                    NavigationLink { routingSection } label: { Label("Маршрутизация",systemImage:"arrow.triangle.branch") }
+                    link(["route","rule_set"],"Наборы правил","list.bullet.rectangle")
+                    NavigationLink { dnsSection } label: { Label("DNS",systemImage:"globe") }
+                    link(["endpoints"],"Дополнительные VPN","shield")
+                    link(["inbounds"],"Сетевые интерфейсы и TUN","arrow.down.to.line")
+                    link(["lx"],"Параметры ядра","bolt.horizontal")
+                }
+                Section("Расширенные настройки") {
+                    link(["http_clients"],"HTTP-клиенты","network")
+                    link(["experimental"],"API и кэш","gearshape")
+                    NavigationLink { StudioGraphValueEditor(title:"Экспертный редактор",value:draft) { update([],$0) } }
+                        label:{ Label("Все поля конфигурации",systemImage:"curlybraces") }
+                }
+            } else {
+                Section("Настройки") {
+                    ForEach(sections.indices,id:\.self) { i in
+                        let item=sections[i]
+                        if focus == item.0 { link(item.0,item.1,item.2) }
                     }
-                    if routeRules.isEmpty { Text("Правила ещё не настроены").foregroundStyle(.secondary) }
-                }
-            }
-            Section("Конфигурация") {
-                ForEach(sections.indices,id:\.self) { i in
-                    let item=sections[i]
-                    if focus == nil || focus == item.0 { link(item.0,item.1,item.2) }
-                }
-                if focus == nil {
-                    NavigationLink { StudioGraphValueEditor(title:"Все параметры",value:draft) { update([],$0) } }
-                        label:{ Label("Все параметры, включая дополнительные",systemImage:"list.bullet.indent") }
                 }
             }
             if profileTools {

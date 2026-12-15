@@ -159,5 +159,16 @@ final class ConfigStudioTests: XCTestCase {
         XCTAssertNil(StudioDestinationProjection.serviceTitle(["domain": ["not-apple.com"]]))
         XCTAssertTrue(StudioGraphSchema.fields(scope: "outbounds").contains { $0.key == "jitter_weight" && $0.kind == "number" })
     }
+    func testB113RuleSetTypeMenuAndVariantSwitch() throws {
+        XCTAssertEqual(StudioGraphSchema.choices(field:"type",scope:"route.rule_set"),["inline","local","remote"])
+        let old: [String:Any] = ["tag":"Apple","type":"local","path":"/tmp/apple.srs","format":"binary","future_option":true]
+        let next = StudioGraphSchema.ruleSetChangingType(old,to:"remote")
+        XCTAssertEqual(next["tag"] as? String,"Apple")
+        XCTAssertEqual(next["url"] as? String,"")
+        XCTAssertEqual(next["format"] as? String,"binary")
+        XCTAssertNil(next["path"])
+        XCTAssertEqual(next["future_option"] as? Bool,true)
+        XCTAssertEqual(StudioGraphSchema.orderedKeys(next).prefix(3),["tag","type","format"])
+    }
 }
 #endif
