@@ -73,3 +73,11 @@ test('real legacy B111 graph can migrate as explicit editable configuration with
  for(const layer of [doc.graph.route,doc.graph.dns])layer.rules=layer.rules.filter(r=>!r.rule_set?.includes(tag));
  assert.ok(!compileDocument(doc).route.rule_set.some(r=>r.tag===tag));
 });
+
+test('async core validation cannot race caller edits into accepted document',async()=>{
+ const doc=manual();let release;const gate=new Promise(r=>{release=r});
+ const pending=prepareCandidate(doc,snapshots,async()=>{await gate;return true;});
+ doc.graph.route.final='direct';release();const accepted=await pending;
+ assert.equal(accepted.document.graph.route.final,'choice');
+ assert.equal(JSON.parse(accepted.json).route.final,'choice');
+});
