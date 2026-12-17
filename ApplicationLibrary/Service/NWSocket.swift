@@ -53,8 +53,12 @@ public final class NWSocket {
         self.connection = connection
     }
 
+    /// sec003: the header (length prefix) read must be bounded like the body;
+    /// a peer that connects and never sends a header must not hold a task open.
+    public static let defaultHeaderTimeout: TimeInterval = 10
+
     public func read(
-        headerTimeout: TimeInterval = 0,
+        headerTimeout: TimeInterval = NWSocket.defaultHeaderTimeout,
         bodyTimeout: TimeInterval = 60,
         maxMessageSize: Int = 32 * 1024 * 1024
     ) async throws -> Data {

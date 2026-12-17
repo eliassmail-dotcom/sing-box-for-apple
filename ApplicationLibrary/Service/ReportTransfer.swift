@@ -35,6 +35,38 @@ public struct ReportTransferManifest: Codable {
         self.totalBytes = totalBytes
         self.files = files
     }
+
+    /// sec003: the manifest arrives from another process through an application
+    /// service; every file name must be a plain file name inside the staging
+    /// directory (no separators, no dot segments, no duplicates).
+    public func validatedFileNames() throws -> [String] {
+        guard !files.isEmpty else {
+            throw ReportTransferError("Report is empty")
+        }
+        guard files.count <= ReportTransferLimits.maximumFiles else {
+            throw ReportTransferError("Invalid report manifest: too many files")
+        }
+        var seen = Set<String>()
+        var names: [String] = []
+        for file in files {
+            let name = file.name
+            guard !name.isEmpty,
+                  name != ".",
+                  name != "..",
+                  !name.contains("/"),
+                  !name.contains("\\"),
+                  !name.contains(":"),
+                  !name.unicodeScalars.contains(where: { $0.value < 0x20 }),
+                  name.utf8.count <= 255,
+                  name == (name as NSString).lastPathComponent,
+                  seen.insert(name).inserted
+            else {
+                throw ReportTransferError("Invalid report manifest: invalid file name")
+            }
+            names.append(name)
+        }
+        return names
+    }
 }
 
 public struct ReportTransferManifestFile: Codable {
@@ -58,6 +90,12 @@ public struct ReportTransferError: LocalizedError {
 public enum ReportTransferService {
     public static let applicationServiceName = "sing-box:report-transfer"
     public static let fileChunkSize = 64 * 1024
+}
+
+/// sec003: bounds for a report transferred over the application service.
+public enum ReportTransferLimits {
+    public static let maximumTotalBytes: UInt64 = 64 * 1024 * 1024
+    public static let maximumFiles = 64
 }
 
 public enum ReportTransferMessage {
