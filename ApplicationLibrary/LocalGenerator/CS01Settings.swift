@@ -14,7 +14,7 @@ struct CS01Settings: Codable {
     var subscriptionURL = ""
     var pastedSubscription: String? = nil
     var query: [String: String] = ["white":"true"]
-    var variables: [String: String] = ["EXCLUDED_NODE_NAME_PARTS":"Россия","WHITELIST_NODE_NAME_PARTS":"белый","RUSSIA_CHAIN_NODE_NAME_PARTS":"Россия","GEMINI_NODES":"Gemini"]
+    var variables: [String: String] = ["EXCLUDED_NODE_NAME_PARTS":"Россия","WHITELIST_NODE_NAME_PARTS":"белый","RUSSIA_CHAIN_NODE_NAME_PARTS":"Россия","GEMINI_NODES":"Gemini","CLAUDE_NODES":"Claude"]
     var profileName = "Локальный VPN"
     var otherSources: [CS01SourceDescriptor] = []
     var aggregateSources: [UUID]? = nil
@@ -39,6 +39,14 @@ struct CS01Settings: Codable {
             !$0.isEmpty && $0.range(of: #"^#?\s*[0-9]+[a-zA-Z]?$"#, options: .regularExpression) == nil
         }
         return parts.isEmpty ? "Gemini" : parts.joined(separator: "|")
+    }
+
+    // SVC-001: CLAUDE_NODES follows the same literal name-parts contract.
+    static func claudeNameParts(_ raw: String?) -> String {
+        let parts = (raw ?? "").split(separator: "|").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+            !$0.isEmpty && $0.range(of: #"^#?\s*[0-9]+[a-zA-Z]?$"#, options: .regularExpression) == nil
+        }
+        return parts.isEmpty ? "Claude" : parts.joined(separator: "|")
     }
     var active: CS01SourceDescriptor {
         CS01SourceDescriptor(id: sourceID, url: subscriptionURL, pasted: pastedSubscription ?? "", fetch: variables.filter { $0.key.hasPrefix("SUBSCRIPTION_") }, aggregateSources: aggregateSources)
@@ -142,6 +150,7 @@ struct CS01Settings: Codable {
             try settings.save()
         }
         settings.variables["GEMINI_NODES"] = geminiNameParts(settings.variables["GEMINI_NODES"])
+        settings.variables["CLAUDE_NODES"] = claudeNameParts(settings.variables["CLAUDE_NODES"])
         return settings
     }
     @MainActor func save() throws {

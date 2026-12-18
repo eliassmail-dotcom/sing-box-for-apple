@@ -17,11 +17,12 @@ struct CS01Override: Codable, Hashable {
     var white: Bool?
     var russia: Bool?
     var gemini: Bool?
+    var claude: Bool? = nil
     var labels: [String] = []
     var excludedLabels: [String]? = nil
     var priority: Int?
     var isEmpty: Bool {
-        enabled == nil && white == nil && russia == nil && gemini == nil && labels.isEmpty && (excludedLabels ?? []).isEmpty && priority == nil
+        enabled == nil && white == nil && russia == nil && gemini == nil && claude == nil && labels.isEmpty && (excludedLabels ?? []).isEmpty && priority == nil
     }
 }
 
@@ -494,9 +495,12 @@ struct CS01Row: Codable, Identifiable, Hashable {
     let white: Bool
     let russia: Bool
     let gemini: Bool
+    // SVC-001: optional to keep archived pre-Claude passports decodable.
+    let claude: Bool?
     let autoWhite: Bool
     let autoRussia: Bool
     let autoGemini: Bool
+    let autoClaude: Bool?
     let available: Bool
     let reason: String
     let logicalName: String
@@ -536,8 +540,8 @@ struct CS01Row: Codable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, fingerprint, providerIdentity, logicalIdentity, country, features, name, displayName, sourceIdentifier, aggregateSourceID, protocolName = "protocol"
         case profileID, profileTechnical, profilePosition, occurrenceMatch, connectionName, providerProfileName
-        case transport, security, server, port, sni, white, russia, gemini
-        case autoWhite, autoRussia, autoGemini, available, reason, logicalName, fallbackRole, catalogFallbackRole, catalogBase, generatorPools, sourceJSON, normalizedJSON, effectiveJSON
+        case transport, security, server, port, sni, white, russia, gemini, claude
+        case autoWhite, autoRussia, autoGemini, autoClaude, available, reason, logicalName, fallbackRole, catalogFallbackRole, catalogBase, generatorPools, sourceJSON, normalizedJSON, effectiveJSON
         case present, userAllowed, userReason, exclusionMatched, supported, supportReason, profileEligible, profileReason, included, logicalRelation, labels
     }
     var reasonText: String { Self.describe(reason) }
@@ -763,6 +767,7 @@ struct CS01Store: Codable {
             if let v = value.white { result["white"] = v }
             if let v = value.russia { result["russia"] = v }
             if let v = value.gemini { result["gemini"] = v }
+            if let v = value.claude { result["claude"] = v }
             if let v = value.priority { result["priority"] = v }
             return result
         }
@@ -1469,7 +1474,7 @@ struct CS01Store: Codable {
         let labels = Set(parent.labels).subtracting(denied).union(added)
         let exclusions = Set(parent.excludedLabels ?? []).subtracting(added).union(denied)
         return CS01Override(enabled: parent.enabled == false || child.enabled == false ? false : child.enabled ?? parent.enabled,
-            white:child.white ?? parent.white,russia:child.russia ?? parent.russia,gemini:child.gemini ?? parent.gemini,
+            white:child.white ?? parent.white,russia:child.russia ?? parent.russia,gemini:child.gemini ?? parent.gemini,claude:child.claude ?? parent.claude,
             labels:Array(labels).sorted(),excludedLabels:Array(exclusions).sorted(),priority:child.priority ?? parent.priority)
     }
     func effectiveManual(_ record: CS01Record) -> CS01Override {
@@ -1530,10 +1535,10 @@ struct CS01Store: Codable {
     static func defaults(_ key: String, variables: [String: String]) -> [CS01Rule] {
         let mapping: [String: (String, String)] = [
             "white": ("WHITELIST_NODE_NAME_PARTS", "белый"), "russia": ("RUSSIA_CHAIN_NODE_NAME_PARTS", "Россия"),
-            "gemini": ("GEMINI_NODES", ""), "exclude": ("EXCLUDED_NODE_NAME_PARTS", "Россия")
+            "gemini": ("GEMINI_NODES", ""), "claude": ("CLAUDE_NODES", ""), "exclude": ("EXCLUDED_NODE_NAME_PARTS", "Россия")
         ]
         guard let pair = mapping[key] else { return [] }
-        let value = key == "gemini" ? CS01Settings.geminiNameParts(variables[pair.0]) : (variables[pair.0] ?? pair.1)
+        let value = key == "gemini" ? CS01Settings.geminiNameParts(variables[pair.0]) : key == "claude" ? CS01Settings.claudeNameParts(variables[pair.0]) : (variables[pair.0] ?? pair.1)
         let parts = value.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if key == "exclude" {
             return parts.map { CS01Rule(value: $0, exclusionScope: "nonRussia") }

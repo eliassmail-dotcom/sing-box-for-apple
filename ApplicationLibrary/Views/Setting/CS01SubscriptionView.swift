@@ -341,6 +341,11 @@ final class CS01Session: ObservableObject {
             ?? CS2PresetSelection(id: "google-gemini", enabled: query["gmode"] == "true", dnsEnabled: query["gemini_dns"] == "true")
     }
 
+    var claudePresetSelection: CS2PresetSelection {
+        store.presetSelections?.first(where: { $0.id == "anthropic-claude" })
+            ?? CS2PresetSelection(id: "anthropic-claude", enabled: query["cmode"] == "true")
+    }
+
     func saveServicePolicies(_ policies: [CS2ServicePolicy], selections: [CS2PresetSelection]?, source: UUID) async throws {
         guard policies.count <= 128, policies.allSatisfy({ !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
             throw LocalGeneratorEngine.GeneratorError.invalidInput("Укажите название каждой политики.")
@@ -362,40 +367,42 @@ final class CS01Session: ObservableObject {
 }
 
 enum CS01Category: String, CaseIterable, Identifiable {
-    case white, russia, gemini, exclude
+    case white, russia, gemini, claude, exclude
     var id: String { rawValue }
     var title: String {
         switch self {
         case .white: "Белые списки"
         case .russia: "Российский транспорт"
         case .gemini: "Gemini"
+        case .claude: "Claude"
         case .exclude: "Встроенные исключения"
         }
     }
     var letter: String {
-        switch self { case .white: "W"; case .russia: "R"; case .gemini: "G"; case .exclude: "−" }
+        switch self { case .white: "W"; case .russia: "R"; case .gemini: "G"; case .claude: "C"; case .exclude: "−" }
     }
     var color: Color {
         switch self {
         case .white: Color(red: 98/255, green: 150/255, blue: 123/255)
         case .russia: Color(red: 100/255, green: 139/255, blue: 165/255)
         case .gemini: Color(red: 151/255, green: 128/255, blue: 181/255)
+        case .claude: Color(red: 217/255, green: 119/255, blue: 87/255)
         case .exclude: .secondary
         }
     }
     func matches(_ row: CS01Row) -> Bool {
-        switch self { case .white: row.white; case .russia: row.russia; case .gemini: row.gemini; case .exclude: !row.allowed }
+        switch self { case .white: row.white; case .russia: row.russia; case .gemini: row.gemini; case .claude: row.claude ?? false; case .exclude: !row.allowed }
     }
     func automatic(_ row: CS01Row) -> Bool {
-        switch self { case .white: row.autoWhite; case .russia: row.autoRussia; case .gemini: row.autoGemini; case .exclude: false }
+        switch self { case .white: row.autoWhite; case .russia: row.autoRussia; case .gemini: row.autoGemini; case .claude: row.autoClaude ?? false; case .exclude: false }
     }
     func manual(_ value: CS01Override) -> Bool? {
-        switch self { case .white: value.white; case .russia: value.russia; case .gemini: value.gemini; case .exclude: value.enabled }
+        switch self { case .white: value.white; case .russia: value.russia; case .gemini: value.gemini; case .claude: value.claude; case .exclude: value.enabled }
     }
     func set(_ value: Bool?, in override: inout CS01Override) {
-        switch self { case .white: override.white = value; case .russia: override.russia = value; case .gemini: override.gemini = value; case .exclude: override.enabled = value }
+        switch self { case .white: override.white = value; case .russia: override.russia = value; case .gemini: override.gemini = value; case .claude: override.claude = value; case .exclude: override.enabled = value }
     }
-    static var system: [Self] { [.white, .russia, .gemini] }
+    static var system: [Self] { [.white, .russia, .gemini, .claude] }
 }
 
 struct CS01Badge: View {
@@ -1355,7 +1362,7 @@ struct CS01CatalogView: View {
 
 // UI names are independent of stable executable outbound tags.
 private enum CS01GeneratorPool: String, CaseIterable, Identifiable {
-    case base, white, russia, gemini
+    case base, white, russia, gemini, claude
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -1363,6 +1370,7 @@ private enum CS01GeneratorPool: String, CaseIterable, Identifiable {
         case .white: "Авто · Белые"
         case .russia: "Авто · Россия"
         case .gemini: "Gemini"
+        case .claude: "Claude"
         }
     }
     var defaults: String {
@@ -1371,6 +1379,7 @@ private enum CS01GeneratorPool: String, CaseIterable, Identifiable {
         case .white: "Разрешённые W при включённых белых списках"
         case .russia: "Разрешённый российский транспорт для цепочек и Gemini"
         case .gemini: "Совместимые G при включённом Gemini"
+        case .claude: "Совместимые C при включённом Claude"
         }
     }
     var help: String {
@@ -1379,6 +1388,7 @@ private enum CS01GeneratorPool: String, CaseIterable, Identifiable {
         case .white: "Дополнительные условия допуска к белому пулу и его ручному выбору. Не включают отключённый White и не переносят узлы из других категорий."
         case .russia: "Дополнительные условия допуска к российскому транспорту, включая ручной первый хоп и независимый мост Gemini. Не обходят запрет подключения."
         case .gemini: "Дополнительные условия допуска G-выходов в Gemini. Остальные пулы и ручной выбор Стратегии не меняются."
+        case .claude: "Дополнительные условия допуска C-выходов в Claude (прямой, через Россию и через Стратегию). Остальные пулы и ручной выбор Стратегии не меняются."
         }
     }
 }
@@ -1967,6 +1977,7 @@ private struct CS2ServicePoliciesView: View {
     @State private var draft: [CS2ServicePolicy] = []
     @State private var selections: [CS2PresetSelection]? = nil
     @State private var googlePreset = CS2PresetSelection(id: "google-gemini")
+    @State private var claudePreset = CS2PresetSelection(id: "anthropic-claude")
     @State private var presetEdited = false
     @State private var source: UUID?
     @State private var editing: CS2ServicePolicy?
@@ -1983,6 +1994,7 @@ private struct CS2ServicePoliciesView: View {
                 if googlePreset.enabled == true {
                     Toggle("Отдельная DNS-схема", isOn: Binding(get: { googlePreset.dnsEnabled == true }, set: { googlePreset.dnsEnabled = $0; presetEdited = true }))
                 }
+                Toggle("Anthropic / Claude", isOn: Binding(get: { claudePreset.enabled == true }, set: { claudePreset.enabled = $0; presetEdited = true }))
             }.disabled(loading || saving)
             Section {
                 ForEach($draft) { $policy in
@@ -2023,6 +2035,8 @@ private struct CS2ServicePoliciesView: View {
                         var list = selections ?? []
                         list.removeAll { $0.id == googlePreset.id }
                         list.append(googlePreset)
+                        list.removeAll { $0.id == claudePreset.id }
+                        list.append(claudePreset)
                         savedSelections = list
                     }
                     saving = true
@@ -2043,6 +2057,7 @@ private struct CS2ServicePoliciesView: View {
             draft = session.store.services ?? []
             selections = session.store.presetSelections
             googlePreset = session.googlePresetSelection
+            claudePreset = session.claudePresetSelection
             defer { loading = false }
             do {
                 let targets = try await session.servicePolicyTargets()
@@ -2400,7 +2415,7 @@ private struct CS2GroupEditor: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Picker("Действие", selection: $filter.action) { Text("Включить").tag("include"); Text("Исключить").tag("exclude") }
                         Picker("Поле", selection: $filter.field) {
-                            ForEach([("name","Название"),("country","Страна"),("labels","Метка"),("protocol","Протокол"),("transport","Транспорт"),("security","Защита"),("white","White"),("russia","Россия"),("gemini","Gemini"),("catalogBase","Основные")], id: \.0) { Text($0.1).tag($0.0) }
+                            ForEach([("name","Название"),("country","Страна"),("labels","Метка"),("protocol","Протокол"),("transport","Транспорт"),("security","Защита"),("white","White"),("russia","Россия"),("gemini","Gemini"),("claude","Claude"),("catalogBase","Основные")], id: \.0) { Text($0.1).tag($0.0) }
                         }
                         Picker("Совпадение", selection: $filter.match) {
                             Text("Содержит").tag("contains"); Text("Точно").tag("exact"); Text("Начинается с").tag("prefix"); Text("Заканчивается на").tag("suffix")

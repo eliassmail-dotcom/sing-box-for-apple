@@ -85,7 +85,7 @@ export function compileTopology(profile, topology, context={}) {
     const filters=group.filters??[];
     if(!Array.isArray(filters)||filters.length>64||typeof (group.matchAll??true)!=="boolean"||typeof (group.includeAll??false)!=="boolean")fail("CS2_FILTER");
     if(!group.includeAll&&!filters.length)return [];
-    const fields=new Set(["name","country","protocol","transport","security","labels","white","russia","gemini","catalogBase"]);
+    const fields=new Set(["name","country","protocol","transport","security","labels","white","russia","gemini","claude","catalogBase"]);
     for(const filter of filters){
       if(!filter||!fields.has(filter.field)||!["contains","exact","prefix","suffix","regex"].includes(filter.match)||!["include","exclude"].includes(filter.action)||typeof filter.value!=="string"||!filter.value.trim()||filter.value.length>256)fail("CS2_FILTER");
       if(filter.match==="regex"){try{new RegExp(filter.value,"iu");}catch{fail("CS2_FILTER_REGEX");}}

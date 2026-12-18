@@ -1368,15 +1368,16 @@ function csProcess(snapshot,env,options,policy={}) {
   const {records,pairs,legacy,byNode,profiles}=snapshot;
   const criteria=policy.criteria||{}, overrides=policy.overrides||{}, filters=policy.filters||[];
   if(!Array.isArray(filters)||filters.length>128)throw Error('CS01_INVALID_RULE');
-  const active=filters.length>0||Object.keys(criteria).some(k=>!k.startsWith('label:'))||Object.values(overrides).some(o=>o&&['enabled','white','russia','gemini'].some(k=>typeof o[k]==='boolean'));
+  const active=filters.length>0||Object.keys(criteria).some(k=>!k.startsWith('label:'))||Object.values(overrides).some(o=>o&&['enabled','white','russia','gemini','claude'].some(k=>typeof o[k]==='boolean'));
   const autoW=parseNameParts(env.WHITELIST_NODE_NAME_PARTS,DEFAULT_WHITELIST_NODE_NAME_PARTS);
   const autoR=parseNameParts(env.RUSSIA_CHAIN_NODE_NAME_PARTS,DEFAULT_RUSSIA_CHAIN_NODE_NAME_PARTS);
   const autoG=parseNameParts(env.GEMINI_NODES,'');
+  const autoC=parseNameParts(env.CLAUDE_NODES,'');
   const autoE=parseNameParts(env.EXCLUDED_NODE_NAME_PARTS,DEFAULT_EXCLUDED_NODE_NAME_PARTS);
   const fieldsAllowed=['name','connectionName','profileName','protocol','transport','security','server','sni','port'];
   const compile=(r,alias=false)=>{const field=r.field||'name';if(!fieldsAllowed.includes(field)||r.match==='range'&&field!=='port')throw Error('CS01_INVALID_RULE');return {field,test:csRule(r,alias&&field==='name')};};
   const category=(k,parts,alias)=>{if(!Object.hasOwn(criteria,k))return fields=>alias?nameMatches(fields.name,parts):nameMatchesLiteral(fields.name,parts);const rules=criteria[k];if(!Array.isArray(rules)||rules.length>128)throw Error('CS01_INVALID_RULE');const tests=rules.map(r=>compile(r,alias));return fields=>tests.some(t=>t.test(fields[t.field]));};
-  const W=category('white',autoW,true), R=category('russia',autoR,false), G=category('gemini',autoG,false), E=category('exclude',autoE,true);
+  const W=category('white',autoW,true), R=category('russia',autoR,false), G=category('gemini',autoG,false), C=category('claude',autoC,false), E=category('exclude',autoE,true);
   // Source pool admission is a separate policy layer. It may restrict
   // eligible category members but cannot bypass a global deny, technical
   // validation, feature flags, or the disjoint Russia/White/Base topology.
@@ -1390,7 +1391,7 @@ function csProcess(snapshot,env,options,policy={}) {
     const rules=scopedRules(key), include=rules.filter(r=>r.action==='include'), exclude=rules.filter(r=>r.action==='exclude');
     return fields=>(!include.length||include.some(r=>r.test(fields[r.field])))&&!exclude.some(r=>r.test(fields[r.field]));
   };
-  const baseRule=admission('base'), poolRules=Object.fromEntries(['base','white','russia','gemini'].map(k=>[k,admission('pool:'+k)]));
+  const baseRule=admission('base'), poolRules=Object.fromEntries(['base','white','russia','gemini','claude'].map(k=>[k,admission('pool:'+k)]));
   const technicalRules=scopedRules('technical');
   if(technicalRules.some(r=>r.field!=='profileName'))throw Error('CS01_INVALID_RULE');
   const projectedProfiles=profiles.map(p=>{
@@ -1417,14 +1418,15 @@ function csProcess(snapshot,env,options,policy={}) {
     const n=r.normalized||r.node||{}, o=Object.hasOwn(overrides,r.id)?overrides[r.id]:{};
     const name=String(n.tag||r.sourceTag||'Unknown'), protocol=String(n.type||'unknown'), transport=n.transport?.type||'tcp', security=n.tls?.reality?.enabled?'reality':n.tls?.enabled?'tls':'none';
     const fields={name,connectionName:r.connectionName||name,profileName:r.providerProfileName||name,protocol,transport,security,server:n.server,sni:n.tls?.server_name,port:n.server_port};
-    const auto={white:W(fields),russia:R(fields),gemini:G(fields)};
-    const w=o.white??auto.white, ru=o.russia??auto.russia, g=o.gemini??auto.gemini;
+    const auto={white:W(fields),russia:R(fields),gemini:G(fields),claude:C(fields)};
+    const w=o.white??auto.white, ru=o.russia??auto.russia, g=o.gemini??auto.gemini, cl=o.claude??auto.claude;
     const actualRussia=options.ruchain===true&&ru;
     const technical=technicalByProfile.get(r.profileID)??r.profileTechnical??false;
     const catalogBaseMatch=baseRule(fields);
     const pool=actualRussia?'russia':w?'white':'base';
     const poolAllowed=poolRules[pool](fields)&&(pool!=='base'||catalogBaseMatch);
     const geminiAllowed=g&&poolRules.gemini(fields);
+    const claudeAllowed=cl&&poolRules.claude(fields);
     const defaultRussia=nameMatchesLiteral(name,autoR), defaultWhite=nameMatches(name,autoW);
     const explicitRussia=ru!==defaultRussia, explicitWhite=w!==defaultWhite;
     const defaultNameExclusion=!ru&&E(fields)&&!(explicitRussia&&defaultRussia&&!nameMatches(name,autoE.filter(p=>!autoR.includes(p))));
@@ -1452,7 +1454,7 @@ function csProcess(snapshot,env,options,policy={}) {
     else if(!poolAllowed)profileReason='pool_rule';
     // The historic independent Gemini bridge ignored the legacy main-pool
     // name exclusion for Russia. An explicit user exclusion always wins.
-    const bridgeCandidate=options.gmode===true&&!options.ruchain&&ru&&!w&&(explicitExclusions||o.russia===true||!nameMatches(name,['выбор','осталось','список','списки']));
+    const bridgeCandidate=(options.gmode===true||options.cmode===true)&&!options.ruchain&&ru&&!w&&(explicitExclusions||o.russia===true||!nameMatches(name,['выбор','осталось','список','списки']));
     if(supportReason||userReason)bridgeReason=supportReason||userReason;
     else if(!r.legacy&&o.enabled!==true)bridgeReason=profileReason;
     else if(options.noXhttp&&transport==='xhttp')bridgeReason='no_xhttp';
@@ -1461,20 +1463,21 @@ function csProcess(snapshot,env,options,policy={}) {
     let main=!supportReason&&!userReason&&!profileReason;
     if(main&&options.dedup===true&&o.enabled!==true){
       const family=name.replace(/ #\d+$/,'').toLocaleLowerCase('ru-RU');
-      const key=JSON.stringify([family,actualRussia,w,options.gmode===true&&(geminiAllowed!==nameMatchesLiteral(name,autoG)?geminiAllowed:nameMatches(name,autoG)),createArchiveFingerprint({...n,sourceFinalMask:n.sourceFinalMask,sourceFinalMaskExt:n.sourceFinalMaskExt})]);
+      const key=JSON.stringify([family,actualRussia,w,options.gmode===true&&(geminiAllowed!==nameMatchesLiteral(name,autoG)?geminiAllowed:nameMatches(name,autoG)),options.cmode===true&&(claudeAllowed!==nameMatchesLiteral(name,autoC)?claudeAllowed:nameMatches(name,autoC)),createArchiveFingerprint({...n,sourceFinalMask:n.sourceFinalMask,sourceFinalMaskExt:n.sourceFinalMaskExt})]);
       if(seen.has(key)){profileReason='dedup';main=false;}else seen.add(key);
     }
     if(main)accepted.push(n);
     if(useBridge)bridge.push(n);
-    decisions.set(n,{id:r.id,white:w,russia:actualRussia,gemini:geminiAllowed,legacy:r.legacy});
+    decisions.set(n,{id:r.id,white:w,russia:actualRussia,gemini:geminiAllowed,claude:claudeAllowed,legacy:r.legacy});
     const generatorPools=[];
     if(main)generatorPools.push(pool);
     if(useBridge&&!generatorPools.includes('russia'))generatorPools.push('russia');
     if(main&&!actualRussia&&options.gmode===true&&geminiAllowed)generatorPools.push('gemini');
+    if(main&&!actualRussia&&options.cmode===true&&claudeAllowed)generatorPools.push('claude');
     const manualLabels=Array.isArray(o.labels)?o.labels.filter(x=>typeof x==='string'&&x.trim()&&x.length<=64):[];
     const excludedLabels=Array.isArray(o.excludedLabels)?o.excludedLabels:[];
     const assignedLabels=[...new Set([...labels.filter(l=>l.test(fields)&&!excludedLabels.includes(l.name)).map(l=>l.name),...manualLabels])];
-    rowMap.set(r,{id:r.id,aggregateSourceID:r.aggregateSourceID??null,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:technical,catalogBase:!userReason&&!w&&!ru&&!technical&&catalogBaseMatch,generatorPools,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||r.catalogFamily||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':(r.catalogFamily||csLogicalFamily(r))?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.catalogName||r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||r.catalogName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',catalogFallbackRole:r.catalogFallbackRole||null,sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
+    rowMap.set(r,{id:r.id,aggregateSourceID:r.aggregateSourceID??null,fingerprint:r.fingerprint,profileID:r.profileID||null,profileTechnical:technical,catalogBase:!userReason&&!w&&!ru&&!technical&&catalogBaseMatch,generatorPools,profilePosition:r.profilePosition??0,occurrenceMatch:r.occurrenceMatch||null,connectionName:csRedact(r.connectionName||name),providerProfileName:csRedact(r.providerProfileName||name),providerIdentity:r.providerID||csProviderID(r.raw),logicalIdentity:r.logicalIdentity||r.catalogFamily||csLogicalFamily(r),logicalRelation:r.logicalIdentity?'provider':(r.catalogFamily||csLogicalFamily(r))?'inferred':'none',country:csCountry(r),features:csFeatures(r,n),name:csRedact(name),displayName:csRedact(r.catalogName||r.displayName||name),sourceIdentifier:csRedact(String(r.sourceTag||name)),protocol,transport,security,server:csRedact(String(n.server||'')),port:Number(n.server_port)||0,sni:csRedact(String(n.tls?.server_name||'')),white:w,russia:ru,gemini:g,claude:cl,autoWhite:auto.white,autoRussia:auto.russia,autoGemini:auto.gemini,autoClaude:auto.claude,labels:assignedLabels.map(csRedactLabel),present:true,exclusionMatched,userAllowed:!userReason,userReason,supported:!supportReason,supportReason,profileEligible:!supportReason&&(!profileReason||useBridge),profileReason:useBridge?'':profileReason,included:null,available:main||useBridge,reason:supportReason||userReason||(!useBridge?profileReason:'')||'',logicalName:csRedact(r.logicalName||r.catalogName||name.replace(/ #\d+$/,'')),fallbackRole:r.fallbackRole||'',catalogFallbackRole:r.catalogFallbackRole||null,sourceJSON:JSON.stringify(csRedact(r.profileMeta?{...(r.raw||n),providerProfile:r.profileMeta}:r.raw||n),null,2),normalizedJSON:JSON.stringify(csRedact(n),null,2)});
   }
   for(const r of records)rows.push(rowMap.get(r));
   return {active,rows,profiles:projectedProfiles,accepted,bridge,decisions,outboundIDs,pairs:options.fallback===true?pairs:null,legacy};
@@ -1488,7 +1491,7 @@ function csPrepare(raw,env,options,policy={},captureDocuments=false) {
   if(processed.active){
     const baseline=csProcess(snapshot,env,options,{});
     const equal=(a,b)=>a.length===b.length&&a.every((n,i)=>n===b[i]);
-    if(equal(processed.accepted,baseline.accepted)&&equal(processed.bridge,baseline.bridge)&&processed.accepted.every(n=>{const a=processed.decisions.get(n),b=baseline.decisions.get(n);return a.white===b.white&&a.russia===b.russia&&a.gemini===b.gemini;}))processed.active=false;
+    if(equal(processed.accepted,baseline.accepted)&&equal(processed.bridge,baseline.bridge)&&processed.accepted.every(n=>{const a=processed.decisions.get(n),b=baseline.decisions.get(n);return a.white===b.white&&a.russia===b.russia&&a.gemini===b.gemini&&a.claude===b.claude;}))processed.active=false;
   }
   if(captureDocuments){
     const documents={};
@@ -2196,7 +2199,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
 
   const studio=options.studio||null;
   const providerPairs = studio ? studio.pairs : options.fallback === true ? [] : null;
-  const acceptedSourceTags = new Map(), studioWhiteTags=new Set(), studioGeminiTags=new Set();
+  const acceptedSourceTags = new Map(), studioWhiteTags=new Set(), studioGeminiTags=new Set(), studioClaudeTags=new Set();
   const subscriptionNodes = studio ? studio.accepted : parseSubscription(subscription, options.finalMaskExtended === true, options.dedup === true, providerPairs).filter((node) =>
     !noXhttp || node.transport?.type !== 'xhttp');
   if(studio)for(const n of studio.bridge){if(!studio.accepted.includes(n)){delete n.sourceFinalMask;delete n.sourceFinalMaskExt;}}
@@ -2239,6 +2242,7 @@ function buildProfile(subscription, env = process.env, options = {}) {
     if(studio)studio.outboundIDs.set(tag,decision.id);
     if(studio&&(studio.active?isWhiteNode:nameMatches(tag,whitelistParts)))studioWhiteTags.add(tag);
     if(studio&&decision.gemini)studioGeminiTags.add(tag);
+    if(studio&&decision.claude)studioClaudeTags.add(tag);
     if (isIP(node.server) === 0) normalizedNode.domain_resolver = { server: DNS_TAGS.bootstrap.resolver };
     if (isRussiaNode) russiaNodes.push(normalizedNode);
     else {
@@ -2509,6 +2513,11 @@ function buildProfile(subscription, env = process.env, options = {}) {
     const geminiContext = enableGeminiProfile(profile, subscriptionNodes, env, options.geminiDns === true, interrupt, tolerance, studio, studioGeminiTags);
     validateGeminiExtension(profile, geminiContext, { diagTimeout, ipRace, directFrag, hybridCheck, interrupt, tolerance });
   }
+  if (options.cmode === true) {
+    // SVC-001: independent Claude preset, validated as its own stage 2 graph.
+    const claudeContext = enableClaudeProfile(profile, subscriptionNodes, env, interrupt, tolerance, studio, studioClaudeTags);
+    validateClaudeExtension(profile, claudeContext, { interrupt, tolerance });
+  }
   if (options.finalMaskExtended === true) {
     let applied = 0, skipped = 0;
     for (const node of profile.outbounds) {
@@ -2772,6 +2781,412 @@ function validateGeminiExtension(profile, context, options = {}) {
   }
   if (profile.experimental.clash_api.default_mode !== 'G-Smart') {
     throw new Error('GEMINI_DEFAULT_MODE_INVALID');
+  }
+}
+
+// SVC-001 opt-in Claude preset. Mirrors the Gemini egress model: every
+// selected exit gets direct, Russia-detoured and Strategy-detoured routes,
+// all selectable in one flat selector with a single service URLTest. No
+// country or node tag is hardcoded; CLAUDE_NODES follows the same literal
+// name-parts contract as GEMINI_NODES. An empty selection is an explicit
+// error, never a silent fallback to another pool.
+function enableClaudeProfile(profile, subscriptionNodes, env, interrupt = false, tolerance = undefined, studio = null, claudeTags = null) {
+  const keywords = parseNameParts(env.CLAUDE_NODES, '');
+  if (!studio?.active && (!keywords.length || keywords.length > 32 || String(env.CLAUDE_NODES).length > 1024)) {
+    throw new Error('CLAUDE_NODES_NOT_CONFIGURED');
+  }
+  const toleranceOption = { tolerance: false };
+  const outbounds = profile.outbounds;
+  const byTag = new Map(outbounds.map((item) => [item.tag, item]));
+  const strategy = byTag.get('Стратегия');
+  const strategyLeaves = strategy.outbounds
+    .map((tag) => byTag.get(tag))
+    .filter((item) => item?.type === 'vless' && !item.detour);
+  const exits = strategyLeaves.filter((item) => studio?.active ? claudeTags.has(item.tag) : nameMatchesLiteral(item.tag, keywords));
+  if (!exits.length) throw new Error('NO_CLAUDE_NODES_MATCHED');
+
+  const C = Object.freeze({
+    selector: 'Claude', auto: 'Claude • Авто',
+    ruTransport: RUSSIA_CHAIN.transportTag,
+    ruAuto: RUSSIA_CHAIN.transportAutoTag, testUrl: 'https://claude.ai/',
+  });
+  const used = new Set(outbounds.map((node) => node.tag.toLocaleLowerCase('ru-RU')));
+  const reserve = (tag) => {
+    if (used.has(tag.toLocaleLowerCase('ru-RU'))) throw new Error('CLAUDE_RESERVED_TAG_COLLISION');
+    used.add(tag.toLocaleLowerCase('ru-RU'));
+  };
+  // A ruchain or Gemini profile already owns these bridge tags; reuse the
+  // shared bridge rather than treating it as a Claude-name collision.
+  Object.values(C).filter((item) => typeof item === 'string' && item !== C.testUrl)
+    .forEach((tag) => {
+      if ((tag === C.ruTransport || tag === C.ruAuto) && byTag.has(tag)) return;
+      reserve(tag);
+    });
+  const createUrlTest = (tag, members, url = C.testUrl, interval = AUTO_INTERVAL) => ({
+    type: 'urltest', tag, outbounds: [...members], mode: 'fastest',
+    url, interval,
+    idle_timeout: interval === CHAIN_URLTEST_INTERVAL ? CHAIN_URLTEST_IDLE_TIMEOUT : AUTO_IDLE_TIMEOUT,
+    ...toleranceOption,
+    interrupt_exist_connections: interrupt,
+  });
+
+  // Three egress forms: direct, through the shared Russia bridge and through
+  // the selected Strategy. No bare Strategy, Russia or direct route is a
+  // Claude exit on its own.
+  const direct = exits.map((node) => node.tag);
+  const viaRussia = [];
+  const viaStrategy = [];
+  const strategyResolver = DNS_TAGS.proxy.primary;
+
+  // The Russia bridge is shared with ruchain and Gemini; it is created only
+  // when absent, never duplicated per service.
+  let russiaTransport = RUSSIA_CHAIN.transportTag;
+  let russiaResolver = RUSSIA_CHAIN.resolverTag;
+  const additionalRussia = [];
+  const additionalRussiaDns = [];
+  const createdRussia = !byTag.has(russiaTransport);
+  if (createdRussia) {
+    russiaTransport = C.ruTransport;
+    russiaResolver = 'claude-russia-resolver';
+    const russiaParts = parseNameParts(env.RUSSIA_CHAIN_NODE_NAME_PARTS, DEFAULT_RUSSIA_CHAIN_NODE_NAME_PARTS);
+    const whitelistParts = parseNameParts(env.WHITELIST_NODE_NAME_PARTS, DEFAULT_WHITELIST_NODE_NAME_PARTS);
+    const sourceRussia = studio ? studio.bridge : subscriptionNodes.filter((node) =>
+      nameMatchesLiteral(node.tag, russiaParts) &&
+      !nameMatches(node.tag, whitelistParts) &&
+      !nameMatches(node.tag, ['выбор', 'осталось', 'список', 'списки']));
+    if (!sourceRussia.length) throw new Error('CLAUDE_RUSSIA_TRANSPORT_MISSING');
+    const ruNodes = sourceRussia.map((node) => {
+      const copy = structuredClone(node);
+      // Show the original Russian node name for manual bridge selection.
+      copy.tag = uniqueOutboundTag(copy.tag, used);
+      if(studio)studio.outboundIDs.set(copy.tag,studio.decisions.get(node)?.id);
+      if (isIP(copy.server) === 0) copy.domain_resolver = { server: DNS_TAGS.bootstrap.resolver };
+      return copy;
+    });
+    additionalRussia.push(
+      createUrlTest(C.ruAuto, ruNodes.map((node) => node.tag), AUTO_TEST_URL),
+      { type: 'selector', tag: russiaTransport,
+        outbounds: [C.ruAuto, ...ruNodes.map((node) => node.tag)],
+        default: C.ruAuto, interrupt_exist_connections: interrupt },
+      ...ruNodes,
+    );
+    additionalRussiaDns.push(
+      dnsDoh('claude-russia-cf', '1.1.1.1', 'cloudflare-dns.com', russiaTransport),
+      dnsDoh('claude-russia-google', '8.8.8.8', 'dns.google', russiaTransport),
+      dnsGroup(russiaResolver, ['claude-russia-cf', 'claude-russia-google']),
+    );
+  } else if (!profile.dns.servers.some((server) => server.tag === RUSSIA_CHAIN.resolverTag)) {
+    // The bridge exists but was created by Gemini, whose dedicated resolver
+    // carries a different tag. Add an independent Claude resolver through
+    // the same shared bridge instead of reusing or duplicating it.
+    russiaResolver = 'claude-russia-resolver';
+    additionalRussiaDns.push(
+      dnsDoh('claude-russia-cf', '1.1.1.1', 'cloudflare-dns.com', russiaTransport),
+      dnsDoh('claude-russia-google', '8.8.8.8', 'dns.google', russiaTransport),
+      dnsGroup(russiaResolver, ['claude-russia-cf', 'claude-russia-google']),
+    );
+  }
+  for (const exit of exits) {
+    const node = structuredClone(exit);
+    node.tag = uniqueOutboundTag('Claude R 🔗 ' + exit.tag, used);
+    if(studio)studio.outboundIDs.set(node.tag,studio.outboundIDs.get(exit.tag));
+    node.detour = russiaTransport;
+    node.connect_timeout = VLESS_CONNECT_TIMEOUT;
+    delete node.tcp_concurrent;
+    // Preserve the pre-LX.35 automatic detour fragmentation explicitly.
+    if (node.tls?.enabled) node.tls = { ...node.tls, record_fragment: true };
+    if (isIP(exit.server) === 0) node.domain_resolver = { server: russiaResolver };
+    viaRussia.push(node);
+    const strategyNode = structuredClone(node);
+    strategyNode.tag = uniqueOutboundTag('Claude S 🔗 ' + exit.tag, used);
+    if(studio)studio.outboundIDs.set(strategyNode.tag,studio.outboundIDs.get(exit.tag));
+    strategyNode.detour = 'Стратегия';
+    if (isIP(exit.server) === 0) strategyNode.domain_resolver = { server: strategyResolver };
+    viaStrategy.push(strategyNode);
+  }
+  outbounds.push(...additionalRussia, ...viaRussia, ...viaStrategy);
+  profile.dns.servers.push(...additionalRussiaDns);
+
+  // Auto is latency-based, NOT a direct-first priority. The user can
+  // manually pin any direct, Russia-detoured or Strategy-detoured route in
+  // the MAIN selector, mirroring the single-level Gemini UI.
+  const paths = [...direct, ...viaRussia.map((node) => node.tag), ...viaStrategy.map((node) => node.tag)];
+  const groups = [
+    createUrlTest(C.auto, paths, C.testUrl, CHAIN_URLTEST_INTERVAL),
+    { type: 'selector', tag: C.selector,
+      outbounds: [C.auto, ...paths],
+      default: C.auto, interrupt_exist_connections: interrupt },
+  ];
+  outbounds.push(...groups);
+
+  // Service domains verified against https://code.claude.com/docs/en/network-config
+  // (2026-12-18): first-party hosts plus the sign-in challenge/OAuth hosts.
+  // Generic third-party telemetry intake is deliberately NOT intercepted.
+  const claudeLocal = {
+    domain_suffix: [
+      'anthropic.com', 'claude.ai', 'claude.com',
+      'claudeusercontent.com', 'claudemcpcontent.com',
+      'hcaptcha.com', 'challenges.cloudflare.com',
+    ],
+  };
+  const claudeRules = [
+    { ...structuredClone(claudeLocal), action: 'route', outbound: C.selector },
+    { rule_set: ['anthropic-domains'], action: 'route', outbound: C.selector },
+  ];
+  profile.route.rule_set.push({
+    type: 'remote', tag: 'anthropic-domains', format: 'binary',
+    url: 'https://cdn.jsdelivr.net/gh/KaringX/karing-ruleset@sing/geo/geosite/anthropic.srs',
+    update_interval: '24h', http_client: 'rules-direct',
+  });
+  // Claude service domains resolve through the existing Proxy DNS cascade,
+  // without the default catch-all's direct fallback.
+  const preset = {
+    id: 'anthropic-claude',
+    routeRules: claudeRules,
+    dnsCascades: [
+      { id: 'claude-local', scope: structuredClone(claudeLocal), servers: [DNS_TAGS.proxy.primary, DNS_TAGS.proxy.reserve] },
+      { id: 'claude-srs', scope: { rule_set: ['anthropic-domains'] }, servers: [DNS_TAGS.proxy.primary, DNS_TAGS.proxy.reserve] },
+    ],
+  };
+  // Route after any Gemini rules, before generic Proxy SRS; Direct/Global
+  // clash modes keep their established priority above this anchor.
+  const rules = profile.route.rules;
+  const routeAnchor = rules.findIndex((item) =>
+    Array.isArray(item.rule_set) && item.rule_set.includes(SRS.proxy[0].tag));
+  if (routeAnchor < 0) throw new Error('CLAUDE_ROUTE_ANCHOR_MISSING');
+  const dnsAnchor = profile.dns.rules.findIndex(rule => rule.tag === 'dns-eval-apple-direct');
+  if (dnsAnchor < 0) throw new Error('CLAUDE_DNS_ANCHOR_MISSING');
+  const compiledPreset = compilePresetRules(profile, preset, { route: routeAnchor, dns: dnsAnchor });
+  profile.route.rules = compiledPreset.route.rules;
+  profile.dns.rules = compiledPreset.dns.rules;
+  // The default clash mode is deliberately untouched: Direct/Global keep
+  // their semantics and no Claude-specific mode is introduced.
+
+  return { C, exits, viaRussia, viaStrategy, russiaTransport, russiaResolver, createdRussia };
+}
+
+// SVC-001 stage-2 validator; the base validator stays untouched and
+// cmode=false profiles are built by the original path.
+function validateClaudeExtension(profile, context, options = {}) {
+  const { C, exits, viaRussia, viaStrategy, russiaTransport, russiaResolver, createdRussia } = context;
+  const outbounds = profile.outbounds || [];
+  const byTag = new Map(outbounds.map((node) => [node.tag, node]));
+  const endpoints = profile.endpoints || [];
+  const endpointTags = new Set(endpoints.map((node) => node.tag));
+  const names = [...byTag.keys(), ...endpointTags];
+  if (byTag.size !== outbounds.length || new Set(names).size !== names.length ||
+      new Set(names.map((x) => x.toLocaleLowerCase('ru-RU'))).size !== names.length) {
+    throw new Error('CLAUDE_DUPLICATE_OUTBOUND_TAG');
+  }
+  const selector = byTag.get(C.selector);
+  const auto = byTag.get(C.auto);
+  const directTags = exits.map((node) => node.tag);
+  const chainTags = viaRussia.map((node) => node.tag);
+  const strategyTags = viaStrategy.map((node) => node.tag);
+  const expectedPaths = [...directTags, ...chainTags, ...strategyTags];
+  const expectedSelector = [C.auto, ...expectedPaths];
+  const equals = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (!directTags.length || directTags.length !== chainTags.length || directTags.length !== strategyTags.length ||
+      selector?.type !== 'selector' || selector.default !== C.auto ||
+      !equals(selector.outbounds, expectedSelector) ||
+      selector.interrupt_exist_connections !== (options.interrupt === true)) {
+    throw new Error('CLAUDE_SELECTOR_TOPOLOGY_INVALID');
+  }
+  if (auto?.type !== 'urltest' || auto.mode !== 'fastest' ||
+      auto.url !== C.testUrl || !auto.outbounds?.length ||
+      auto.idle_timeout !== CHAIN_URLTEST_IDLE_TIMEOUT ||
+      auto.interrupt_exist_connections !== (options.interrupt === true)) {
+    throw new Error('CLAUDE_URLTEST_INVALID');
+  }
+  if (auto.interval !== CHAIN_URLTEST_INTERVAL) throw new Error('CLAUDE_CHAIN_INTERVAL_INVALID');
+  if (outbounds.filter((item) => item.type === 'urltest').some((item) => item.tolerance !== false)) {
+    throw new Error('CLAUDE_URLTEST_TOLERANCE_INVALID');
+  }
+  // Same exact path list is available in Auto and directly under Claude,
+  // without another selector layer. The array order is a stable UI contract,
+  // NOT a guaranteed direct-first priority.
+  if (!equals(auto.outbounds, expectedPaths)) {
+    throw new Error('CLAUDE_GROUP_MEMBERSHIP_INVALID');
+  }
+  if (outbounds.some((node) => node.tag === 'Claude • Выбор' ||
+      node.tag === 'Claude • Прямые' ||
+      node.tag === 'Claude • Через Россию')) {
+    throw new Error('CLAUDE_REDUNDANT_URLTEST_GROUP');
+  }
+  if (outbounds.some((node) => node.tag === 'Claude • Через Стратегию' ||
+      String(node.tag).startsWith('Claude • Транспорт '))) {
+    throw new Error('CLAUDE_REDUNDANT_STRATEGY_GROUP');
+  }
+
+  const strategy = byTag.get('Стратегия');
+  const sourcePools = ['Авто · Базовая', 'Авто · Белые'].map((tag) => byTag.get(tag)).filter(Boolean);
+  const strip = ({ tag, detour, domain_resolver, connect_timeout, tcp_concurrent, ...rest }) => rest;
+  const chains = [
+    { clones: viaRussia, detour: russiaTransport, resolver: russiaResolver },
+    { clones: viaStrategy, detour: 'Стратегия', resolver: DNS_TAGS.proxy.primary },
+  ];
+  for (const { clones, detour, resolver } of chains) {
+    for (const [index, clone] of clones.entries()) {
+      const emitted = byTag.get(clone.tag);
+      const source = byTag.get(exits[index].tag);
+      if (!emitted || !source || emitted.type !== 'vless' || source.type !== 'vless' ||
+          emitted.detour !== detour ||
+          emitted.connect_timeout !== VLESS_CONNECT_TIMEOUT) {
+        throw new Error('CLAUDE_CHAIN_DETOUR_INVALID');
+      }
+      if (emitted.tcp_concurrent !== undefined) {
+        throw new Error('CLAUDE_CHAIN_EXPERIMENT_LEAK');
+      }
+      const expectedPayload = strip(source);
+      if (expectedPayload.tls?.enabled) {
+        expectedPayload.tls = { ...expectedPayload.tls, record_fragment: true };
+        if (emitted.tls?.record_fragment !== true) throw new Error('CLAUDE_CHAIN_FRAGMENT_REQUIRED');
+      } else if (emitted.tls?.record_fragment !== undefined) {
+        throw new Error('CLAUDE_CHAIN_EXPERIMENT_LEAK');
+      }
+      if (!equals(strip(emitted), expectedPayload)) throw new Error('CLAUDE_CHAIN_PAYLOAD_MISMATCH');
+      if (isIP(emitted.server) === 0 ?
+          emitted.domain_resolver?.server !== resolver :
+          emitted.domain_resolver !== undefined) throw new Error('CLAUDE_CHAIN_RESOLVER_INVALID');
+      if (strategy.outbounds.includes(emitted.tag) ||
+          sourcePools.some((pool) => pool.outbounds.includes(emitted.tag))) {
+        throw new Error('CLAUDE_CLONE_IN_SOURCE_POOL');
+      }
+    }
+  }
+  for (const exit of exits) {
+    const node = byTag.get(exit.tag);
+    if (!node || node.type !== 'vless' || node.detour !== undefined) {
+      throw new Error('CLAUDE_DIRECT_EXIT_INVALID');
+    }
+  }
+  const transport = byTag.get(russiaTransport);
+  if (transport?.type !== 'selector' || !transport.outbounds?.length ||
+      strategy.outbounds.includes(C.selector) ||
+      strategy.outbounds.includes(russiaTransport)) {
+    throw new Error('CLAUDE_RUSSIA_TRANSPORT_INVALID');
+  }
+  if (createdRussia === true) {
+    const firstHopTest = byTag.get(C.ruAuto);
+    if (transport.default !== C.ruAuto ||
+        firstHopTest?.type !== 'urltest' ||
+        firstHopTest.interval !== AUTO_INTERVAL ||
+        firstHopTest.url !== AUTO_TEST_URL ||
+        !equals(firstHopTest.outbounds, transport.outbounds.slice(1))) {
+      throw new Error('CLAUDE_RUSSIA_FIRST_HOP_INVALID');
+    }
+    for (const tag of firstHopTest.outbounds) {
+      const node = byTag.get(tag);
+      if (node?.type !== 'vless' || node.detour !== undefined) {
+        throw new Error('CLAUDE_RUSSIA_FIRST_HOP_INVALID');
+      }
+    }
+  } else {
+    // The bridge is reused, not created here: either the ruchain form or the
+    // identical construction emitted by the Gemini preset. Both must keep
+    // their first-hop invariants; anything else is a corruption.
+    const firstHopTest = byTag.get(C.ruAuto);
+    const createdForm = transport.default === C.ruAuto &&
+      firstHopTest?.type === 'urltest' &&
+      firstHopTest.interval === AUTO_INTERVAL &&
+      firstHopTest.url === AUTO_TEST_URL &&
+      equals(firstHopTest.outbounds, transport.outbounds.slice(1));
+    const ruchainForm = russiaTransport === RUSSIA_CHAIN.transportTag &&
+      transport.default === RUSSIA_CHAIN.transportAutoTag &&
+      byTag.get(RUSSIA_CHAIN.groupTag)?.interval === CHAIN_URLTEST_INTERVAL &&
+      byTag.get(RUSSIA_CHAIN.groupTag)?.idle_timeout === CHAIN_URLTEST_IDLE_TIMEOUT;
+    if (!createdForm && !ruchainForm) {
+      throw new Error('CLAUDE_RUSSIA_REUSE_INVALID');
+    }
+  }
+
+  // Check full post-extension references and selector/urltest graph for cycles.
+  const dns = profile.dns;
+  const dnsTags = new Set(dns.servers.map((server) => server.tag));
+  if (dnsTags.size !== dns.servers.length) throw new Error('CLAUDE_DUPLICATE_DNS_TAG');
+  const ruleSets = profile.route.rule_set;
+  const ruleSetTags = new Set(ruleSets.map((set) => set.tag));
+  if (ruleSetTags.size !== ruleSets.length) throw new Error('CLAUDE_DUPLICATE_RULESET_TAG');
+  const requireOutbound = (tag) => {
+    if (!byTag.has(tag) && !endpointTags.has(tag)) throw new Error('CLAUDE_OUTBOUND_REFERENCE_MISSING');
+  };
+  for (const item of outbounds) {
+    if (item.detour) requireOutbound(item.detour);
+    if (item.domain_resolver && !dnsTags.has(item.domain_resolver.server)) {
+      throw new Error('CLAUDE_OUTBOUND_RESOLVER_MISSING');
+    }
+    if (item.type === 'urltest' || item.type === 'selector') {
+      if (!item.outbounds?.length || new Set(item.outbounds).size !== item.outbounds.length) {
+        throw new Error('CLAUDE_GROUP_REFERENCE_INVALID');
+      }
+      for (const tag of item.outbounds) requireOutbound(tag);
+      if (item.default && !item.outbounds.includes(item.default)) {
+        throw new Error('CLAUDE_GROUP_DEFAULT_INVALID');
+      }
+    }
+  }
+  const outboundEdges = (tag) => {
+    const item = byTag.get(tag);
+    return item ? [...(item.outbounds || []), ...(item.detour ? [item.detour] : [])].filter((ref) => byTag.has(ref)) : [];
+  };
+  const visited = new Set(), visiting = new Set();
+  const walk = (tag) => {
+    if (visiting.has(tag)) throw new Error('CLAUDE_OUTBOUND_CYCLE');
+    if (visited.has(tag)) return;
+    visiting.add(tag);
+    for (const next of outboundEdges(tag)) walk(next);
+    visiting.delete(tag); visited.add(tag);
+  };
+  for (const tag of byTag.keys()) walk(tag);
+  for (const item of dns.servers) {
+    if (item.detour) requireOutbound(item.detour);
+    if (item.type === 'group' &&
+        (!item.servers?.length || item.servers.some((tag) => !dnsTags.has(tag)))) {
+      throw new Error('CLAUDE_DNS_GROUP_REFERENCE_INVALID');
+    }
+  }
+  for (const item of dns.rules) {
+    if (item.server && !dnsTags.has(item.server)) throw new Error('CLAUDE_DNS_RULE_SERVER_MISSING');
+    if (item.rule_set && item.rule_set.some((tag) => !ruleSetTags.has(tag))) {
+      throw new Error('CLAUDE_DNS_RULESET_MISSING');
+    }
+  }
+  if (viaRussia.some((item) => isIP(item.server) === 0) && !dnsTags.has(russiaResolver)) {
+    throw new Error('CLAUDE_RUSSIA_RESOLVER_MISSING');
+  }
+  const claudeSet = ruleSets.find((item) => item.tag === 'anthropic-domains');
+  if (!claudeSet || claudeSet.type !== 'remote' || claudeSet.format !== 'binary' ||
+      claudeSet.http_client !== 'rules-direct' || !claudeSet.url.startsWith('https://')) {
+    throw new Error('CLAUDE_RULESET_INVALID');
+  }
+  const rules = profile.route.rules;
+  for (const rule of rules) {
+    if (rule.outbound && !byTag.has(rule.outbound) && !endpointTags.has(rule.outbound)) {
+      throw new Error('CLAUDE_ROUTE_OUTBOUND_MISSING');
+    }
+    if (rule.rule_set && !rule.rule_set.every((tag) => ruleSetTags.has(tag))) {
+      throw new Error('CLAUDE_ROUTE_RULESET_MISSING');
+    }
+  }
+  // No Claude-specific clash modes: rules sit below Direct/Global and above
+  // the generic Proxy SRS catch-all, in the preset emission order.
+  const claudeLocalIndex = rules.findIndex(rule =>
+    !rule.clash_mode && rule.domain_suffix?.includes('claude.ai') && rule.outbound === C.selector);
+  const claudeSrsIndex = rules.findIndex(rule =>
+    !rule.clash_mode && rule.rule_set?.includes('anthropic-domains') && rule.outbound === C.selector);
+  const proxySrsIndex = rules.findIndex(rule =>
+    !rule.clash_mode && Array.isArray(rule.rule_set) && rule.rule_set.includes(SRS.proxy[0].tag) &&
+    rule.outbound === 'Стратегия');
+  if (claudeLocalIndex < 0 || claudeSrsIndex < 0 || proxySrsIndex < 0 ||
+      claudeLocalIndex >= claudeSrsIndex || claudeSrsIndex >= proxySrsIndex) {
+    throw new Error('CLAUDE_RULE_ORDER_INVALID');
+  }
+  const claudeDnsLocal = profile.dns.rules.findIndex(rule => rule.tag === 'dns-eval-claude-local');
+  const claudeDnsSrs = profile.dns.rules.findIndex(rule => rule.tag === 'dns-eval-claude-srs');
+  const dnsAppleDirect = profile.dns.rules.findIndex(rule => rule.tag === 'dns-eval-apple-direct');
+  if (claudeDnsLocal < 0 || claudeDnsSrs < 0 || dnsAppleDirect < 0 ||
+      Math.max(claudeDnsLocal, claudeDnsSrs) >= dnsAppleDirect) {
+    throw new Error('CLAUDE_DNS_ORDER_INVALID');
   }
 }
 
@@ -3288,7 +3703,7 @@ function validateGeneratedProfile(profile, chainSourceByTag = new Map(), options
 
 function optionsFor(query) {
  const head=false;
-  if (Object.keys(query).some((key) => !['key', 'core', 'white', 'ruchain', 'corp', 'corp_demo', 'platform', 'diag_timeout', 'diag_log', 'diag_uk_ips', 'ip_race', 'direct_frag', 'hybrid_check', 'sniff_guard', 'finalmask', 'dedup', 'fallback', 'no_xhttp', 'gmode', 'gemini_dns', 'torrent', 'int', 'tol', 'tail', 'tail_vpn', 'localdev'].includes(key))) {
+  if (Object.keys(query).some((key) => !['key', 'core', 'white', 'ruchain', 'corp', 'corp_demo', 'platform', 'diag_timeout', 'diag_log', 'diag_uk_ips', 'ip_race', 'direct_frag', 'hybrid_check', 'sniff_guard', 'finalmask', 'dedup', 'fallback', 'no_xhttp', 'gmode', 'gemini_dns', 'cmode', 'torrent', 'int', 'tol', 'tail', 'tail_vpn', 'localdev'].includes(key))) {
     return response(400, { error: 'Unsupported query parameter' }, head);
   }
   if (query.core !== undefined && query.core !== 'lx') {
@@ -3318,6 +3733,7 @@ function optionsFor(query) {
   const noXhttp = parseBooleanFlag(query.no_xhttp, false);
   const gmode = parseBooleanFlag(query.gmode, false);
   const geminiDns = parseBooleanFlag(query.gemini_dns, false);
+  const cmode = parseBooleanFlag(query.cmode, false);
   const interrupt = parseBooleanFlag(query.int, false);
   const tail = parseBooleanFlag(query.tail, false);
   const tailVpn = parseBooleanFlag(query.tail_vpn, false);
@@ -3326,8 +3742,8 @@ function optionsFor(query) {
   const localdev = parseBooleanFlag(query.localdev, false);
   if (localdev === null) return response(400, { error: 'localdev must be true or false' }, head);
   if (localdev && query.platform === 'windows') return response(400, { error: 'localdev=true is supported only for iOS' }, head);
-  if (white === null || ruchain === null || corp === null || corpDemo === null || diagLog === null || diagUkIps === null || ipRace === null || directFrag === null || hybridCheck === null || sniffGuard === null || finalMask === null || dedup === null || fallback === null || noXhttp === null || gmode === null || geminiDns === null || interrupt === null || tail === null) {
-    return response(400, { error: 'white, ruchain, corp, corp_demo, diag_log, diag_uk_ips, ip_race, direct_frag, hybrid_check, sniff_guard, dedup, fallback, no_xhttp, gmode, gemini_dns, int and tail must be true or false; finalmask must be true, false or extended' }, head);
+  if (white === null || ruchain === null || corp === null || corpDemo === null || diagLog === null || diagUkIps === null || ipRace === null || directFrag === null || hybridCheck === null || sniffGuard === null || finalMask === null || dedup === null || fallback === null || noXhttp === null || gmode === null || geminiDns === null || cmode === null || interrupt === null || tail === null) {
+    return response(400, { error: 'white, ruchain, corp, corp_demo, diag_log, diag_uk_ips, ip_race, direct_frag, hybrid_check, sniff_guard, dedup, fallback, no_xhttp, gmode, gemini_dns, cmode, int and tail must be true or false; finalmask must be true, false or extended' }, head);
   }
   if (geminiDns && !gmode) return response(400, { error: 'gemini_dns=true requires gmode=true' }, head);
   if (query.diag_timeout !== undefined && !['2', '6'].includes(query.diag_timeout)) {
@@ -3343,7 +3759,7 @@ function optionsFor(query) {
     }
   }
 
- return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, torrentDirect, interrupt, tolerance, tail, tailVpn, localdev }};
+ return {status:200,value:{ white, ruchain, corp, corpDemo, platform: query.platform, diagTimeout, diagLog, diagUkIps, ipRace, directFrag, hybridCheck, sniffGuard, finalMask, finalMaskExtended, dedup, fallback, noXhttp, gmode, geminiDns, cmode, torrentDirect, interrupt, tolerance, tail, tailVpn, localdev }};
 }
 // CS2 portable policy overlay; synchronized with ConfigStudio2/policy-compiler.mjs.
 function compilePolicyRules(input) {
@@ -3568,7 +3984,7 @@ function resolvePresetOptions(options,selections) {
   if(!Array.isArray(selections)||selections.length>32)throw new Error("CS2_PRESET_SELECTION");
   const seen=new Set(), result={...options};
   // The registry adapts old query flags; a preset is not a separate UI mode.
-  const registry={"google-gemini":{enabled:"gmode",dnsEnabled:"geminiDns"}};
+  const registry={"google-gemini":{enabled:"gmode",dnsEnabled:"geminiDns"},"anthropic-claude":{enabled:"cmode"}};
   for(const choice of selections){
     if(!choice||!Object.hasOwn(registry,choice.id)||seen.has(choice.id))throw new Error("CS2_PRESET_SELECTION");
     seen.add(choice.id);
@@ -3579,7 +3995,7 @@ function resolvePresetOptions(options,selections) {
         result[key]=choice[field];
       }
     }
-    if(result[fields.enabled]!==true)result[fields.dnsEnabled]=false;
+    if(fields.dnsEnabled!==undefined&&result[fields.enabled]!==true)result[fields.dnsEnabled]=false;
   }
   return result;
 }
@@ -3672,7 +4088,7 @@ function compileTopology(profile, topology, context={}) {
     const filters=group.filters??[];
     if(!Array.isArray(filters)||filters.length>64||typeof (group.matchAll??true)!=="boolean"||typeof (group.includeAll??false)!=="boolean")fail("CS2_FILTER");
     if(!group.includeAll&&!filters.length)return [];
-    const fields=new Set(["name","country","protocol","transport","security","labels","white","russia","gemini","catalogBase"]);
+    const fields=new Set(["name","country","protocol","transport","security","labels","white","russia","gemini","claude","catalogBase"]);
     for(const filter of filters){
       if(!filter||!fields.has(filter.field)||!["contains","exact","prefix","suffix","regex"].includes(filter.match)||!["include","exclude"].includes(filter.action)||typeof filter.value!=="string"||!filter.value.trim()||filter.value.length>256)fail("CS2_FILTER");
       if(filter.match==="regex"){try{new RegExp(filter.value,"iu");}catch{fail("CS2_FILTER_REGEX");}}
@@ -4026,7 +4442,7 @@ globalThis.__localYcGenerator=function(payload){
     }
     const byTag=new Map(profile.outbounds.map(n=>[n.tag,n]));
     const memberships=new Map();
-    for(const [pool,tag] of [['base','Авто · Базовая'],['white','Авто · Белые'],['russia',RUSSIA_CHAIN.transportAutoTag],['gemini','Gemini • Авто']]){
+    for(const [pool,tag] of [['base','Авто · Базовая'],['white','Авто · Белые'],['russia',RUSSIA_CHAIN.transportAutoTag],['gemini','Gemini • Авто'],['claude','Claude • Авто']]){
       const seen=new Set(), walk=t=>{
         if(seen.has(t))return;seen.add(t);
         const item=byTag.get(t);if(!item)return;

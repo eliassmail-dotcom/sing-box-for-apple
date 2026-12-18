@@ -11,12 +11,13 @@ public struct CurrentRoutesCard: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var strategyOutbound = OutboundResolverModel(rootTag: "Стратегия")
     @StateObject private var geminiOutbound = OutboundResolverModel(rootTag: "Gemini")
+    @StateObject private var claudeOutbound = OutboundResolverModel(rootTag: "Claude")
 
     public init() {}
 
     public var body: some View {
         Group {
-            if hasStrategy || hasGemini {
+            if hasStrategy || hasGemini || hasClaude {
                 DashboardCardView(title: "") {
                     VStack(alignment: .leading, spacing: 10) {
                         DashboardCardHeader(icon: "network", title: "Маршруты")
@@ -26,12 +27,20 @@ public struct CurrentRoutesCard: View {
                                 routeRow(title: "Основной маршрут", result: strategyOutbound.result, showsChain: false)
                             }
 
-                            if hasStrategy && hasGemini {
+                            if hasStrategy && (hasGemini || hasClaude) {
                                 Divider()
                             }
 
                             if hasGemini {
                                 routeRow(title: "Gemini", result: geminiOutbound.result, showsChain: true)
+                            }
+
+                            if hasGemini && hasClaude {
+                                Divider()
+                            }
+
+                            if hasClaude {
+                                routeRow(title: "Claude", result: claudeOutbound.result, showsChain: true)
                             }
                         }
                     }
@@ -39,6 +48,7 @@ public struct CurrentRoutesCard: View {
                 .onAppear {
                     strategyOutbound.bind(to: commandClient)
                     geminiOutbound.bind(to: commandClient)
+                    claudeOutbound.bind(to: commandClient)
                 }
                 .onChangeCompat(of: scenePhase) { phase in
                     guard phase == .active else { return }
@@ -57,6 +67,12 @@ public struct CurrentRoutesCard: View {
     private var hasGemini: Bool {
         commandClient.groups?.contains {
             $0.tag == StrategyModeCatalog.geminiGroupTag && $0.selectable
+        } == true
+    }
+
+    private var hasClaude: Bool {
+        commandClient.groups?.contains {
+            $0.tag == StrategyModeCatalog.claudeGroupTag && $0.selectable
         } == true
     }
 

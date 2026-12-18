@@ -22,6 +22,7 @@ public enum StudioGeneratorVariables {
             Field(key: "EXCLUDE_NODES", name: "Исключённые узлы", hint: "Фрагменты имён через |"),
             Field(key: "WHITE_NODES", name: "Белые узлы", hint: "Фрагменты имён через |"),
             Field(key: "GEMINI_NODES", name: "Gemini+", hint: "Только Gemini-узлы, фрагменты имён через |"),
+            Field(key: "CLAUDE_NODES", name: "Claude+", hint: "Только Claude-узлы, фрагменты имён через |"),
             Field(key: "TEST_NODES_JSON", name: "Подмножества узлов", hint: "JSON: группы и списки разрешённых имён"),
         ]),
         Category(name: "Проверка доступности", fields: [

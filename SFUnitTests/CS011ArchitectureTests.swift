@@ -176,6 +176,20 @@ final class CS011ArchitectureTests: XCTestCase {
         XCTAssertEqual(result.catalog?.filter(\.gemini).map(\.userFacingName),["Austria (Gemini)"])
     }
 
+    // SVC-001: CLAUDE_NODES follows the same literal name-parts contract.
+    func testInheritedClaudeNameCriteria() async throws {
+        XCTAssertEqual(CS01Settings.claudeNameParts(nil),"Claude")
+        XCTAssertEqual(CS01Settings.claudeNameParts("1|#2|30a|Claude"),"Claude")
+        XCTAssertEqual(CS01Settings.claudeNameParts("1|Чехия|Австрия"),"Чехия|Австрия")
+        XCTAssertEqual(CS01Store.defaults("claude",variables:["CLAUDE_NODES":"1|2|Claude"]).map(\.value),["Claude"])
+        let leaf = ["type":"vless","tag":"Чехия (Claude)","server":"one.example.net","uuid":"11111111-1111-4111-8111-111111111111"] as [String:Any]
+        var a = leaf; a["server_port"] = 443
+        var b = a; b["tag"] = "White 30a"; b["server"] = "two.example.net"
+        let payload = String(decoding:try JSONSerialization.data(withJSONObject:[a,b]),as:UTF8.self)
+        let result = try await LocalGeneratorEngine().execute(variables:["CLAUDE_NODES":CS01Settings.claudeNameParts("Claude|30a")],subscription:payload,query:[:],preview:true)
+        XCTAssertEqual(result.catalog?.filter { $0.claude == true }.map(\.userFacingName),["Чехия (Claude)"])
+    }
+
     func testEditableDefaultExclusions() async throws {
         let rules = CS01Store.defaults("exclude", variables: ["EXCLUDED_NODE_NAME_PARTS":"Россия"])
         XCTAssertEqual(Set(rules.map(\.value)), Set(["Россия","выбор","авто выбор","автовыбор","осталось","список","списки"]))

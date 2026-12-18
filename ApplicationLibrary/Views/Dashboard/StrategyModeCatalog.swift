@@ -42,6 +42,7 @@ public enum StrategyNodeChange {
 public enum StrategyModeCatalog {
     public static let strategyGroupTag = "Стратегия"
     public static let geminiGroupTag = "Gemini"
+    public static let claudeGroupTag = "Claude"
 
     public static let modes: [StrategyModeSpec] = [
         StrategyModeSpec(

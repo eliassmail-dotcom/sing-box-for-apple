@@ -239,7 +239,7 @@ export function resolvePresetOptions(options,selections) {
   if(!Array.isArray(selections)||selections.length>32)throw new Error("CS2_PRESET_SELECTION");
   const seen=new Set(), result={...options};
   // The registry adapts old query flags; a preset is not a separate UI mode.
-  const registry={"google-gemini":{enabled:"gmode",dnsEnabled:"geminiDns"}};
+  const registry={"google-gemini":{enabled:"gmode",dnsEnabled:"geminiDns"},"anthropic-claude":{enabled:"cmode"}};
   for(const choice of selections){
     if(!choice||!Object.hasOwn(registry,choice.id)||seen.has(choice.id))throw new Error("CS2_PRESET_SELECTION");
     seen.add(choice.id);
@@ -250,7 +250,7 @@ export function resolvePresetOptions(options,selections) {
         result[key]=choice[field];
       }
     }
-    if(result[fields.enabled]!==true)result[fields.dnsEnabled]=false;
+    if(fields.dnsEnabled!==undefined&&result[fields.enabled]!==true)result[fields.dnsEnabled]=false;
   }
   return result;
 }
