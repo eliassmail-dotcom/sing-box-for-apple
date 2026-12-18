@@ -79,9 +79,10 @@
             }
 
             private func importReport(_ manifest: ReportTransferManifest) async throws {
-                guard !manifest.files.isEmpty else {
-                    throw ReportTransferError("Report is empty")
+                guard manifest.totalBytes <= ReportTransferLimits.maximumTotalBytes else {
+                    throw ReportTransferError("Invalid report manifest: report is too large")
                 }
+                let fileNames = try manifest.validatedFileNames()
 
                 let expectedBytes = manifest.files.reduce(0) { $0 + $1.size }
                 guard expectedBytes == manifest.totalBytes else {
@@ -98,8 +99,8 @@
 
                 do {
                     var receivedBytes: UInt64 = 0
-                    for file in manifest.files {
-                        let fileURL = stagingURL.appendingPathComponent(file.name)
+                    for (file, fileName) in zip(manifest.files, fileNames) {
+                        let fileURL = stagingURL.appendingPathComponent(fileName)
                         FileManager.default.createFile(atPath: fileURL.path, contents: nil)
                         do {
                             let handle = try FileHandle(forWritingTo: fileURL)
