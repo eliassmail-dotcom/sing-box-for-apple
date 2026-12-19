@@ -479,6 +479,13 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         true
     }
 
+    public func underAppStore() -> Bool {
+        // Engineering/sideload distribution: the app is not App Store
+        // sandboxed, so tun.loopback_address stays available
+        // (mirrors upstream Variant.underAppStore; core 62d6fd3).
+        false
+    }
+
     public func includeAllNetworks() -> Bool {
         #if os(tvOS)
             return false
