@@ -108,7 +108,7 @@ public struct OverviewView: View {
             return Variant.screenshotMode || profile.status.isConnected
         case .httpProxy:
             return (Variant.screenshotMode || profile.status.isConnectedStrict) && systemProxyAvailable
-        case .profile:
+        case .corp, .profile:
             return true
         }
     }
@@ -146,19 +146,31 @@ public struct OverviewView: View {
                 .environmentObject(environments.commandClient)
         case .resilience:
             ResilienceCard()
+        case .corp:
+            CorpCard(
+                profileList: $profileList,
+                selectedProfileID: profileSwitchBinding
+            )
         case .profile:
             ProfileCard(
                 profileList: $profileList,
-                selectedProfileID: Binding(
-                    get: { selectedProfileID },
-                    set: { newID in
-                        coordinator.reasserting = true
-                        Task {
-                            await coordinator.switchProfile(newID, profile: profile, environments: environments)
-                        }
-                    }
-                )
+                selectedProfileID: profileSwitchBinding
             )
         }
+    }
+
+    /// Shared profile-switch binding: the setter routes through the
+    /// coordinator (reasserting + rollback on failure), the getter follows
+    /// the live selection. Used by the Profile card and the Corp toggle.
+    private var profileSwitchBinding: Binding<Int64> {
+        Binding(
+            get: { selectedProfileID },
+            set: { newID in
+                coordinator.reasserting = true
+                Task {
+                    await coordinator.switchProfile(newID, profile: profile, environments: environments)
+                }
+            }
+        )
     }
 }

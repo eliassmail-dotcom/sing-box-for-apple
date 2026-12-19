@@ -164,9 +164,10 @@ public struct RemoteDashboardView: View {
         switch card {
         case .status, .connections, .uploadTraffic, .downloadTraffic, .clashMode, .currentRoutes, .strategyMode:
             return true
-        case .httpProxy, .resilience, .profile:
-            // Resilience settings are persisted per local profile, so they
-            // must not appear in a remote Dashboard without a local profile.
+        case .httpProxy, .resilience, .corp, .profile:
+            // Resilience settings and the Corp profile binding are persisted
+            // per local profile, so they must not appear in a remote Dashboard
+            // without a local profile.
             return false
         }
     }
@@ -188,7 +189,7 @@ public struct RemoteDashboardView: View {
             CurrentRoutesCard()
         case .strategyMode:
             StrategyModeCard()
-        case .httpProxy, .resilience, .profile:
+        case .httpProxy, .resilience, .corp, .profile:
             EmptyView()
         }
     }

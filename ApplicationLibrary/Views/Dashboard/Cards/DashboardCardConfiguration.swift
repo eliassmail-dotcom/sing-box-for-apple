@@ -80,6 +80,13 @@ public final class DashboardCardConfiguration: ObservableObject {
             !previousOrder.contains(DashboardCard.resilience.rawValue) {
             cards.append(.resilience)
         }
+        // Same one-time pattern for the Corp toggle: visible next to the
+        // operational cards until the user explicitly hides it.
+        if cards.contains(.strategyMode) &&
+            !cards.contains(.corp) &&
+            !previousOrder.contains(DashboardCard.corp.rawValue) {
+            cards.append(.corp)
+        }
         if !cards.contains(.profile) {
             cards.append(.profile)
         }
@@ -103,15 +110,27 @@ public final class DashboardCardConfiguration: ObservableObject {
         }
         let existingSet = Set(order)
         let newCards = DashboardCard.allCases.filter { !existingSet.contains($0) }
+        var insertedFromNew: [DashboardCard] = []
         if newCards.contains(.resilience),
            let strategyIndex = order.firstIndex(of: .strategyMode) {
             // Keep the new independent widget adjacent to the Strategy card,
             // also when an existing user has a customized Dashboard order.
             order.insert(.resilience, at: strategyIndex + 1)
-            order.append(contentsOf: newCards.filter { $0 != .resilience })
-        } else {
-            order.append(contentsOf: newCards)
+            insertedFromNew.append(.resilience)
         }
+        if newCards.contains(.corp) {
+            // The Corp toggle sits right after the resilience widget (or the
+            // Strategy card on pre-resilience installs); otherwise it appends.
+            if let resilienceIndex = order.firstIndex(of: .resilience) {
+                order.insert(.corp, at: resilienceIndex + 1)
+            } else if let strategyIndex = order.firstIndex(of: .strategyMode) {
+                order.insert(.corp, at: strategyIndex + 1)
+            } else {
+                order.append(.corp)
+            }
+            insertedFromNew.append(.corp)
+        }
+        order.append(contentsOf: newCards.filter { !insertedFromNew.contains($0) })
         await SharedPreferences.dashboardCardOrder.set(order.map(\.rawValue))
         return order
     }

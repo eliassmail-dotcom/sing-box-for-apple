@@ -11,6 +11,7 @@ public enum DashboardCard: String, CaseIterable, Identifiable, Codable, Hashable
     case currentRoutes
     case strategyMode
     case resilience
+    case corp
     case profile
 
     public var id: String {
@@ -37,6 +38,8 @@ public enum DashboardCard: String, CaseIterable, Identifiable, Codable, Hashable
             return "Режимы подключения"
         case .resilience:
             return "Устойчивость"
+        case .corp:
+            return "Corp"
         case .profile:
             return "Конфигурация"
         }
@@ -62,6 +65,8 @@ public enum DashboardCard: String, CaseIterable, Identifiable, Codable, Hashable
             return "wand.and.stars"
         case .resilience:
             return "shield.lefthalf.filled"
+        case .corp:
+            return "building.2.fill"
         case .profile:
             return "doc.text.fill"
         }
@@ -73,7 +78,7 @@ public enum DashboardCard: String, CaseIterable, Identifiable, Codable, Hashable
             return .traffic
         case .status, .connections:
             return .statistics
-        case .httpProxy, .clashMode, .currentRoutes, .strategyMode, .resilience, .profile:
+        case .httpProxy, .clashMode, .currentRoutes, .strategyMode, .resilience, .corp, .profile:
             return nil
         }
     }
@@ -99,7 +104,7 @@ public enum DashboardCard: String, CaseIterable, Identifiable, Codable, Hashable
     }
 
     public static var defaultOrder: [DashboardCard] {
-        [.currentRoutes, .strategyMode, .resilience, .clashMode, .uploadTraffic, .downloadTraffic, .status, .connections, .httpProxy, .profile]
+        [.currentRoutes, .strategyMode, .resilience, .corp, .clashMode, .uploadTraffic, .downloadTraffic, .status, .connections, .httpProxy, .profile]
     }
 }
 

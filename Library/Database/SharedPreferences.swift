@@ -171,4 +171,9 @@ public enum SharedPreferences {
 
     public static let enabledDashboardCards = Preference<[String]>("enabled_dashboard_cards", defaultValue: [])
     public static let dashboardCardOrder = Preference<[String]>("dashboard_card_order", defaultValue: [])
+
+    // Corp dashboard toggle: the two profile IDs behind the configurable
+    // corp <-> regular switch. -1 keeps the card unconfigured by default.
+    public static let corpToggleCorpProfileID = Preference<Int64>("corp_toggle_corp_profile_id", defaultValue: -1)
+    public static let corpToggleRegularProfileID = Preference<Int64>("corp_toggle_regular_profile_id", defaultValue: -1)
 }
