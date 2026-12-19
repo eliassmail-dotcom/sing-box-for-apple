@@ -53,6 +53,19 @@ final class CS01Session: ObservableObject {
     private var env: [String: String] = [:]
     private var query: [String: String] = [:]
 
+    /// SVC-001 UX: raw generator error codes are a machine contract; users
+    /// get an actionable description instead of the code alone.
+    static func friendlyGenerationError(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let messages: [String: String] = [
+            "NO_CLAUDE_NODES_MATCHED": "Claude: среди узлов подписки нет совпадений с фильтром «Claude+» (CLAUDE_NODES). Откройте «Параметры генератора», задайте фрагменты имён нужных узлов (например: Чехия) или включите узлы в категории Claude, затем сохраните настройки снова.",
+            "CLAUDE_NODES_NOT_CONFIGURED": "Claude: не задан фильтр узлов «Claude+» (CLAUDE_NODES). Откройте «Параметры генератора» и укажите фрагменты имён узлов для пула Claude.",
+            "CLAUDE_RESERVED_TAG_COLLISION": "Claude: имя одного из узлов подписки конфликтует с зарезервированным тегом группы Claude. Переименуйте или исключите этот узел.",
+        ]
+        for (code, message) in messages where raw.hasSuffix(code) { return message }
+        return raw
+    }
+
     func clearDeletedSource() {
         guard !busy else { return }
         store = CS01Store(); rows = []; profiles = []; raw = ""; key = ""
@@ -1785,7 +1798,7 @@ struct CS01NodeView: View {
                     Picker("Представление", selection: $detailLayer) { Text("Исходные").tag("source"); Text("Норм.").tag("normalized"); Text("Итоговые").tag("effective") }.pickerStyle(.segmented)
                     if detailLayer == "effective" {
                         Button("Рассчитать итоговый граф") { Task { await session.inspect() } }.disabled(session.busy)
-                        if let error = session.generationError { Text(error).font(.caption).foregroundStyle(.secondary) }
+                        if let error = CS01Session.friendlyGenerationError(session.generationError) { Text(error).font(.caption).foregroundStyle(.secondary) }
                     }
                     CS01TechnicalSections(json: passport(row))
                     NavigationLink {
@@ -2043,7 +2056,7 @@ private struct CS2ServicePoliciesView: View {
                     Task {
                         defer { saving = false }
                         do { try await session.saveServicePolicies(snapshot, selections: savedSelections, source: source); dismiss() }
-                        catch { self.error = error.localizedDescription }
+                        catch { self.error = CS01Session.friendlyGenerationError(error.localizedDescription) ?? error.localizedDescription }
                     }
                 }.disabled(loading || saving || session.busy || source == nil)
             }

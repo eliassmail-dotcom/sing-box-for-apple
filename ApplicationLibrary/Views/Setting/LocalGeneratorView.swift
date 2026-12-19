@@ -52,6 +52,7 @@ public struct LocalGeneratorView: View {
             }
             if page != .generation {
                 routingSection
+                poolsSection
                 transportSection
                 advancedSection
                 if page == .settings {
@@ -107,8 +108,18 @@ public struct LocalGeneratorView: View {
                 get: { query["torrent"] == "direct" },
                 set: { query["torrent"] = $0 ? "direct" : nil }
             ))
-            Text("Критерии W, R и G, исключения и ручные назначения находятся в настройках подписки. Переключатели выше определяют использование соответствующих пулов.")
+            Text("Критерии W, R, G и C, исключения и ручные назначения находятся в настройках подписки. Переключатели выше определяют использование соответствующих пулов.")
                 .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private var poolsSection: some View {
+        Section("Фильтры пулов Gemini и Claude") {
+            variableField("GEMINI_NODES", "Gemini+ · узлы Gemini", hint: "Фрагменты имён через |")
+            variableField("CLAUDE_NODES", "Claude+ · узлы Claude", hint: "Фрагменты имён через |")
+            Text("Gemini+ задаёт узлы пула Gemini (G), Claude+ — пула Claude (C: прямой, через Россию и через Стратегию). Пустое поле — значение по умолчанию. Значение сохраняется и переживает обновление подписки.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 
