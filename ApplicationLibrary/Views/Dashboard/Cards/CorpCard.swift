@@ -205,7 +205,10 @@ private func messageView(_ text: String) -> some View {
 
 // MARK: - Settings sheet presentation
 
-private extension CorpCard {
+// An extension on View (not on CorpCard): the modifier is applied to the
+// card's modified view chain (DashboardCardView + .task), whose type is
+// `some View`, so a CorpCard extension would not be visible there.
+private extension View {
     @ViewBuilder
     func corpBindingSheet(
         isPresented: Binding<Bool>,
