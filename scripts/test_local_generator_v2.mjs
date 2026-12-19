@@ -53,7 +53,19 @@ const canonicalPatches = [
   [".mode !== 'failover'",".mode !== 'fastest'",5],
   ["options.tolerance === undefined\n      ? Object.hasOwn(item, 'tolerance')\n      : item.tolerance !== options.tolerance","item.tolerance !== false",2],
   ["// One logical outbound using the existing LX failover mode.","// One logical outbound using LX.40 fastest with explicit hold.",1],
-  ["\n\n// V2-19: independent post-Gemini validation.","\n\n\n// V2-19: independent post-Gemini validation.",1]
+  ["\n\n// V2-19: independent post-Gemini validation.","\n\n\n// V2-19: independent post-Gemini validation.",1],
+  // GEN-002 (Issue #30, item 3): compiler drops same-outbound exact-domain
+  // duplicates; identical code lives in the WebKit bundle and canonical source.
+  [
+    "  console.warn('PROVIDER_FALLBACK_AUDIT',JSON.stringify({grouped}));\n}\n\nfunction buildProfile(subscription, env = process.env, options = {}) {",
+    "  console.warn('PROVIDER_FALLBACK_AUDIT',JSON.stringify({grouped}));\n}\n\n// GEN-002 (Issue #30, item 3): drop exact-domain entries that an earlier\n// unconditional domain-family route rule already matches with the SAME\n// outbound. sing-box evaluates route rules first-match, and inside one rule\n// the domain-family fields are OR-combined, so such entries are\n// behavior-neutral duplicates. Entries shadowed by a DIFFERENT outbound are\n// kept: they document intentional precedence (Search/Gmail/OAuth before the\n// broad Google route). Rules are never created or reordered; a rule left\n// without any domain-family matcher is removed entirely. Mode-scoped\n// (clash_mode) and non-pure rules are never touched.\nfunction dedupeRouteExactDomains(profile) {\n  const rules = profile.route.rules;\n  const allowedKeys = new Set(['action', 'outbound', 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex']);\n  const isPureDomainRule = (rule) => rule.action === 'route' && rule.clash_mode === undefined &&\n    rule.invert === undefined &&\n    Object.keys(rule).every((key) => allowedKeys.has(key)) &&\n    Boolean(rule.domain || rule.domain_suffix || rule.domain_keyword || rule.domain_regex);\n  const covers = [];\n  let dropped = 0;\n  const provenance = [];\n  for (let index = 0; index < rules.length; index++) {\n    const rule = rules[index];\n    if (!isPureDomainRule(rule)) continue;\n    if (Array.isArray(rule.domain) && rule.domain.length) {\n      const kept = [];\n      for (const domain of rule.domain) {\n        const cover = covers.find((entry) => entry.exact.has(domain) ||\n          entry.suffixes.some((suffix) => domain === suffix || domain.endsWith('.' + suffix)));\n        if (cover && cover.outbound === rule.outbound) {\n          dropped++;\n          provenance.push({ domain, outbound: rule.outbound });\n        } else {\n          kept.push(domain);\n        }\n      }\n      if (kept.length !== rule.domain.length) {\n        if (kept.length) {\n          rule.domain = kept;\n        } else if (rule.domain_suffix || rule.domain_keyword || rule.domain_regex) {\n          delete rule.domain;\n        } else {\n          rules.splice(index, 1);\n          index--;\n          continue;\n        }\n      }\n    }\n    covers.push({ exact: new Set(rule.domain || []), suffixes: rule.domain_suffix || [], outbound: rule.outbound });\n  }\n  if (dropped) console.warn('ROUTE_DEDUPE_SOURCE_AUDIT', JSON.stringify({ dropped, provenance }));\n}\n\nfunction buildProfile(subscription, env = process.env, options = {}) {",
+    1
+  ],
+  [
+    "  if (providerPairs) groupProviderFallbacks(profile,providerPairs,acceptedSourceTags,chainSourceByTag,interrupt);\n  if (profile.outbounds.some((node) => ['selector', 'urltest'].includes(node.type) &&\n      node.interrupt_exist_connections !== interrupt)) {\n    throw new Error('INTERRUPT_POLICY_MISMATCH');\n  }\n  return profile;\n}",
+    "  if (providerPairs) groupProviderFallbacks(profile,providerPairs,acceptedSourceTags,chainSourceByTag,interrupt);\n  if (profile.outbounds.some((node) => ['selector', 'urltest'].includes(node.type) &&\n      node.interrupt_exist_connections !== interrupt)) {\n    throw new Error('INTERRUPT_POLICY_MISMATCH');\n  }\n  // GEN-002 (#30 item 3): run after every extension so the whole emitted\n  // rule list is deduplicated deterministically. Output-only pass.\n  dedupeRouteExactDomains(profile);\n  return profile;\n}",
+    1
+  ]
 ];
 let currentPure = pure;
 for (const [before, after, count] of canonicalPatches) {
@@ -202,12 +214,38 @@ const b87old=vm.createContext({...common});
 const b87oldSwift=execFileSync('git',['show','db949ec90ee5cbd30fbfa6333b7de9e71a0de2df:ApplicationLibrary/LocalGenerator/LocalGeneratorBundle.swift'],{encoding:'utf8'});
 vm.runInContext(b87oldSwift.split('###"""')[1].split('"""###')[0],b87old);
 const before87=JSON.parse(b87old.__localYcGenerator(JSON.stringify({raw:b87raw,env,query:b87q,policy:{},mode:'generate'})));
+// GEN-002 (#30 item 3): the compiler now drops same-outbound exact-domain
+// duplicates from pure domain-family route rules. Historical baselines
+// predate the change, so the identical deterministic pass is applied to the
+// expected graph before comparison (same semantics as dedupeRouteExactDomains
+// in the bundle: first-match + OR-within-domain-family).
+function dedupeHistoricalRoute(graph) {
+  const allowedKeys = new Set(['action','outbound','domain','domain_suffix','domain_keyword','domain_regex']);
+  const covers = [];
+  for (let index = 0; index < graph.route.rules.length; index++) {
+    const rule = graph.route.rules[index];
+    if (rule.action !== 'route' || rule.clash_mode !== undefined || rule.invert !== undefined ||
+        !Object.keys(rule).every((key) => allowedKeys.has(key)) ||
+        !(rule.domain || rule.domain_suffix || rule.domain_keyword || rule.domain_regex)) continue;
+    if (Array.isArray(rule.domain) && rule.domain.length) {
+      const kept = rule.domain.filter((domain) => !covers.some((entry) => entry.outbound === rule.outbound &&
+        (entry.exact.includes(domain) || entry.suffixes.some((suffix) => domain === suffix || domain.endsWith('.' + suffix)))));
+      if (kept.length !== rule.domain.length) {
+        if (kept.length) rule.domain = kept;
+        else if (rule.domain_suffix || rule.domain_keyword || rule.domain_regex) delete rule.domain;
+        else { graph.route.rules.splice(index, 1); index--; continue; }
+      }
+    }
+    covers.push({ exact: rule.domain || [], suffixes: rule.domain_suffix || [], outbound: rule.outbound });
+  }
+}
 function dns66ExpectedJSON(json) {
   const graph=JSON.parse(json);
   const idx=graph.route.rules.findIndex(r=>r.action==='hijack-dns');
   assert.ok(idx>=0);
   assert.deepEqual(graph.route.rules[idx],{protocol:'dns',action:'hijack-dns'});
   graph.route.rules[idx]={type:'logical',mode:'or',rules:[{protocol:'dns'},{port:53}],action:'hijack-dns'};
+  dedupeHistoricalRoute(graph);
   return JSON.stringify(graph,null,2)+'\n';
 }
 const after87=run(b87raw,env,b87q);
@@ -383,6 +421,7 @@ function assertHistoricalGraph(after,before,message) {
   assert.ok(dnsIdx>=0,message);
   assert.deepEqual(expected.route.rules[dnsIdx],{ protocol: 'dns', action: 'hijack-dns' },message);
   expected.route.rules[dnsIdx]={ type: 'logical', mode: 'or', rules: [{ protocol: 'dns' }, { port: 53 }], action: 'hijack-dns' };
+  dedupeHistoricalRoute(expected);
   assert.deepEqual(JSON.parse(after.json),expected,message);
 }
 const happPreview=preview(happRaw,env,{white:'true',fallback:'true'});
