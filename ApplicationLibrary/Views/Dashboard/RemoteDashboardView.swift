@@ -165,9 +165,9 @@ public struct RemoteDashboardView: View {
         case .status, .connections, .uploadTraffic, .downloadTraffic, .clashMode, .currentRoutes, .strategyMode:
             return true
         case .httpProxy, .resilience, .corp, .profile:
-            // Resilience settings and the Corp profile binding are persisted
-            // per local profile, so they must not appear in a remote Dashboard
-            // without a local profile.
+            // Resilience settings and the Corp toggle follow the local
+            // generator settings of this device, so they must not appear in
+            // a remote Dashboard.
             return false
         }
     }

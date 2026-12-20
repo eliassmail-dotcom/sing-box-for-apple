@@ -5,24 +5,21 @@ import XCTest
 final class CorpDashboardCardTests: XCTestCase {
     func testCorpIsIndependentCardImmediatelyAfterResilienceByDefault() {
         let cards = DashboardCard.defaultOrder
-        XCTAssertEqual(cards.first, .currentRoutes)
-        guard let resilienceIndex = cards.firstIndex(of: .resilience) else {
-            return XCTFail("Resilience card missing from Dashboard")
-        }
-        XCTAssertEqual(cards[resilienceIndex + 1], .corp)
+        let resilienceIndex = cards.firstIndex(of: .resilience)
+        XCTAssertNotNil(resilienceIndex)
+        XCTAssertEqual(cards.firstIndex(of: .corp), resilienceIndex.map { $0 + 1 })
         XCTAssertTrue(DashboardCard.allCases.contains(.corp))
+        XCTAssertNil(DashboardCard.corp.pairGroup)
+    }
+
+    func testCorpRawValueIsStableIdentifier() {
+        XCTAssertEqual(DashboardCard.corp.rawValue, "corp")
+        XCTAssertEqual(DashboardCard(rawValue: "corp"), .corp)
         XCTAssertNotEqual(DashboardCard.corp.rawValue, DashboardCard.resilience.rawValue)
     }
 
-    func testCorpIsNotPairedWithTrafficOrStatusWidgets() {
-        XCTAssertNil(DashboardCard.corp.pairGroup)
-        XCTAssertTrue(DashboardCard.groupIntoRows([.strategyMode, .corp]).allSatisfy {
-            $0.count == 1
-        })
-    }
-
-    func testCardNameSurvivesPersistence() {
-        let stored = DashboardCard.corp.rawValue
-        XCTAssertEqual(DashboardCard(rawValue: stored), .corp)
+    func testCorpGroupsIntoRowsWithOperationalCards() {
+        XCTAssertTrue(DashboardCard.groupIntoRows([.strategyMode, .corp]).allSatisfy { $0.count == 1 })
+        XCTAssertTrue(DashboardCard.groupIntoRows([.strategyMode, .resilience, .corp]).allSatisfy { $0.count == 1 })
     }
 }

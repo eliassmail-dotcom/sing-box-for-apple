@@ -156,5 +156,15 @@ struct CS01Settings: Codable {
     @MainActor func save() throws {
         try JSONEncoder().encode(self).write(to: LocalGeneratorEngine.privateStorageURL("settings.json"), options: [.atomic,.completeFileProtection])
     }
+
+    // CORP-001: mirror the "Корпоративный VPN" checkbox of the local
+    // generator settings exactly: on is "true", off is "false" or absent.
+    var corpEnabled: Bool { query["corp"] == "true" }
+
+    func withCorp(_ enabled: Bool) -> CS01Settings {
+        var copy = self
+        copy.query["corp"] = enabled ? "true" : "false"
+        return copy
+    }
 }
 #endif

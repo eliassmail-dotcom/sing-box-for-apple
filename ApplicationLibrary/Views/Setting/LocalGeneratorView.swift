@@ -817,6 +817,157 @@ public struct LocalGeneratorView: View {
             throw error
         }
     }
+
+    // MARK: - Corp dashboard toggle (CORP-001)
+
+    /// One-press Corp toggle for the Dashboard card: reproduces the manual
+    /// scenario "flip the CorpVPN checkbox in settings, regenerate, start".
+    /// The flipped checkbox is persisted first (exactly like the settings
+    /// screen does), then the configuration is regenerated from the stored
+    /// subscription and the VPN is (re)started on the generator-owned
+    /// profile named in the settings (profileName). On any failure the
+    /// checkbox is rolled back so the Dashboard state stays truthful.
+    /// Returns the new corp state.
+    @MainActor static func runCorpToggle(environments: ExtensionEnvironments) async throws -> Bool {
+        guard environments.remoteServer == nil else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Corp-переключение недоступно в режиме удалённого управления.")
+        }
+        guard !dashboardRefreshInProgress else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Обновление локального профиля уже выполняется.")
+        }
+        dashboardRefreshInProgress = true
+        defer { dashboardRefreshInProgress = false }
+        let original = try CS01Settings.load()
+        let name = original.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Укажите название локального профиля в параметрах генератора.")
+        }
+        guard original.query["platform"] != "windows" else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Платформа генератора — Windows (экспорт). Верните вариант iOS в параметрах.")
+        }
+        guard !original.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !(original.pastedSubscription ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Источник подписки не настроен. Обновите его в Config Studio.")
+        }
+        guard CS01Store.exists(original.sourceID.uuidString) else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог источника отсутствует. Обновите источник в Config Studio.")
+        }
+        let newCorp = !original.corpEnabled
+        let flipped = flippedSettings(from: original, corp: newCorp)
+        try flipped.save()
+        do {
+            let generated = try await generateCorpJSON(from: flipped)
+            try await applyCorpJSON(generated.json, appliedSignature: generated.appliedSignature,
+                                    settings: flipped,
+                                    environments: environments)
+            environments.profileUpdate.send()
+            return newCorp
+        } catch {
+            // Restore the checkbox value without clobbering concurrent
+            // settings edits: reload, then revert only the corp key.
+            if let latest = try? CS01Settings.load() {
+                var restored = latest
+                restored.query["corp"] = original.query["corp"]
+                try? restored.save()
+            } else {
+                try? original.save()
+            }
+            throw error
+        }
+    }
+
+    /// Apply the same checkbox semantics as the settings screen: on is
+    /// "true", off is "false" (never absent), so the settings UI and the
+    /// card always agree.
+    private static func flippedSettings(from settings: CS01Settings, corp: Bool) -> CS01Settings {
+        settings.withCorp(corp)
+    }
+
+    /// Headless equivalent of the settings screen's "Сформировать": reuse
+    /// the reviewed catalog (no fresh download), reconcile the store and
+    /// compile the JSON with the flipped corp option.
+    @MainActor private static func generateCorpJSON(from settings: CS01Settings) async throws -> (json: String, appliedSignature: String) {
+        let engine = LocalGeneratorEngine()
+        let env = settings.variables
+        let options = settings.query
+        let pasted = (settings.pastedSubscription ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceKey = settings.sourceID.uuidString
+        guard CS01Store.exists(sourceKey) else {
+            throw LocalGeneratorEngine.GeneratorError.invalidInput("Каталог источника отсутствует. Обновите источник в Config Studio.")
+        }
+        let loaded: LocalGeneratorEngine.GeneratedSubscription
+        if !pasted.isEmpty {
+            loaded = try await engine.loadPasted(pasted, sourceID: settings.sourceID, variables: env, query: options, refresh: false)
+        } else {
+            loaded = try await engine.loadSource(settings.subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines), variables: env, query: options, preview: true, storedOnly: true, sourceID: settings.sourceID)
+        }
+        guard let rows = loaded.result.catalog else {
+            throw LocalGeneratorEngine.GeneratorError.generation("CS01_CATALOG_MISSING")
+        }
+        var store = try CS01Store.load(sourceKey)
+        _ = store.reconcile(rows, profiles: loaded.result.profiles ?? [], snapshotDigest: CS01Store.snapshotDigest(loaded.sourceBody), documents: loaded.result.privateDocuments, at: loaded.savedAt)
+        try store.save(sourceKey)
+        let appliedSignature = try CS01GraphEvidence.applicationSignature(raw: loaded.sourceBody, env: env, query: options, policy: store.policy)
+        let evidenceSignature = try CS01GraphEvidence.signature(raw: loaded.sourceBody, env: env, query: options, policy: store.policy)
+        let generated = try await engine.execute(variables: env, subscription: loaded.sourceBody, query: options, policy: store.policy)
+        guard let json = generated.json, let data = json.data(using: .utf8),
+            (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else {
+            throw LocalGeneratorEngine.GeneratorError.generation("INVALID_JSON_OUTPUT")
+        }
+        let validated = try await LocalGeneratorEngine.validateGraph(json, query: options)
+        if let graph = generated.catalog {
+            var updated = try CS01Store.load(sourceKey)
+            updated.updatePassports(graph)
+            try updated.save(sourceKey)
+            try CS01GraphEvidence(signature: evidenceSignature, generatedAt: Date(), coreValidated: validated, rows: graph).save(sourceID: settings.sourceID)
+        }
+        return (json, appliedSignature)
+    }
+
+    /// Headless equivalent of "Сформировать и запустить": validate the JSON,
+    /// update (or create) the generator-owned profile named in the settings
+    /// together with its refresh recipe, and start the VPN on it.
+    @MainActor private static func applyCorpJSON(_ json: String, appliedSignature: String, settings: CS01Settings, environments: ExtensionEnvironments) async throws {
+        try await BlockingIO.run {
+            var error: NSError?
+            LibboxCheckConfig(try LXProfileOverrides.normalizeWireGuardIdleForLX36(json), &error)
+            if let error { throw error }
+        }
+        let name = settings.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recipe = RefreshRecipe(sourceID: settings.sourceID, query: settings.query, variables: settings.variables.filter { !$0.key.hasPrefix("SUBSCRIPTION_") }, appliedSignature: appliedSignature)
+        if let existing = try await ProfileManager.get(by: name) {
+            guard isGeneratorOwnedProfile(existing) else {
+                throw LocalGeneratorEngine.GeneratorError.invalidInput("Профиль «\(name)» уже существует и не создан локальным генератором. Выберите другое имя.")
+            }
+            let file = try RefreshRecipe.file(for: existing)
+            let old = try savedBytes(file)
+            try recipe.save(for: existing)
+            do {
+                try await replaceGeneratedProfile(existing, json: json, start: true, environments: environments)
+            } catch {
+                try restoreBytes(old, to: file)
+                throw error
+            }
+            return
+        }
+        let filename = "config_local_\(UUID().uuidString).json"
+        let relativePath = "configs/\(filename)"
+        let directory = FilePath.sharedDirectory.appendingPathComponent("configs", isDirectory: true)
+        let configFile = directory.appendingPathComponent(filename)
+        try await BlockingIO.run {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try json.write(to: configFile, atomically: true, encoding: .utf8)
+        }
+        let profile = Profile(name: name, type: .local, path: relativePath, autoUpdate: false, lastUpdated: Date())
+        do {
+            try await ProfileManager.create(profile)
+        } catch {
+            try? FileManager.default.removeItem(at: configFile)
+            throw error
+        }
+        try recipe.save(for: profile)
+        try await activate(profile, environments: environments)
+    }
 }
 #else
 public struct LocalGeneratorView: View {

@@ -108,7 +108,13 @@ public struct OverviewView: View {
             return Variant.screenshotMode || profile.status.isConnected
         case .httpProxy:
             return (Variant.screenshotMode || profile.status.isConnectedStrict) && systemProxyAvailable
-        case .corp, .profile:
+        case .corp:
+            #if os(iOS)
+            return true
+            #else
+            return false
+            #endif
+        case .profile:
             return true
         }
     }
@@ -147,10 +153,7 @@ public struct OverviewView: View {
         case .resilience:
             ResilienceCard()
         case .corp:
-            CorpCard(
-                profileList: $profileList,
-                selectedProfileID: profileSwitchBinding
-            )
+            CorpCard()
         case .profile:
             ProfileCard(
                 profileList: $profileList,
@@ -161,7 +164,7 @@ public struct OverviewView: View {
 
     /// Shared profile-switch binding: the setter routes through the
     /// coordinator (reasserting + rollback on failure), the getter follows
-    /// the live selection. Used by the Profile card and the Corp toggle.
+    /// the live selection. Used by the Profile card.
     private var profileSwitchBinding: Binding<Int64> {
         Binding(
             get: { selectedProfileID },
