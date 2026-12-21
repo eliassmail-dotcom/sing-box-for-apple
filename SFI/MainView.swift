@@ -512,9 +512,6 @@ struct MainView: View {
             .onReceive(environments.commandClient.$connections) { _ in
                 Task { @MainActor in updateButtonVisibility() }
             }
-            .onReceive(environments.commandClient.$hasAnyConnection) { _ in
-                Task { @MainActor in updateButtonVisibility() }
-            }
             .onReceive(environments.commandClient.$isConnected) { _ in
                 Task { @MainActor in updateButtonVisibility() }
             }
