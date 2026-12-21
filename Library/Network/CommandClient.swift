@@ -128,7 +128,11 @@ public class CommandClient: ObservableObject {
     @Published public var connectionStateFilter = ConnectionStateFilter.active
     @Published public var connectionSort = ConnectionSort.byDate
     @Published public var connections: [LibboxConnection]?
-    @Published public var hasAnyConnection: Bool = false
+    // Connection events are applied, filtered and sorted off the main thread;
+    // only the resulting snapshot hops back to the main actor, guarded by the
+    // active connection token and the filter/sort values captured at submit
+    // time (port of upstream sing-box-for-apple ca0cd94).
+    private lazy var connectionQueue = DispatchQueue(label: "CommandClient.connections", qos: .userInitiated)
     private var connectionsStore: LibboxConnections?
 
     public var uplinkHistory: [CGFloat] {
@@ -177,7 +181,6 @@ public class CommandClient: ObservableObject {
             uplinkHistory: Array(repeating: CGFloat(1000), count: 30),
             downlinkHistory: Array(repeating: CGFloat(5000), count: 30)
         )
-        hasAnyConnection = true
     }
 
     public func connect() {
@@ -314,28 +317,38 @@ public class CommandClient: ObservableObject {
         guard let store = connectionsStore else {
             return
         }
-        let result = filterConnections(store)
-        connections = result.connections
-        hasAnyConnection = result.hasAny
+        updateConnections(store, events: nil)
     }
 
-    private func filterConnections(_ message: LibboxConnections) -> (connections: [LibboxConnection], hasAny: Bool) {
-        let hasAny = message.iterator()?.hasNext() ?? false
-        message.filterState(Int32(connectionStateFilter.rawValue))
-        switch connectionSort {
-        case .byDate:
-            message.sortByDate()
-        case .byTraffic:
-            message.sortByTraffic()
-        case .byTrafficTotal:
-            message.sortByTrafficTotal()
+    private func updateConnections(_ store: LibboxConnections, events: LibboxConnectionEvents?) {
+        let token = activeConnectionToken
+        let state = connectionStateFilter
+        let sort = connectionSort
+        connectionQueue.async { [weak self] in
+            if let events {
+                store.apply(events)
+            } else {
+                store.filterState(Int32(state.rawValue))
+            }
+            switch sort {
+            case .byDate:
+                store.sortByDate()
+            case .byTraffic:
+                store.sortByTraffic()
+            case .byTrafficTotal:
+                store.sortByTrafficTotal()
+            }
+            let connectionIterator = store.iterator()!
+            var snapshot: [LibboxConnection] = []
+            while connectionIterator.hasNext() {
+                snapshot.append(connectionIterator.next()!)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.activeConnectionToken == token,
+                      self.connectionStateFilter == state, self.connectionSort == sort else { return }
+                self.connections = snapshot
+            }
         }
-        let connectionIterator = message.iterator()!
-        var connections: [LibboxConnection] = []
-        while connectionIterator.hasNext() {
-            connections.append(connectionIterator.next()!)
-        }
-        return (connections: connections, hasAny: hasAny)
     }
 
     private func initializeConnectionFilterState() async {
@@ -603,10 +616,9 @@ public class CommandClient: ObservableObject {
                 if commandClient.connectionsStore == nil {
                     commandClient.connectionsStore = LibboxNewConnections()
                 }
-                commandClient.connectionsStore?.apply(events)
-                let result = commandClient.filterConnections(commandClient.connectionsStore!)
-                commandClient.connections = result.connections
-                commandClient.hasAnyConnection = result.hasAny
+                if let store = commandClient.connectionsStore {
+                    commandClient.updateConnections(store, events: events)
+                }
             }
         }
 
