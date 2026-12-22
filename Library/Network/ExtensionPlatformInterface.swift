@@ -314,11 +314,16 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         }
     }
 
-    public func usePlatformAutoDetectControl() -> Bool {
+    public func usePlatformAutoDetectInterfaceControl() -> Bool {
         false
     }
 
-    public func autoDetectControl(_: Int32) throws {}
+    public func autoDetectInterfaceControl(_: Int32) throws {}
+
+    public func underAppStore() -> Bool {
+        // Personal/sideloaded builds; `loopback_address` stays available.
+        false
+    }
 
     public func findConnectionOwner(_ ipProtocol: Int32, sourceAddress: String?, sourcePort: Int32, destinationAddress: String?, destinationPort: Int32) throws -> LibboxConnectionOwner {
         #if os(macOS)
@@ -819,30 +824,23 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         #endif
     }
 
-    public func readSystemSSHHostKey(_ error: NSErrorPointer) -> String {
+    public func readSystemSSHHostKey() throws -> String {
         #if os(macOS) || JAILBREAK
-            do {
-                return try ShellHelperClient.shared.readSystemSSHHostKey()
-            } catch let keyError {
-                error?.pointee = keyError as NSError
-                return ""
-            }
+            return try ShellHelperClient.shared.readSystemSSHHostKey()
         #else
-            error?.pointee = NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
+            throw NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "not supported on this platform",
             ])
-            return ""
         #endif
     }
 
-    public func lookupSFTPServer(_ error: NSErrorPointer) -> String {
+    public func lookupSFTPServer() throws -> String {
         #if JAILBREAK
             return JailbreakConfiguration.sftpServerPath
         #else
-            error?.pointee = NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
+            throw NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "lookupSFTPServer is not supported on Apple platforms",
             ])
-            return ""
         #endif
     }
 
