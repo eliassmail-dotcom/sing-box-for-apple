@@ -107,4 +107,84 @@ final class GroupPresentationSettingsTests: XCTestCase {
         XCTAssertEqual(GroupPresentationSettings.tagsFromConfig(json), ["Стратегия", "Пул A"])
         XCTAssertTrue(GroupPresentationSettings.tagsFromConfig("invalid").isEmpty)
     }
+
+    private func detailedGroup(_ count: Int = 40, tag: String = "Стратегия") -> OutboundGroup {
+        let items = (0..<count).map {
+            OutboundGroupItem(tag: "node-\($0)", type: "vless", urlTestTime: Date(timeIntervalSince1970: 1), urlTestDelay: UInt16($0+1))
+        }
+        var group = OutboundGroup(tag: tag, type: "selector", selected: "node-0", selectable: true, isExpand: true, items: items)
+        group.itemsTotal = Int32(count)
+        return group
+    }
+
+    func testLX60FullDetailPreservesTailAndLiveSelection() {
+        let detail = detailedGroup()
+        var preview = detail
+        preview.items = Array(detail.items.prefix(10))
+        preview.selected = "node-39"
+        preview.items[0] = OutboundGroupItem(tag: "node-0", type: "vless", urlTestTime: Date(timeIntervalSince1970: 2), urlTestDelay: 123)
+        XCTAssertFalse(GroupDetailSnapshot.isComplete(preview))
+        let merged = GroupDetailSnapshot.merge(preview: preview, detail: detail)
+        XCTAssertTrue(GroupDetailSnapshot.isComplete(merged))
+        XCTAssertEqual(merged.items.count, 40)
+        XCTAssertEqual(merged.items.filter { $0.tag.contains("node-39") }.map(\.tag), ["node-39"])
+        XCTAssertEqual(merged.selected, "node-39")
+        XCTAssertEqual(merged.items[0].urlTestDelay, 123)
+        // A later lean update must not shrink the visible list or undo collapse.
+        preview.isExpand = false
+        let collapsed = GroupDetailSnapshot.merge(preview: preview, detail: merged)
+        XCTAssertFalse(collapsed.isExpand)
+        XCTAssertEqual(collapsed.items.count, 40)
+    }
+
+    func testLX60RejectsStaleOrIncompleteDetail() {
+        let detail = detailedGroup()
+        var preview = detail
+        preview.items = Array(detail.items.prefix(10))
+        XCTAssertEqual(GroupDetailSnapshot.merge(preview: preview, detail: nil), preview)
+        XCTAssertEqual(GroupDetailSnapshot.merge(preview: preview, detail: preview), preview)
+        XCTAssertEqual(GroupDetailSnapshot.merge(preview: preview, detail: detailedGroup(39)), preview)
+        XCTAssertEqual(GroupDetailSnapshot.merge(preview: preview, detail: detailedGroup(40, tag: "Other")), preview)
+        preview.items[9] = OutboundGroupItem(tag: "new-node", type: "vless", urlTestTime: .now, urlTestDelay: 0)
+        XCTAssertEqual(GroupDetailSnapshot.merge(preview: preview, detail: detail), preview)
+    }
+
+    func testLX60CompletePreviewRemainsCompatibleWithOlderCore() {
+        let group = detailedGroup(5)
+        var legacy = group
+        legacy.itemsTotal = nil
+        XCTAssertTrue(GroupDetailSnapshot.isComplete(legacy))
+        XCTAssertEqual(GroupDetailSnapshot.merge(preview: legacy, detail: nil), legacy)
+        XCTAssertEqual(GroupDetailSnapshot.merge(preview: legacy, detail: detailedGroup(40)), legacy)
+        XCTAssertEqual(GroupDetailSnapshot.merge(preview: group, detail: group).items, group.items)
+    }
+
+    func testLX60ProjectionRecognizesLogicalNodesBeyondPreview() {
+        let now = Date()
+        let logical = OutboundGroupItem(tag: "Country", type: "urltest", urlTestTime: now, urlTestDelay: 0)
+        var strategy = detailedGroup(40)
+        strategy.items[39] = logical
+        var base = detailedGroup(37, tag: "Авто · Базовая")
+        base.items[36] = logical
+        let pair = OutboundGroup(tag: "Country", type: "urltest", selected: "Country #2", selectable: false, isExpand: false, items: [
+            OutboundGroupItem(tag: "Country #1", type: "vless", urlTestTime: now, urlTestDelay: 80),
+            OutboundGroupItem(tag: "Country #2", type: "vless", urlTestTime: now, urlTestDelay: 40)
+        ])
+        var leanStrategy = strategy
+        leanStrategy.items = Array(strategy.items.prefix(10))
+        var leanBase = base
+        leanBase.items = Array(base.items.prefix(10))
+        let complete = [
+            GroupDetailSnapshot.merge(preview: leanStrategy, detail: strategy),
+            GroupDetailSnapshot.merge(preview: leanBase, detail: base),
+            pair
+        ]
+        let projected = GroupPresentationSettings().displayedGroups(complete)
+        XCTAssertEqual(projected.map(\.tag), ["Стратегия", "Авто · Базовая"])
+        XCTAssertEqual(projected[0].items.count, 40)
+        XCTAssertEqual(projected[1].items.count, 37)
+        XCTAssertEqual(projected[0].items.last?.type, "vless")
+        XCTAssertEqual(projected[0].items.last?.urlTestDelay, 40)
+    }
+
 }

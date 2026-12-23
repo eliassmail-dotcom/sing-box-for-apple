@@ -134,14 +134,23 @@ public struct GroupContentView: View {
                 .padding(.bottom, 8)
             }
             if group.isExpand {
+                if !GroupDetailSnapshot.isComplete(group) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Загружено \(group.items.count) из \(group.itemsTotal ?? 0)")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 8)
+                }
                 #if !os(tvOS)
-                    if group.items.count > 1 {
+                    if max(group.items.count, Int(group.itemsTotal ?? 0)) > 1 {
                         TextField("Фильтр узлов", text: $nodeFilter)
                             .textFieldStyle(.roundedBorder)
                             .padding(.bottom, 8)
                     }
                     if filteredItems.isEmpty, !nodeFilter.isEmpty {
-                        Text("Нет совпадений").font(.caption).foregroundStyle(.secondary)
+                        Text(GroupDetailSnapshot.isComplete(group) ? "Нет совпадений" : "Поиск пока только по загруженным узлам").font(.caption).foregroundStyle(.secondary)
                     }
                 #endif
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: GroupsLayout.itemMinWidth), spacing: 10)], spacing: 10) {

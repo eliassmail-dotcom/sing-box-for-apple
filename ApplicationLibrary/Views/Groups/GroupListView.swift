@@ -52,11 +52,16 @@ public struct GroupListView: View {
             viewModel.connect()
             Task { await reloadPresentation() }
         }
+        .onDisappear { viewModel.disconnect() }
         .onReceive(NotificationCenter.default.publisher(for: .groupPresentationChanged)) { _ in
             Task { await reloadPresentation() }
         }
         .onReceive(environments.selectedProfileUpdate) { _ in
+            viewModel.invalidateDetails()
             Task { await reloadPresentation() }
+        }
+        .onReceive(environments.commandClient.$isConnected) { connected in
+            viewModel.setConnected(connected)
         }
         .onReceive(environments.commandClient.$groups) { groups in
             Task { @MainActor in

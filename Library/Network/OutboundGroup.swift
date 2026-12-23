@@ -1,7 +1,7 @@
 import Foundation
 import Libbox
 
-public struct OutboundGroup: Codable, Hashable {
+public struct OutboundGroup: Codable, Hashable, Sendable {
     public let tag: String
     public let type: String
     public let displayType: String
@@ -50,7 +50,7 @@ public struct OutboundGroup: Codable, Hashable {
     }
 }
 
-public struct OutboundGroupItem: Codable, Hashable {
+public struct OutboundGroupItem: Codable, Hashable, Sendable {
     public let tag: String
     public let type: String
     public let displayType: String
@@ -127,5 +127,40 @@ public enum LXNextNodeSelection {
             return next == current ? nil : next
         }
         return healthy.first
+    }
+}
+
+
+/// LX.60 SubscribeGroups/GetGroups contain at most ten members; GetGroup has
+/// the complete membership and detailed statistics. Merge a verified detail
+/// snapshot without letting a preview erase the tail or revert live selection.
+public enum GroupDetailSnapshot {
+    public static func isComplete(_ group: OutboundGroup) -> Bool {
+        group.items.count >= Int(group.itemsTotal ?? 0)
+    }
+
+    public static func merge(preview: OutboundGroup, detail: OutboundGroup?) -> OutboundGroup {
+        guard var detail, detail.tag == preview.tag, detail.type == preview.type, detail.selectable == preview.selectable,
+              isComplete(detail), detail.items.count >= preview.items.count,
+              Set(preview.items.map(\.tag)).isSubset(of: Set(detail.items.map(\.tag))) else {
+            return preview
+        }
+        if let total = preview.itemsTotal, total > 0, detail.items.count != Int(total) {
+            return preview
+        }
+        // With a complete lean snapshot (also old cores), reject outdated membership.
+        if isComplete(preview), Set(preview.items.map(\.tag)) != Set(detail.items.map(\.tag)) {
+            return preview
+        }
+        detail.selected = preview.selected
+        detail.isExpand = preview.isExpand
+        let latest = Dictionary(preview.items.map { ($0.tag, $0) }, uniquingKeysWith: { first, _ in first })
+        detail.items = detail.items.map { item in
+            guard var recent = latest[item.tag], recent.urlTestTime > item.urlTestTime else { return item }
+            recent.penalties = item.penalties
+            return recent
+        }
+        detail.itemsTotal = Int32(clamping: detail.items.count)
+        return detail
     }
 }

@@ -88,6 +88,7 @@ public struct GroupPresentationSettings: Codable, Equatable {
         let tags = visibleTags(available: groups.filter { $0.type != "chain-hop" }.map(\.tag).filter { !pairs.contains($0) })
         return tags.compactMap { tag in
             guard var group = byTag[tag] else { return nil }
+            let complete = GroupDetailSnapshot.isComplete(group)
             group.items = group.items.filter { $0.type != "chain-hop" }.map { item in
                 guard pairs.contains(item.tag), let pair = byTag[item.tag] else { return item }
                 let active = pair.items.first { $0.tag == pair.selected }
@@ -95,6 +96,7 @@ public struct GroupPresentationSettings: Codable, Equatable {
                                          urlTestTime: active?.urlTestTime ?? item.urlTestTime,
                                          urlTestDelay: active?.urlTestDelay ?? item.urlTestDelay)
             }
+            if complete { group.itemsTotal = Int32(clamping: group.items.count) }
             return group
         }
     }
