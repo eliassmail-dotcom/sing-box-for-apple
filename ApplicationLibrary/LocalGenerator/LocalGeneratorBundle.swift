@@ -2140,6 +2140,57 @@ function groupProviderFallbacks(profile, pairs, accepted, chainSourceByTag, inte
   console.warn('PROVIDER_FALLBACK_AUDIT',JSON.stringify({grouped}));
 }
 
+// GEN-002 (Issue #30, item 3): drop exact-domain entries that an earlier
+// unconditional domain-family route rule already matches with the SAME
+// outbound. sing-box evaluates route rules first-match, and inside one rule
+// the domain-family fields are OR-combined, so such entries are
+// behavior-neutral duplicates. Entries shadowed by a DIFFERENT outbound are
+// kept: they document intentional precedence (Search/Gmail/OAuth before the
+// broad Google route). Rules are never created or reordered; a rule left
+// without any domain-family matcher is removed entirely. Mode-scoped
+// (clash_mode) and non-pure rules are never touched.
+function dedupeRouteExactDomains(profile) {
+  const rules = profile.route.rules;
+  const allowedKeys = new Set(['action', 'outbound', 'domain', 'domain_suffix', 'domain_keyword', 'domain_regex']);
+  const isPureDomainRule = (rule) => rule.action === 'route' && rule.clash_mode === undefined &&
+    rule.invert === undefined &&
+    Object.keys(rule).every((key) => allowedKeys.has(key)) &&
+    Boolean(rule.domain || rule.domain_suffix || rule.domain_keyword || rule.domain_regex);
+  const covers = [];
+  let dropped = 0;
+  const provenance = [];
+  for (let index = 0; index < rules.length; index++) {
+    const rule = rules[index];
+    if (!isPureDomainRule(rule)) continue;
+    if (Array.isArray(rule.domain) && rule.domain.length) {
+      const kept = [];
+      for (const domain of rule.domain) {
+        const cover = covers.find((entry) => entry.exact.has(domain) ||
+          entry.suffixes.some((suffix) => domain === suffix || domain.endsWith('.' + suffix)));
+        if (cover && cover.outbound === rule.outbound) {
+          dropped++;
+          provenance.push({ domain, outbound: rule.outbound });
+        } else {
+          kept.push(domain);
+        }
+      }
+      if (kept.length !== rule.domain.length) {
+        if (kept.length) {
+          rule.domain = kept;
+        } else if (rule.domain_suffix || rule.domain_keyword || rule.domain_regex) {
+          delete rule.domain;
+        } else {
+          rules.splice(index, 1);
+          index--;
+          continue;
+        }
+      }
+    }
+    covers.push({ exact: new Set(rule.domain || []), suffixes: rule.domain_suffix || [], outbound: rule.outbound });
+  }
+  if (dropped) console.warn('ROUTE_DEDUPE_SOURCE_AUDIT', JSON.stringify({ dropped, provenance }));
+}
+
 function buildProfile(subscription, env = process.env, options = {}) {
   const interrupt = options.interrupt === true;
   const tolerance = options.tolerance;
@@ -2543,6 +2594,9 @@ function buildProfile(subscription, env = process.env, options = {}) {
       node.interrupt_exist_connections !== interrupt)) {
     throw new Error('INTERRUPT_POLICY_MISMATCH');
   }
+  // GEN-002 (#30 item 3): run after every extension so the whole emitted
+  // rule list is deduplicated deterministically. Output-only pass.
+  dedupeRouteExactDomains(profile);
   return profile;
 }
 

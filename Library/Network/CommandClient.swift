@@ -78,6 +78,19 @@ public struct TrafficSnapshot {
     }
 }
 
+// Access only on the serial connection queue; a fresh store must get the
+// selected state before its very first event, even if the UI's initial sink
+// ran while no store existed.
+struct ConnectionFilterCache {
+    private var applied: Int32?
+
+    mutating func needsApply(_ state: Int32) -> Bool {
+        guard applied != state else { return false }
+        applied = state
+        return true
+    }
+}
+
 public class CommandClient: ObservableObject {
     public enum ConnectionType {
         case status
@@ -134,6 +147,8 @@ public class CommandClient: ObservableObject {
     // time (port of upstream sing-box-for-apple ca0cd94).
     private lazy var connectionQueue = DispatchQueue(label: "CommandClient.connections", qos: .userInitiated)
     private var connectionsStore: LibboxConnections?
+    // Queue-confined; connectionsStore is created once and reused.
+    private var connectionFilterCache = ConnectionFilterCache()
 
     public var uplinkHistory: [CGFloat] {
         trafficSnapshot.uplinkHistory
@@ -325,10 +340,13 @@ public class CommandClient: ObservableObject {
         let state = connectionStateFilter
         let sort = connectionSort
         connectionQueue.async { [weak self] in
+            guard let self else { return }
+            let rawState = Int32(state.rawValue)
+            if self.connectionFilterCache.needsApply(rawState) {
+                store.filterState(rawState)
+            }
             if let events {
                 store.apply(events)
-            } else {
-                store.filterState(Int32(state.rawValue))
             }
             switch sort {
             case .byDate:
