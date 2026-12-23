@@ -314,11 +314,11 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         }
     }
 
-    public func usePlatformAutoDetectInterfaceControl() -> Bool {
+    public func usePlatformAutoDetectControl() -> Bool {
         false
     }
 
-    public func autoDetectInterfaceControl(_: Int32) throws {}
+    public func autoDetectControl(_: Int32) throws {}
 
     public func underAppStore() -> Bool {
         // Personal/sideloaded builds; `loopback_address` stays available.
@@ -824,23 +824,30 @@ public class ExtensionPlatformInterface: NSObject, LibboxPlatformInterfaceProtoc
         #endif
     }
 
-    public func readSystemSSHHostKey() throws -> String {
+    public func readSystemSSHHostKey(_ error: NSErrorPointer) -> String {
         #if os(macOS) || JAILBREAK
-            return try ShellHelperClient.shared.readSystemSSHHostKey()
+            do {
+                return try ShellHelperClient.shared.readSystemSSHHostKey()
+            } catch let keyError {
+                error?.pointee = keyError as NSError
+                return ""
+            }
         #else
-            throw NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
+            error?.pointee = NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "not supported on this platform",
             ])
+            return ""
         #endif
     }
 
-    public func lookupSFTPServer() throws -> String {
+    public func lookupSFTPServer(_ error: NSErrorPointer) -> String {
         #if JAILBREAK
             return JailbreakConfiguration.sftpServerPath
         #else
-            throw NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
+            error?.pointee = NSError(domain: "ExtensionPlatformInterface", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "lookupSFTPServer is not supported on Apple platforms",
             ])
+            return ""
         #endif
     }
 
