@@ -15,7 +15,8 @@ AGENTS.md
 /fastlane/.bundle/
 /fastlane/.cache/
 
-# gemini-cli settings
-.gemini/
+# gemini-cli settings (runtime artifacts); committed command prompts are kept
+.gemini/*
+!.gemini/commands
 # GitHub App credentials
 gha-creds-*.json
