@@ -14,3 +14,8 @@ AGENTS.md
 /fastlane/test_output/
 /fastlane/.bundle/
 /fastlane/.cache/
+
+# gemini-cli settings
+.gemini/
+# GitHub App credentials
+gha-creds-*.json
