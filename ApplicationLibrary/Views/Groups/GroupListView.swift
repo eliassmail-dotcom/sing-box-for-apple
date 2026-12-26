@@ -49,7 +49,7 @@ public struct GroupListView: View {
         .environmentObject(viewModel)
         .alert($viewModel.alert)
         .onAppear {
-            viewModel.connect()
+            viewModel.connect(environments.commandClient)
             Task { await reloadPresentation() }
         }
         .onDisappear { viewModel.disconnect() }
@@ -57,16 +57,11 @@ public struct GroupListView: View {
             Task { await reloadPresentation() }
         }
         .onReceive(environments.selectedProfileUpdate) { _ in
-            viewModel.invalidateDetails()
+            viewModel.connect(environments.commandClient)
             Task { await reloadPresentation() }
         }
-        .onReceive(environments.commandClient.$isConnected) { connected in
-            viewModel.setConnected(connected)
-        }
         .onReceive(environments.commandClient.$groups) { groups in
-            Task { @MainActor in
-                viewModel.setGroups(groups)
-            }
+            viewModel.setGroups(groups)
         }
     }
 }

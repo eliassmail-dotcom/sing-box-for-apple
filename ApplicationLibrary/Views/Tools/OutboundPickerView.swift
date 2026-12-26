@@ -124,7 +124,7 @@ public struct OutboundPickerView: View {
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                 Spacer(minLength: 0)
-                                if item.urlTestDelay > 0 {
+                                if item.hasURLTestResult {
                                     Text(item.delayString)
                                         .font(.caption)
                                         .foregroundColor(item.delayColor)

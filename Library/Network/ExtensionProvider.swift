@@ -624,7 +624,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
     /// so Smart base/white preference and 30-second healthy-node hold are
     /// enforced by the core, not duplicated in a widget process.
     private static func snapshotGroups(_ client: LibboxCommandClient) throws -> [OutboundGroup] {
-        let iterator = try client.getGroups()
+        let iterator = try client.getFullGroups()
         var groups: [OutboundGroup] = []
         while iterator.hasNext() {
             if let group = iterator.next() {
@@ -652,10 +652,7 @@ open class ExtensionProvider: NEPacketTunnelProvider {
             // Strategy, Gemini and established connections stay unchanged.
             try client.selectOutbound(active.tag, outboundTag: LXNextNodeSelection.commandTag)
         case "selector":
-            guard let next = LXNextNodeSelection.nextHealthyTag(
-                current: active.selected,
-                candidates: active.items.map { (tag: $0.tag, delayMs: $0.urlTestDelay) }
-            ) else {
+            guard let next = LXNextNodeSelection.nextHealthyTag(in: active) else {
                 throw ExtensionStartupError("В выбранном режиме нет другого доступного узла")
             }
             try client.selectOutbound(active.tag, outboundTag: next)

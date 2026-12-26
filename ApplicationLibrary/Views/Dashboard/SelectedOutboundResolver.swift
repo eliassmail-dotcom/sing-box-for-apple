@@ -210,7 +210,7 @@ public struct SelectedOutboundResolver: Hashable {
     private func latency(for tag: String?, in live: [OutboundLiveGroup]) -> (delay: UInt16, measuredAt: Date?)? {
         guard let tag else { return nil }
         for group in live.reversed() {
-            guard let delay = group.itemDelays[tag], delay > 0 else { continue }
+            guard let delay = group.itemDelays[tag], delay > 0 || (group.itemTimes[tag]?.timeIntervalSince1970 ?? 0) > 0 else { continue }
             return (delay, group.itemTimes[tag])
         }
         return nil

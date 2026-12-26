@@ -107,6 +107,7 @@ public class CommandClient: ObservableObject {
     private var commandClient: LibboxCommandClient?
     private var connectTask: Task<Void, Never>?
     private var activeConnectionToken: UInt64 = 0
+    private var groupEpoch = GroupReadEpoch()
     private var isConnecting = false
     private var suspended = false
     private var cancellables = Set<AnyCancellable>()
@@ -206,6 +207,8 @@ public class CommandClient: ObservableObject {
     }
 
     private func startConnection() {
+        groupEpoch.advance()
+        groups = nil
         if let commandClient {
             try? commandClient.disconnect()
             self.commandClient = nil
@@ -235,6 +238,8 @@ public class CommandClient: ObservableObject {
         }
         isConnecting = false
         activeConnectionToken &+= 1
+        groupEpoch.advance()
+        groups = nil
         if let commandClient {
             try? commandClient.disconnect()
             self.commandClient = nil
@@ -267,16 +272,19 @@ public class CommandClient: ObservableObject {
             return
         }
         let token = activeConnectionToken
+        let revision = groupEpoch.advance()
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let client = try CommandTarget.standaloneClient()
-                let iterator = try client.getGroups()
+                guard let client = LibboxNewStandaloneCommandClient() else { return }
+                defer { try? client.disconnect() }
+                let iterator = try client.getFullGroups()
                 var fresh: [OutboundGroup] = []
                 while iterator.hasNext() {
                     if let group = iterator.next() { fresh.append(OutboundGroup(group)) }
                 }
                 await MainActor.run {
-                    guard let self, self.isConnected, self.activeConnectionToken == token else {
+                    guard let self, self.isConnected, self.activeConnectionToken == token,
+                          self.groupEpoch.accepts(revision), !CommandTarget.isRemote else {
                         return
                     }
                     if self.groups != fresh { self.groups = fresh }
@@ -389,6 +397,7 @@ public class CommandClient: ObservableObject {
             case .status:
                 clientOptions.addCommand(LibboxCommandStatus)
             case .groups:
+                clientOptions.fullGroups = true
                 clientOptions.addCommand(LibboxCommandGroup)
             case .log:
                 clientOptions.addCommand(LibboxCommandLog)
@@ -455,7 +464,6 @@ public class CommandClient: ObservableObject {
     private class clientHandler: NSObject, LibboxCommandClientHandlerProtocol {
         private let commandClient: CommandClient
         private let connectionToken: UInt64
-        private var lastGroups: [OutboundGroup]?
 
         init(_ commandClient: CommandClient, connectionToken: UInt64) {
             self.commandClient = commandClient
@@ -489,6 +497,8 @@ public class CommandClient: ObservableObject {
                 if let message {
                     commandClient.lastError = message
                 }
+                commandClient.groupEpoch.advance()
+                commandClient.groups = nil
                 commandClient.isConnected = false
                 commandClient.isReconnecting = false
                 commandClient.startedAt = nil
@@ -582,18 +592,18 @@ public class CommandClient: ObservableObject {
             guard let groups else {
                 return
             }
-            guard isActiveConnection() else { return }
-            var newGroups: [OutboundGroup] = []
+            var snapshot: [OutboundGroup] = []
             while groups.hasNext() {
-                newGroups.append(OutboundGroup(groups.next()!))
+                guard let group = groups.next() else { return }
+                snapshot.append(OutboundGroup(group))
             }
-            if newGroups == lastGroups {
-                return
-            }
-            lastGroups = newGroups
+            // Compare with the published graph, including any foreground
+            // pull. A stream frame takes precedence over an older pull.
+            let newGroups = snapshot
             DispatchQueue.main.async { [self] in
                 guard isActiveConnection() else { return }
-                commandClient.groups = newGroups
+                commandClient.groupEpoch.advance()
+                if commandClient.groups != newGroups { commandClient.groups = newGroups }
             }
         }
 

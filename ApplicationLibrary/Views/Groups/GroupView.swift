@@ -114,6 +114,13 @@ public struct GroupContentView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if group.type == "urltest", group.isExpand {
+                if GroupDetailSnapshot.isComplete(group),
+                   group.items.allSatisfy({ $0.type != "selector" && $0.type != "urltest" }) {
+                    Text("Есть замер URLTest у \(group.items.filter(\.hasURLTestResult).count) из \(group.items.count) узлов")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.bottom, 4)
+                }
                 HStack(spacing: 8) {
                     if group.checkUrgent == true {
                         Label("Срочная проверка", systemImage: "bolt.circle")

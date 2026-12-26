@@ -239,15 +239,7 @@ public struct StrategyModeCard: View {
 
     private func respondingCount(rootTag: String?) -> Int? {
         guard let rootTag, let groups = commandClient.groups else { return nil }
-        let snapshots = groups.map { group in
-            ModeLatencyGroup(
-                tag: group.tag,
-                members: group.items.map {
-                    ModeLatencyItem(tag: $0.tag, delayMs: $0.urlTestDelay)
-                }
-            )
-        }
-        return ModeRespondingNodeCounter.count(rootTag: rootTag, groups: snapshots)
+        return ModeRespondingNodeCounter.count(rootTag: rootTag, liveGroups: groups)
     }
 
     private func availability(_ mode: StrategyModeSpec, strategyGroup: OutboundGroup) -> Bool {
@@ -300,17 +292,15 @@ public struct StrategyModeCard: View {
         }
 
         switchingMode = mode
-        defer { switchingMode = nil }
+        defer {
+            switchingMode = nil
+            commandClient.refreshGroups()
+        }
         do {
             if targetGroup.type == "selector" {
                 // Manual mode is a regular selector. Choose the next probed
                 // live leaf without changing the enclosing Strategy selector.
-                let next = StrategyNodeChange.nextHealthyManualTag(
-                    current: targetGroup.selected,
-                    candidates: targetGroup.items.map {
-                        (tag: $0.tag, delayMs: $0.urlTestDelay)
-                    }
-                )
+                let next = LXNextNodeSelection.nextHealthyTag(in: targetGroup)
                 guard let next else {
                     alert = AlertState(
                         title: "Сменить узел",
@@ -366,7 +356,10 @@ public struct StrategyModeCard: View {
         let originalGemini = geminiGroup?.selected
 
         switchingMode = mode
-        defer { switchingMode = nil }
+        defer {
+            switchingMode = nil
+            commandClient.refreshGroups()
+        }
         do {
             try await CommandTarget.standaloneClient()
                 .selectOutbound(StrategyModeCatalog.strategyGroupTag, outboundTag: strategyTarget)

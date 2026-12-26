@@ -187,4 +187,28 @@ final class GroupPresentationSettingsTests: XCTestCase {
         XCTAssertEqual(projected[0].items.last?.urlTestDelay, 40)
     }
 
+
+    func testB124StalePullCannotReplaceNewerStreamOrSession() {
+        var epoch = GroupReadEpoch()
+        let first = epoch.advance()
+        let second = epoch.advance()
+        XCTAssertFalse(epoch.accepts(first))
+        XCTAssertTrue(epoch.accepts(second))
+        epoch.advance() // push
+        XCTAssertFalse(epoch.accepts(second))
+        let foreground = epoch.advance()
+        epoch.advance() // disconnect
+        XCTAssertFalse(epoch.accepts(foreground))
+    }
+
+    func testB124ClearedHistoryIsNeverRevivedByAnOlderPreview() {
+        var full = detailedGroup(40)
+        var preview = full
+        preview.items = Array(preview.items.prefix(10))
+        full.items[0] = OutboundGroupItem(tag: full.items[0].tag, type: "vless",
+                                         urlTestTime: Date(timeIntervalSince1970: 0), urlTestDelay: 0)
+        XCTAssertFalse(GroupDetailSnapshot.merge(preview: preview, detail: full).items[0].hasURLTestResult)
+        full.itemsTotal = 39
+        XCTAssertFalse(GroupDetailSnapshot.isComplete(full))
+    }
 }

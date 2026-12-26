@@ -76,6 +76,12 @@ public struct OutboundGroupItem: Codable, Hashable, Sendable {
         penalties = item.penalties
     }
 
+    /// A fast local probe can take less than a millisecond. An absent
+    /// history entry has both fields zero. Keep legacy delay-only records.
+    public var hasURLTestResult: Bool {
+        urlTestDelay > 0 || urlTestTime.timeIntervalSince1970 > 0
+    }
+
     public var delayString: String {
         "\(urlTestDelay)ms"
     }
@@ -111,16 +117,21 @@ public enum LXNextNodeSelection {
         return nil
     }
 
+    public static func nextHealthyTag(in group: OutboundGroup) -> String? {
+        guard GroupDetailSnapshot.isComplete(group) else { return nil }
+        return nextTag(current: group.selected, tags: group.items.filter(\.hasURLTestResult).map(\.tag))
+    }
+
     public static func nextHealthyTag(
         current: String,
         candidates: [(tag: String, delayMs: UInt16)]
     ) -> String? {
+        nextTag(current: current, tags: candidates.filter { $0.delayMs > 0 }.map { $0.tag })
+    }
+
+    private static func nextTag(current: String, tags: [String]) -> String? {
         var seen = Set<String>()
-        let healthy = candidates.compactMap { candidate -> String? in
-            guard candidate.delayMs > 0, !seen.contains(candidate.tag) else { return nil }
-            seen.insert(candidate.tag)
-            return candidate.tag
-        }
+        let healthy = tags.filter { seen.insert($0).inserted }
         guard !healthy.isEmpty else { return nil }
         if let index = healthy.firstIndex(of: current) {
             let next = healthy[(index + 1) % healthy.count]
@@ -131,12 +142,25 @@ public enum LXNextNodeSelection {
 }
 
 
-/// LX.60 SubscribeGroups/GetGroups contain at most ten members; GetGroup has
-/// the complete membership and detailed statistics. Merge a verified detail
-/// snapshot without letting a preview erase the tail or revert live selection.
+/// A newer refresh, push, or session boundary invalidates outstanding pulls.
+struct GroupReadEpoch {
+    private var value: UInt64 = 0
+
+    @discardableResult
+    mutating func advance() -> UInt64 {
+        value &+= 1
+        return value
+    }
+
+    func accepts(_ revision: UInt64) -> Bool { revision == value }
+}
+
+/// Ordinary LX.60 lists are previews. Apple requests full snapshots for
+/// both streams and pulls. Legacy merges never run on the live graph.
 public enum GroupDetailSnapshot {
     public static func isComplete(_ group: OutboundGroup) -> Bool {
-        group.items.count >= Int(group.itemsTotal ?? 0)
+        guard let total = group.itemsTotal, total != 0 else { return true }
+        return group.items.count == Int(total)
     }
 
     public static func merge(preview: OutboundGroup, detail: OutboundGroup?) -> OutboundGroup {
@@ -156,7 +180,7 @@ public enum GroupDetailSnapshot {
         detail.isExpand = preview.isExpand
         let latest = Dictionary(preview.items.map { ($0.tag, $0) }, uniquingKeysWith: { first, _ in first })
         detail.items = detail.items.map { item in
-            guard var recent = latest[item.tag], recent.urlTestTime > item.urlTestTime else { return item }
+            guard item.hasURLTestResult, var recent = latest[item.tag], recent.urlTestTime > item.urlTestTime else { return item }
             recent.penalties = item.penalties
             return recent
         }

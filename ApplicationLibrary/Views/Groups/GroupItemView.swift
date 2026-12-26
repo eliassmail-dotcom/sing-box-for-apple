@@ -48,7 +48,7 @@ public struct GroupItemView: View {
                             .foregroundStyle(.orange)
                             .accessibilityLabel("Штрафы: \(penalties)")
                     }
-                    if item.urlTestDelay > 0 {
+                    if item.hasURLTestResult {
                         Text(item.delayString)
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundColor(item.delayColor)

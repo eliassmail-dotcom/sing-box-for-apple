@@ -43,6 +43,6 @@ public extension Color {
 
 public extension OutboundGroupItem {
     var delayColor: Color {
-        Color.urlTestDelay(urlTestDelay)
+        hasURLTestResult && urlTestDelay == 0 ? .urlTestGood : Color.urlTestDelay(urlTestDelay)
     }
 }

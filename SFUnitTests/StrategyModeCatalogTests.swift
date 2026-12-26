@@ -238,4 +238,34 @@ final class StrategyModeCatalogTests: XCTestCase {
         ]))
     }
 
+
+    func testB124GeneratedSmartAtPosition59AndAbsentMode() throws {
+        let base = "Авто · Базовая", white = "Авто · Белые", chain = "Ru 🔗 Авто"
+        let tags = (0..<55).map { "n\($0)" }
+        var outbounds: [[String: Any]] = [
+            ["type":"selector", "tag":"Стратегия", "outbounds":[base,white,chain] + tags],
+            ["type":"urltest", "tag":base, "outbounds":Array(tags.prefix(40))],
+            ["type":"urltest", "tag":white, "outbounds":Array(tags.suffix(15))],
+            ["type":"urltest", "tag":chain, "outbounds":["exit"]],
+            ["type":"vless", "tag":"exit", "detour":"ru"],
+            ["type":"vless", "tag":"ru"]
+        ]
+        for tag in tags { outbounds.append(["type":"vless", "tag":tag]) }
+        let source = String(decoding: try JSONSerialization.data(withJSONObject: ["outbounds":outbounds]), as: UTF8.self)
+        let generated = try LXProfileOverrides.apply(source, profileID: 42, storedJSON: "")
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(generated.utf8)) as? [String: Any])
+        let all = try XCTUnwrap(root["outbounds"] as? [[String: Any]])
+        let strategy = try XCTUnwrap(all.first { ($0["tag"] as? String) == "Стратегия" })
+        let members = try XCTUnwrap(strategy["outbounds"] as? [String])
+        let smart = try XCTUnwrap(StrategyModeCatalog.modes.first { $0.strategyCandidates.contains("Авто · Умный") })
+        XCTAssertEqual(members.count, 59)
+        XCTAssertEqual(members.last, "Авто · Умный")
+        XCTAssertFalse(StrategyModeCatalog.isAvailable(smart, strategyTags: Array(members.prefix(10)), geminiTags: nil))
+        XCTAssertTrue(StrategyModeCatalog.isAvailable(smart, strategyTags: members, geminiTags: nil))
+        XCTAssertFalse(StrategyModeCatalog.isAvailable(smart, strategyTags: Array(members.dropLast()), geminiTags: nil))
+        let graph = [base: Array(tags.prefix(40)), chain: ["exit"], white: Array(tags.suffix(15))]
+        for (leaf, tier) in [("n39",base), ("exit",chain), ("n54",white)] {
+            XCTAssertEqual(StrategyModeCatalog.smartTier(selected: leaf, tiers: [base,chain,white], members: graph), tier)
+        }
+    }
 }
